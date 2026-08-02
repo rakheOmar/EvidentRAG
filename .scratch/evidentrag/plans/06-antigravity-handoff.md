@@ -10,8 +10,8 @@
 EvidentRAG is an Adaptive RAG engine with evidence retrieval memory and sentence-level citation traces. The project has a FastAPI + PostgreSQL + Qdrant + Redis backend and a React/Vite/Tailwind/shadcn frontend.
 
 **Domain glossary**: [CONTEXT.md](file:///C:/Users/rakhe/Desktop/Code/Projects/RAG/CONTEXT.md)  
-**PRD**: [.scratch/evidentrag/PRD.md](file:///C:/Users/rakhe/Desktop/Code/Projects/RAG/.scratch/evidentrag/PRD.md)  
-**Issue**: [.scratch/evidentrag/issues/06-multi-hop-comparison-aggregation-routes.md](file:///C:/Users/rakhe/Desktop/Code/Projects/RAG/.scratch/evidentrag/issues/06-multi-hop-comparison-aggregation-routes.md)  
+**Spec**: [.scratch/evidentrag/spec.md](file:///C:/Users/rakhe/Desktop/Code/Projects/RAG/.scratch/evidentrag/spec.md) — canonical copy: [EvidentRAG#1](https://github.com/rakheOmar/EvidentRAG/issues/1)  
+**Issue**: [EvidentRAG#7](https://github.com/rakheOmar/EvidentRAG/issues/7) (migrated from local tracker)  
 **Implementation plan**: [.scratch/evidentrag/plans/06-multi-hop-comparison-aggregation-routes.md](file:///C:/Users/rakhe/Desktop/Code/Projects/RAG/.scratch/evidentrag/plans/06-multi-hop-comparison-aggregation-routes.md)
 
 ---

@@ -77,16 +77,16 @@ Run these before considering work complete (step 4 above).
 | Tests | `npm test` |
 | Lint & Format | `npm run fix` then `npm run check` |
 
-## Reference
+## Agent skills
 
 ### Issue tracker
-Issues are markdown files under `.scratch/<feature-slug>/`.
-Full docs: `docs/agents/issue-tracker.md`.
+
+Issues live as GitHub issues; use the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
-Canonical labels: `needs-triage`, `needs-info`, `ready-for-agent`,
-`ready-for-human`, `wontfix`. Full docs: `docs/agents/triage-labels.md`.
+
+Default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
-Single-context layout: `CONTEXT.md` + `docs/adr/` at repo root.
-Full docs: `docs/agents/domain.md`.
+
+Single-context: `CONTEXT.md` + `docs/adr/` at repo root. See `docs/agents/domain.md`.
