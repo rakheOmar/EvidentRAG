@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import base64
 import io
-import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -186,7 +185,6 @@ class DocumentIngestionPipeline:
         self,
         *,
         session_factory,
-        redis,
         embedding_client,
         llm_client,
         qdrant_store,
@@ -194,7 +192,6 @@ class DocumentIngestionPipeline:
         processing_lease_seconds: int = 900,
     ) -> None:
         self._session_factory = session_factory
-        self._redis = redis
         self._embedding_client = embedding_client
         self._llm_client = llm_client
         self._qdrant_store: QdrantStore = qdrant_store
@@ -238,9 +235,9 @@ class DocumentIngestionPipeline:
 
             if resume_publication:
                 await self._finalize_publication(identifier)
-                await self._publish(identifier, "done", 100)
+                await self._update_progress(identifier, 100)
                 return
-            await self._publish(identifier, "parsing", 10)
+            await self._update_progress(identifier, 10)
             async with self._session_factory() as session:
                 document = await session.get(Document, identifier)
                 if document is None or document.storage_key is None:
@@ -249,7 +246,7 @@ class DocumentIngestionPipeline:
             chunks, visuals, page_count, warnings = await asyncio.to_thread(
                 _extract_pdf, path
             )
-            await self._publish(identifier, "embedding", 45)
+            await self._update_progress(identifier, 45)
             embedding_inputs = [
                 f"{chunk.context_header}\n\n{chunk.content}" for chunk in chunks
             ]
@@ -382,7 +379,7 @@ class DocumentIngestionPipeline:
                     ]
                 )
             await self._finalize_publication(identifier)
-            await self._publish(identifier, "done", 100)
+            await self._update_progress(identifier, 100)
             wide_event["outcome"] = "success"
         except asyncio.CancelledError:
             error_message = (
@@ -400,7 +397,7 @@ class DocumentIngestionPipeline:
                     document.error_message = error_message
                     await session.commit()
             await self._set_eligibility_best_effort(identifier, False)
-            await self._publish(identifier, "failed", 100, error=error_message)
+            await self._update_progress(identifier, 100)
             raise
         except Exception as exc:
             wide_event["outcome"] = "error"
@@ -418,7 +415,7 @@ class DocumentIngestionPipeline:
                     document.is_current = False
                     document.error_message = str(exc)[:2000]
                     await session.commit()
-            await self._publish(identifier, "failed", 100, error=str(exc))
+            await self._update_progress(identifier, 100)
             raise
         finally:
             wide_event["duration_ms"] = round(
@@ -492,32 +489,12 @@ class DocumentIngestionPipeline:
                 error_type=type(exc).__name__,
             )
 
-    async def _publish(
-        self, document_id: uuid.UUID, stage: str, progress: int, **extra
-    ) -> None:
-        event = "done" if stage in {"done", "failed"} else "progress"
-        try:
-            await self._redis.publish(
-                f"document:{document_id}:events",
-                json.dumps(
-                    {
-                        "event": event,
-                        "data": {
-                            "document_id": str(document_id),
-                            "stage": stage,
-                            "progress": progress,
-                            **extra,
-                        },
-                    }
-                ),
-            )
-        except Exception as exc:
-            record_degradation(
-                "document_event_publish",
-                document_id=str(document_id),
-                published_event=event,
-                error_type=type(exc).__name__,
-            )
+    async def _update_progress(self, document_id: uuid.UUID, progress: int) -> None:
+        async with self._session_factory() as session:
+            document = await session.get(Document, document_id)
+            if document is not None:
+                document.ingestion_progress = progress
+                await session.commit()
 
     async def _caption_image(self, image: bytes) -> str | None:
         try:

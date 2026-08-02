@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,14 +13,6 @@ from app.application.ingestion.pipeline import (
     _nearest_text_chunk_index,
     _processing_lease_active,
 )
-
-
-class _Redis:
-    def __init__(self) -> None:
-        self.messages: list[tuple[str, str]] = []
-
-    async def publish(self, channel: str, message: str) -> None:
-        self.messages.append((channel, message))
 
 
 class _SessionContext:
@@ -45,31 +36,24 @@ class _SessionContext:
 
 
 @pytest.mark.asyncio
-async def test_ingestion_progress_events_are_structured_and_correlated() -> None:
-    redis = _Redis()
+async def test_ingestion_progress_updates_document_in_db() -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        ingestion_progress=None,
+    )
+    session = _SessionContext(document)
     pipeline = DocumentIngestionPipeline(
-        session_factory=None,
-        redis=redis,
+        session_factory=lambda: session,
         embedding_client=None,
         llm_client=None,
         qdrant_store=None,
         storage=None,
     )
-    document_id = uuid4()
 
-    await pipeline._publish(document_id, "embedding", 45, evidence_count=12)
+    await pipeline._update_progress(document_id, 45)
 
-    assert redis.messages[0][0] == f"document:{document_id}:events"
-    event = json.loads(redis.messages[0][1])
-    assert event == {
-        "event": "progress",
-        "data": {
-            "document_id": str(document_id),
-            "stage": "embedding",
-            "progress": 45,
-            "evidence_count": 12,
-        },
-    }
+    assert document.ingestion_progress == 45
 
 
 @pytest.mark.asyncio
@@ -95,7 +79,6 @@ async def test_text_only_visual_caption_failure_degrades_instead_of_failing() ->
 
     pipeline = DocumentIngestionPipeline(
         session_factory=None,
-        redis=None,
         embedding_client=None,
         llm_client=TextOnlyLLM(),
         qdrant_store=None,
@@ -183,7 +166,6 @@ async def test_ready_ingestion_updates_qdrant_eligibility_without_reingesting(
     qdrant = _Qdrant()
     pipeline = DocumentIngestionPipeline(
         session_factory=lambda: _SessionContext(document),
-        redis=_Redis(),
         embedding_client=None,
         llm_client=None,
         qdrant_store=qdrant,

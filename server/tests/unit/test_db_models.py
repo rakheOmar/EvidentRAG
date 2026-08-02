@@ -52,7 +52,7 @@ def test_document_table_columns_match_schema() -> None:
     assert str(cols["version_number"].type) == "INTEGER"
     assert str(cols["status"].type) == "TEXT"
     assert str(cols["is_current"].type) == "BOOLEAN"
-    assert len(cols) == 21
+    assert len(cols) == 22
 
 
 def test_source_and_document_version_lifecycle_schema() -> None:

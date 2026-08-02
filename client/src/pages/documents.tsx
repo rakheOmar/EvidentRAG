@@ -27,7 +27,6 @@ import {
 	type MouseEvent,
 	type ReactNode,
 	useCallback,
-	useEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -70,11 +69,6 @@ import type { DocumentRecord } from "@/lib/types";
 
 const ACCEPTED_FILE_TYPES = ".pdf,application/pdf";
 const MAX_UPLOAD_SIZE = 25 * 1024 * 1024;
-
-interface IngestionProgress {
-	progress: number;
-	stage: string;
-}
 
 const DOCUMENT_HEADER_CLASSES: Record<string, string> = {
 	actions: "h-9 w-10 px-0 text-right",
@@ -133,14 +127,14 @@ function isIngesting(document: DocumentRecord): boolean {
 	);
 }
 
-function fallbackProgress(document: DocumentRecord): IngestionProgress {
+function fallbackProgress(document: DocumentRecord): number {
 	if (document.status === "queued") {
-		return { progress: 5, stage: "Queued" };
+		return 5;
 	}
 	if (document.status === "publishing") {
-		return { progress: 95, stage: "Publishing" };
+		return 95;
 	}
-	return { progress: 35, stage: "Processing" };
+	return 35;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -199,52 +193,11 @@ function matchesFilter(
 	);
 }
 
-function useIngestionProgress(documents: DocumentRecord[]) {
-	const queryClient = useQueryClient();
-	const [progressByDocument, setProgressByDocument] = useState<
-		Record<string, IngestionProgress>
-	>({});
-	const sourcesRef = useRef(new Map<string, EventSource>());
-
-	useEffect(() => {
-		const activeIds = new Set(
-			documents.filter(isIngesting).map((document) => document.id),
-		);
-		for (const [documentId, source] of sourcesRef.current) {
-			if (!activeIds.has(documentId)) {
-				source.close();
-				sourcesRef.current.delete(documentId);
-			}
-		}
-		for (const document of documents.filter(isIngesting)) {
-			if (sourcesRef.current.has(document.id)) {
-				continue;
-			}
-			const source = new EventSource(`/api/v1/documents/${document.id}/events`);
-			sourcesRef.current.set(document.id, source);
-			source.addEventListener("progress", (event: MessageEvent<string>) => {
-				const payload = JSON.parse(event.data) as IngestionProgress;
-				setProgressByDocument((current) => ({
-					...current,
-					[document.id]: payload,
-				}));
-			});
-			source.addEventListener("done", () => {
-				source.close();
-				sourcesRef.current.delete(document.id);
-				queryClient.invalidateQueries({ queryKey: queryKeys.documents });
-			});
-		}
-	}, [documents, queryClient]);
-
-	useEffect(() => () => {
-		for (const source of sourcesRef.current.values()) {
-			source.close();
-		}
-		sourcesRef.current.clear();
-	});
-
-	return progressByDocument;
+function ingestionProgress(document: DocumentRecord): number {
+	if (document.ingestion_progress !== null) {
+		return document.ingestion_progress;
+	}
+	return fallbackProgress(document);
 }
 
 function IngestionProgressDial({ value }: { value: number }) {
@@ -327,11 +280,9 @@ function DocumentNameCell({ document }: { document: DocumentRecord }) {
 function DocumentTable({
 	documents,
 	onDelete,
-	progressByDocument,
 }: {
 	documents: DocumentRecord[];
 	onDelete: (document: DocumentRecord) => void;
-	progressByDocument: Record<string, IngestionProgress>;
 }) {
 	const columns = useMemo<ColumnDef<DocumentRecord>[]>(
 		() => [
@@ -344,12 +295,11 @@ function DocumentTable({
 				id: "progress",
 				cell: ({ row }) => {
 					if (isIngesting(row.original)) {
-						const progress =
-							progressByDocument[row.original.id] ??
-							fallbackProgress(row.original);
 						return (
 							<div className="flex justify-center">
-								<IngestionProgressDial value={progress.progress} />
+								<IngestionProgressDial
+									value={ingestionProgress(row.original)}
+								/>
 							</div>
 						);
 					}
@@ -415,7 +365,7 @@ function DocumentTable({
 				header: "Actions",
 			},
 		],
-		[onDelete, progressByDocument],
+		[onDelete],
 	);
 	const table = useReactTable({
 		columns,
@@ -490,7 +440,6 @@ function DocumentsScreen() {
 			queryClient.invalidateQueries({ queryKey: queryKeys.documents }),
 	});
 	const documents = documentsQuery.data?.items ?? [];
-	const progressByDocument = useIngestionProgress(documents);
 	const visibleDocuments = useMemo(() => {
 		const normalizedQuery = searchTerm.trim().toLowerCase();
 		return documents.filter((document) => {
@@ -628,7 +577,6 @@ function DocumentsScreen() {
 			<DocumentTable
 				documents={visibleDocuments}
 				onDelete={setDocumentToDelete}
-				progressByDocument={progressByDocument}
 			/>
 		);
 	}

@@ -85,6 +85,7 @@ function makeDocument(overrides: Partial<DocumentRecord> = {}): DocumentRecord {
 		document_id: "document-001",
 		error_message: null,
 		id: "document-001",
+		ingestion_progress: null,
 		is_current: false,
 		original_filename: "handbook.pdf",
 		page_count: 0,

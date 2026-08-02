@@ -28,7 +28,6 @@ All versioned API failures use this envelope:
 | `POST /api/v1/documents` | `201` | `400` invalid PDF/size, `404` unknown Source, `409` deleted Source, `415` media type, `422` multipart validation |
 | `GET /api/v1/documents` | `200` | `422` invalid pagination |
 | `GET /api/v1/documents/{document_id}` | `200` | `404` unknown Document Version |
-| `GET /api/v1/documents/{document_id}/events` | `200` SSE | `404` unknown Document Version |
 | `POST /api/v1/documents/{document_id}/retries` | `200` | `404` unknown version, `409` version is not failed |
 | `DELETE /api/v1/documents/{document_id}` | `204` | `404` unknown version |
 

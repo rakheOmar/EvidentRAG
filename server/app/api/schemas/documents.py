@@ -20,6 +20,7 @@ class DocumentResponse(BaseModel):
     byte_size: int | None
     warnings: list = Field(default_factory=list)
     error_message: str | None
+    ingestion_progress: int | None = None
     created_at: datetime
     updated_at: datetime
 

@@ -121,6 +121,7 @@ export interface DocumentRecord {
 	document_id: string;
 	error_message: string | null;
 	id: string;
+	ingestion_progress: number | null;
 	is_current: boolean;
 	original_filename: string | null;
 	page_count: number;

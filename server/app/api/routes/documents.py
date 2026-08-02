@@ -6,8 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from collections.abc import AsyncIterator
-
 from fastapi import (
     APIRouter,
     File,
@@ -18,12 +16,11 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
 from app.api.schemas.documents import DocumentListResponse, DocumentResponse
-from app.api.sse.sse import redis_pubsub_stream, sse_event
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
 from app.infrastructure.db.models import Document, Source
@@ -88,6 +85,7 @@ def _response(document: Document) -> DocumentResponse:
         byte_size=document.byte_size,
         warnings=list(document.warnings or []),
         error_message=document.error_message,
+        ingestion_progress=document.ingestion_progress,
         created_at=document.created_at,
         updated_at=document.updated_at,
     )
@@ -257,55 +255,6 @@ async def get_document(document_id: UUID, request: Request) -> DocumentResponse:
             },
         )
         return _response(document)
-
-
-async def _events(request: Request, document_id: UUID) -> AsyncIterator[str]:
-    async def snapshot_after_subscribe() -> tuple[list[str], bool]:
-        async with request.app.state.session_factory() as session:
-            document = await session.scalar(
-                select(Document)
-                .options(selectinload(Document.source))
-                .where(Document.id == document_id)
-            )
-            if document is None:
-                return [], True
-            snapshot = _response(document).model_dump(mode="json")
-
-        events = [sse_event("snapshot", snapshot)]
-        terminal = snapshot["status"] in {
-            "ready",
-            "ready_with_warnings",
-            "failed",
-            "deleted",
-            "cancelled",
-        }
-        if terminal:
-            events.append(sse_event("done", snapshot))
-        return events, terminal
-
-    async for event in redis_pubsub_stream(
-        request.app.state.redis,
-        f"document:{document_id}:events",
-        snapshot_after_subscribe,
-    ):
-        yield event
-
-
-@router.get("/{document_id}/events")
-async def document_events(document_id: UUID, request: Request) -> StreamingResponse:
-    async with request.app.state.session_factory() as session:
-        exists = await session.get(Document, document_id)
-        if exists is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
-            )
-    enrich_wide_event(
-        action="document.events",
-        document={"id": str(document_id), "status": exists.status},
-    )
-    return StreamingResponse(
-        _events(request, document_id), media_type="text/event-stream"
-    )
 
 
 @router.post("/{document_id}/retries", response_model=DocumentResponse)

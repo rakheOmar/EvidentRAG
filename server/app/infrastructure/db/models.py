@@ -85,6 +85,7 @@ class Document(Base):
     content_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ingestion_progress: Mapped[int | None] = mapped_column(Integer, nullable=True)
     warnings: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"
     )

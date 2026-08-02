@@ -184,7 +184,6 @@ async def run_document_ingestion(
     ) as wide_event:
         pipeline = DocumentIngestionPipeline(
             session_factory=ctx["session_factory"],
-            redis=ctx["redis"],
             embedding_client=ctx["embedding_client"],
             llm_client=ctx["llm_client"],
             qdrant_store=ctx["qdrant_store"],
