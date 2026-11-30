@@ -111,8 +111,8 @@ class AIRequestScheduler:
         if limit <= 0:
             return
 
-        key = f"evidentrag:ai-rate:{bucket}:{int(time() // 60)}"
         while True:
+            key = f"evidentrag:ai-rate:{bucket}:{int(time() // 60)}"
             count = await self._redis.incr(key)
             if count == 1:
                 await self._redis.expire(key, 120)
