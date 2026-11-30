@@ -72,6 +72,44 @@ async def test_embedding_bucket_uses_distributed_request_limit() -> None:
     assert redis.keys[0].startswith("evidentrag:ai-rate:embeddings:")
 
 
+async def test_waiting_requests_use_each_new_minutes_quota(monkeypatch) -> None:
+    now = 59.0
+    counts: dict[str, int] = {}
+    expires_at: dict[str, float] = {}
+
+    class FakeRedis:
+        async def incr(self, key: str) -> int:
+            if key in expires_at and expires_at[key] <= now:
+                counts.pop(key, None)
+            counts[key] = counts.get(key, 0) + 1
+            return counts[key]
+
+        async def expire(self, key: str, seconds: int) -> None:
+            expires_at[key] = now + seconds
+
+        async def decr(self, key: str) -> int:
+            counts[key] -= 1
+            return counts[key]
+
+        async def ttl(self, key: str) -> int:
+            return int(expires_at[key] - now)
+
+    async def advance_clock(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    async def admission_minute() -> int:
+        return int(now // 60)
+
+    monkeypatch.setattr("app.infrastructure.ai.scheduler.time", lambda: now)
+    monkeypatch.setattr("app.infrastructure.ai.scheduler.asyncio.sleep", advance_clock)
+    settings = replace(_settings(), embedding_requests_per_minute=1)
+    scheduler = AIRequestScheduler(redis=FakeRedis(), settings=settings)  # type: ignore[arg-type]
+
+    minutes = [await scheduler.run("embeddings", admission_minute) for _ in range(3)]
+    assert minutes == [0, 1, 2]
+
+
 async def test_embedding_bucket_uses_configured_concurrency() -> None:
     settings = replace(
         _settings(),
