@@ -8,19 +8,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from redis.asyncio import Redis
 
-from app.api.middleware.access_logging import RequestObservabilityMiddleware
 from app.api.errors import (
     http_exception_handler,
     unhandled_exception_handler,
     validation_exception_handler,
 )
-from app.api.routes.health import router as health_router
+from app.api.middleware.access_logging import RequestObservabilityMiddleware
 from app.api.routes.documents import router as documents_router
+from app.api.routes.health import router as health_router
 from app.api.routes.models import router as models_router
 from app.api.routes.sentence_traces import router as sentence_traces_router
 from app.api.routes.threads import router as threads_router
-from app.frontend import mount_frontend
-
 from app.core.config import get_settings
 from app.core.logging import (
     configure_logging,
@@ -28,6 +26,8 @@ from app.core.logging import (
     set_wide_event,
 )
 from app.core.telemetry import configure_telemetry
+from app.frontend import mount_frontend
+from app.infrastructure.ai.scheduler import AIRequestScheduler
 from app.infrastructure.db.migrations import upgrade_database
 from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.embeddings.embedding import EmbeddingClient
@@ -35,9 +35,7 @@ from app.infrastructure.llm.llm import LLMClient
 from app.infrastructure.qdrant.client import QdrantStore
 from app.infrastructure.reranker.reranker import RerankClient
 from app.infrastructure.storage.local import LocalDocumentStorage
-from app.infrastructure.ai.scheduler import AIRequestScheduler
 from app.seed.seed_demo_data import seed_demo_data
-
 
 settings = get_settings()
 configure_logging(settings)
@@ -88,7 +86,7 @@ async def lifespan(app: FastAPI):
 
         try:
             model_catalog = await llm_client.list_models()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
             model_catalog = []
             startup_event["model_catalog"] = {
                 "outcome": "degraded",

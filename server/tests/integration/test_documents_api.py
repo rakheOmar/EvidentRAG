@@ -7,7 +7,6 @@ from sqlalchemy import select
 
 from app.infrastructure.db.models import Document, Source
 
-
 pytestmark = pytest.mark.integration
 
 

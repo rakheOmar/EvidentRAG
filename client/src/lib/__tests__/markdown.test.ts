@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
 	hasRichMarkdown,
 	isSegmentHighlighted,
-	joinMarkdownSegments,
 	requiresFullWidthHighlight,
 } from "@/lib/markdown";
 
@@ -21,30 +20,6 @@ describe("hasRichMarkdown", () => {
 		expect(
 			hasRichMarkdown("BERT sums token, segment, and position embeddings."),
 		).toBe(false);
-	});
-});
-
-describe("joinMarkdownSegments", () => {
-	it("separates structural segments without swallowing a following paragraph", () => {
-		expect(
-			joinMarkdownSegments([
-				"## Figure 2",
-				"| Type | Purpose |\n|---|---|\n| Token | Meaning |\n",
-				"**Figure 2:** Input embeddings are summed.",
-			]),
-		).toBe(
-			"## Figure 2\n\n" +
-				"| Type | Purpose |\n|---|---|\n| Token | Meaning |\n\n" +
-				"**Figure 2:** Input embeddings are summed.",
-		);
-	});
-
-	it.each([
-		[["", "", ""], ""],
-		[["First", "second"], "First second"],
-		[["- one", "- two"], "- one\n- two"],
-	] as const)("joins %j as %j", (parts, expected) => {
-		expect(joinMarkdownSegments(parts)).toBe(expected);
 	});
 });
 

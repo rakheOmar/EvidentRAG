@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -93,7 +93,9 @@ def _response(document: Document) -> DocumentResponse:
 
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
-    request: Request, file: UploadFile = File(...), source_key: str | None = Form(None)
+    request: Request,
+    file: UploadFile = File(...),  # noqa: B008 - FastAPI declares the upload parameter here.
+    source_key: str | None = Form(None),
 ) -> DocumentResponse:
     if request.app.state.job_queue is None:
         raise HTTPException(
@@ -312,7 +314,7 @@ async def delete_document(document_id: UUID, request: Request) -> None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
             )
-        document.source.deleted_at = datetime.now(timezone.utc)
+        document.source.deleted_at = datetime.now(UTC)
         versions = list(
             await session.scalars(
                 select(Document).where(Document.source_id == document.source_id)
@@ -328,7 +330,7 @@ async def delete_document(document_id: UUID, request: Request) -> None:
                 await request.app.state.qdrant_store.set_document_eligibility(
                     str(version.id), False
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
                 record_degradation(
                     "document_delete_index_reconciliation",
                     document_id=str(version.id),

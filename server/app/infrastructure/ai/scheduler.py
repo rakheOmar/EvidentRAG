@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from time import monotonic, time
-from typing import AsyncContextManager, TypeVar
+from typing import TypeVar
 
 import httpx
 from redis.asyncio import Redis
@@ -53,7 +53,7 @@ class AIRequestScheduler:
     async def stream(
         self,
         bucket: str,
-        operation: Callable[[], AsyncContextManager[httpx.Response]],
+        operation: Callable[[], AbstractAsyncContextManager[httpx.Response]],
         *,
         retry_window_seconds: float | None = None,
     ) -> AsyncIterator[str]:
@@ -67,12 +67,11 @@ class AIRequestScheduler:
         while True:
             emitted = False
             try:
-                async with self.slot(bucket):
-                    async with operation() as response:
-                        response.raise_for_status()
-                        async for chunk in response.aiter_text():
-                            emitted = True
-                            yield chunk
+                async with self.slot(bucket), operation() as response:
+                    response.raise_for_status()
+                    async for chunk in response.aiter_text():
+                        emitted = True
+                        yield chunk
                 return
             except httpx.HTTPStatusError as exc:
                 if emitted or exc.response.status_code not in {

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import base64
+import hashlib
 import io
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -14,10 +14,10 @@ import httpx
 from qdrant_client.http.models import PointStruct
 from sqlalchemy import delete, select
 
-from app.infrastructure.db.models import Document, Evidence
-from app.infrastructure.qdrant.client import QdrantStore
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import record_degradation
+from app.infrastructure.db.models import Document, Evidence
+from app.infrastructure.qdrant.client import QdrantStore
 
 if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
@@ -42,8 +42,8 @@ def _processing_lease_active(document: object, lease_seconds: int) -> bool:
     if not isinstance(updated_at, datetime):
         return False
     if updated_at.tzinfo is None:
-        updated_at = updated_at.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - updated_at < timedelta(seconds=lease_seconds)
+        updated_at = updated_at.replace(tzinfo=UTC)
+    return datetime.now(UTC) - updated_at < timedelta(seconds=lease_seconds)
 
 
 def _document_title(document: object, path: Path) -> str:
@@ -116,11 +116,11 @@ def _extract_pdf(
     path,
 ) -> tuple[list[ExtractedChunk], list[ExtractedVisual], int, list[str]]:
     from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import (
         DocumentConverter,
         PdfFormatOption,
     )
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
 
     pipeline_options = PdfPipelineOptions(
         generate_page_images=True,
@@ -168,7 +168,7 @@ def _extract_pdf(
                     bounding_box=bounding_box,
                 )
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
             failed_visuals += 1
             record_degradation(
                 "document_visual_extraction",
@@ -481,7 +481,7 @@ class DocumentIngestionPipeline:
             await self._qdrant_store.set_document_eligibility(
                 str(document_id), eligible
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
             record_degradation(
                 "document_eligibility_reconciliation",
                 document_id=str(document_id),

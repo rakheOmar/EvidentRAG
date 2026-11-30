@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 
-
 _LIST_ITEM_PATTERN = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
 _STRUCTURAL_MARKDOWN_PATTERN = re.compile(
     r"^\s*(?:#{1,6}\s|```|\$\$|\||[-*+]\s+|\d+[.)]\s+)"

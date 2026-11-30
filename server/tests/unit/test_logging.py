@@ -24,12 +24,12 @@ def test_context_filter_adds_shared_deployment_context(monkeypatch) -> None:
 
     ContextFilter(settings).filter(record)
 
-    assert getattr(record, "service_name") == settings.otel.service_name
-    assert getattr(record, "environment") == settings.app.environment
-    assert getattr(record, "version") == "1.2.3"
-    assert getattr(record, "commit_hash") == "abc123"
-    assert getattr(record, "instance_id") == "instance-7"
-    assert getattr(record, "region") == "ap-south-1"
+    assert getattr(record, "service_name") == settings.otel.service_name  # noqa: B009 - The filter adds this attribute dynamically.
+    assert getattr(record, "environment") == settings.app.environment  # noqa: B009 - The filter adds this attribute dynamically.
+    assert getattr(record, "version") == "1.2.3"  # noqa: B009 - The filter adds this attribute dynamically.
+    assert getattr(record, "commit_hash") == "abc123"  # noqa: B009 - The filter adds this attribute dynamically.
+    assert getattr(record, "instance_id") == "instance-7"  # noqa: B009 - The filter adds this attribute dynamically.
+    assert getattr(record, "region") == "ap-south-1"  # noqa: B009 - The filter adds this attribute dynamically.
 
 
 def test_configure_logging_suppresses_duplicate_framework_events() -> None:

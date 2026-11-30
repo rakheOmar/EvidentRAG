@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
-from time import perf_counter
 import uuid
+from time import perf_counter
 
 from opentelemetry import trace
 from starlette.datastructures import Headers, MutableHeaders

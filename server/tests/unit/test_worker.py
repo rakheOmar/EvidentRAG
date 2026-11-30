@@ -110,8 +110,8 @@ async def test_run_message_pipeline_preserves_request_context_for_job(
 
 @pytest.mark.asyncio
 async def test_run_message_pipeline_skips_non_retryable_errors(monkeypatch) -> None:
-    from app.application.query_pipeline.query_pipeline import NonRetryablePipelineError
     from app import worker as worker_module
+    from app.application.query_pipeline.query_pipeline import NonRetryablePipelineError
 
     class FakeQueryPipeline:
         def __init__(self, **kwargs: object) -> None:

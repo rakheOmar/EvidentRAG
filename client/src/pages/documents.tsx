@@ -1,5 +1,4 @@
-import { AssistantRuntimeProvider, useAui } from "@assistant-ui/react";
-import { AuiProvider } from "@assistant-ui/store";
+import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { Tick02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -729,15 +728,6 @@ function DocumentsRuntime() {
 	);
 }
 
-function AuiProviderWrapper({ children }: { children: ReactNode }) {
-	const rootClient = useAui({}, { parent: null });
-	return <AuiProvider value={rootClient}>{children}</AuiProvider>;
-}
-
 export function DocumentsPage() {
-	return (
-		<AuiProviderWrapper>
-			<DocumentsRuntime />
-		</AuiProviderWrapper>
-	);
+	return <DocumentsRuntime />;
 }

@@ -107,7 +107,7 @@ class AragRouter:
                 span.set_attribute("evidentrag.route", route)
                 span.set_attribute("evidentrag.sub_query.count", len(sub_queries))
                 return RoutingResult(route=route, sub_queries=sub_queries)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
                 routing_context["outcome"] = "fallback"
                 routing_context["error_type"] = type(exc).__name__
                 span.record_exception(exc)

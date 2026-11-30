@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-import logging
 from time import perf_counter
 
 from fastapi import FastAPI
@@ -96,7 +96,7 @@ class TelemetryRuntime:
     def instrument_sqlalchemy(self, engine: object) -> None:
         if self._sqlalchemy_instrumented:
             return
-        sync_engine = getattr(engine, "sync_engine")
+        sync_engine = getattr(engine, "sync_engine")  # noqa: B009 - Engine is typed dynamically.
         self.sqlalchemy_instrumentor.instrument(
             engine=sync_engine,
             tracer_provider=self.tracer_provider,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Protocol, cast
 
@@ -227,7 +227,7 @@ class _FragileAssistantMessage:
 def _make_thread_messages() -> tuple[Thread, Message, Message]:
     thread = Thread(title="What is BERT", summary="")
     thread.id = uuid.uuid4()
-    thread.created_at = datetime.now(timezone.utc)
+    thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
 
     user_message = Message(
@@ -261,7 +261,7 @@ class _FakeConversationRouter:
     async def classify(self, query_text: str):
         class _Result:
             route = "conversation"
-            sub_queries: list[str] = []
+            sub_queries: list[str] = []  # noqa: RUF012 - This class attribute is intentionally shared.
 
         return _Result()
 
@@ -285,7 +285,7 @@ class _RecordingRouter:
 
         class _Result:
             route = "conversation"
-            sub_queries: list[str] = []
+            sub_queries: list[str] = []  # noqa: RUF012 - This class attribute is intentionally shared.
 
         return _Result()
 
@@ -471,7 +471,7 @@ async def test_query_pipeline_answers_conversation_route_from_thread_memory() ->
 
     thread = Thread(title="What is BERT", summary="Earlier the user asked about BERT.")
     thread.id = uuid.uuid4()
-    thread.created_at = datetime.now(timezone.utc)
+    thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
 
     prior_user = Message(
@@ -599,7 +599,7 @@ async def test_query_pipeline_routes_on_raw_query_despite_rewrite() -> None:
         title="BERT", summary="User has been asking about BERT pre-training."
     )
     thread.id = uuid.uuid4()
-    thread.created_at = datetime.now(timezone.utc)
+    thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
 
     user_message = Message(

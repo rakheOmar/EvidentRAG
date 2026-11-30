@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
 
@@ -21,11 +21,11 @@ class _FakeSession:
     def add(self, obj: object) -> None:
         if isinstance(obj, Thread) and obj.id is None:
             obj.id = uuid.uuid4()
-            obj.created_at = datetime.now(timezone.utc)
+            obj.created_at = datetime.now(UTC)
             obj.updated_at = obj.created_at
         if isinstance(obj, Message) and obj.id is None:
             obj.id = uuid.uuid4()
-            obj.created_at = datetime.now(timezone.utc)
+            obj.created_at = datetime.now(UTC)
             obj.updated_at = obj.created_at
         self.added.append(obj)
 

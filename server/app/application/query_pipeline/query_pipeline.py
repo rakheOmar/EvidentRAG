@@ -4,12 +4,11 @@ import asyncio
 import json
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from time import perf_counter
 from typing import TypedDict, cast
 
 import httpx
-
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
@@ -359,7 +358,7 @@ class QueryPipeline:
 
             assistant_message.status = "completed"
             assistant_message.completed_at = assistant_message.updated_at = (
-                datetime.now(timezone.utc)
+                datetime.now(UTC)
             )
             await session.commit()
 
@@ -416,7 +415,7 @@ class QueryPipeline:
 
         failed_message.status = "failed"
         failed_message.error_message = error_message
-        failed_message.updated_at = datetime.now(timezone.utc)
+        failed_message.updated_at = datetime.now(UTC)
 
         try:
             await session.commit()
@@ -496,7 +495,7 @@ class QueryPipeline:
                     ]
                 )
                 effective_query_text = rewritten.strip() or user_message.content_text
-            except Exception:
+            except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
                 effective_query_text = user_message.content_text
 
         return {
@@ -539,7 +538,7 @@ class QueryPipeline:
         ]
         try:
             summary = (await self._llm_client.generate(messages)).strip()
-        except Exception:
+        except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
             summary = (
                 thread.summary + f"\nUser: {user_text}\nAssistant: {answer_text}"
             ).strip()
@@ -1618,7 +1617,7 @@ class QueryPipeline:
             text = str(item["text"])
             raw_evidence_ids = item.get("evidence_ids", [])
             if not isinstance(raw_evidence_ids, list):
-                raise ValueError("evidence_ids must be a list")
+                raise ValueError("evidence_ids must be a list")  # noqa: TRY004 - Preserve the existing exception contract.
 
             resolved: list[str] = []
             for raw in raw_evidence_ids:
@@ -1689,7 +1688,7 @@ class QueryPipeline:
         message = json.dumps({"event": event, "data": data})
         try:
             await self._redis.publish(channel, message)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
             record_degradation(
                 "message_event_publish",
                 message_id=str(message_id),

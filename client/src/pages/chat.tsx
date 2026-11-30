@@ -1,16 +1,5 @@
-import {
-	AssistantRuntimeProvider,
-	useAui,
-	useAuiState,
-} from "@assistant-ui/react";
-import { AuiProvider } from "@assistant-ui/store";
-import {
-	type ReactNode,
-	useCallback,
-	useEffect,
-	useMemo,
-	useState,
-} from "react";
+import { AssistantRuntimeProvider, useAuiState } from "@assistant-ui/react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Thread } from "@/components/assistant-ui/thread";
 import { Header } from "@/components/chat/chat-header";
 import { AppShell, useSidebarState } from "@/components/chat/chat-sidebar";
@@ -107,14 +96,4 @@ const ChatLayoutWrapper = () => {
 	);
 };
 
-const AuiProviderWrapper = ({ children }: { children: ReactNode }) => {
-	const rootClient = useAui({}, { parent: null });
-
-	return <AuiProvider value={rootClient}>{children}</AuiProvider>;
-};
-
-export const ChatPage = () => (
-	<AuiProviderWrapper>
-		<ChatLayoutWrapper />
-	</AuiProviderWrapper>
-);
+export const ChatPage = () => <ChatLayoutWrapper />;

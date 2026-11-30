@@ -16,11 +16,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.core.config import get_settings
 from app.core.logging import configure_logging, reset_wide_event, set_wide_event
 from app.infrastructure.ai.scheduler import AIRequestScheduler
-from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.db.models import Base, Document, Evidence, Source
+from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.embeddings.embedding import EmbeddingClient
 from app.infrastructure.qdrant.client import QdrantStore
-
 
 DEFAULT_SEED_DIR = Path(__file__).with_name("demo-corpus")
 EMBEDDING_BATCH_SIZE = 16

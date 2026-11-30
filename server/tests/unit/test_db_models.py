@@ -9,13 +9,13 @@ from app.infrastructure.db.models import (
     Answer,
     Base,
     Document,
-    Evidence,
     ErmQueryEmbedding,
     ErmScore,
+    Evidence,
     Message,
     MessageEvidenceCandidate,
-    Source,
     Segment,
+    Source,
     Thread,
 )
 from app.infrastructure.db.session import create_engine

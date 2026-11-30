@@ -73,9 +73,9 @@ Run these before considering work complete (step 4 above).
 
 | Check | Command |
 |---|---|
-| Type check | `npm run typecheck` |
-| Tests | `npm test` |
-| Lint & Format | `npm run fix` then `npm run check` |
+| Type check | `bun run typecheck` |
+| Tests | `bun run test` |
+| Lint & Format | `bun run fix` then `bun run check` |
 
 ## Agent skills
 

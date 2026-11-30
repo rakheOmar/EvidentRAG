@@ -95,5 +95,5 @@ server/uv.lock merge=union
 *.mako linguist-language=Mako
 *.snapshot linguist-generated=true
 server/app/seed/snapshots/*.sql linguist-generated=true
-client/package-lock.json linguist-generated=true
+client/bun.lock linguist-generated=true
 server/uv.lock linguist-generated=true

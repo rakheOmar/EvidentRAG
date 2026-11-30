@@ -9,14 +9,13 @@ from app.application.query_pipeline.erm import hash_query_embedding
 from app.infrastructure.db.models import (
     Answer,
     Document,
-    Evidence,
     ErmQueryEmbedding,
     ErmScore,
+    Evidence,
     Message,
     Segment,
     Source,
 )
-
 
 pytestmark = pytest.mark.integration
 
@@ -71,6 +70,9 @@ def _sse_done_event(
                         "document_slug": f"evidence-doc-{thread_id[-8:]}",
                         "page": 1,
                         "context_header": "Passage from Evidence Doc, page 1.",
+                        "kind": "text",
+                        "asset_key": None,
+                        "asset_url": None,
                     }
                 },
                 "filename": f"evidence-doc-{thread_id[-8:]}.txt",
