@@ -57,7 +57,7 @@ async def get_document_asset(document_id: UUID, asset_name: str, request: Reques
             )
     path = request.app.state.document_storage.path(f"assets/{document_id}/{asset_name}")
     base_dir = request.app.state.document_storage.path(
-        "assets", str(document_id)
+        f"assets/{document_id}"
     ).resolve()
     if base_dir not in path.resolve().parents:
         raise HTTPException(
