@@ -166,6 +166,42 @@ The main groups are:
 
 > `.env.local` is gitignored and holds your real secrets. Never commit it.
 
+### Optional local OpenObserve
+
+OpenObserve is not started with the default stack. Set `ZO_ROOT_USER_EMAIL` and
+`ZO_ROOT_USER_PASSWORD` in your shell (or use Docker Compose's `--env-file`),
+then start it with `docker compose --profile observability up -d openobserve`.
+The UI is available at http://localhost:5080. The named volume persists its
+data and initial account; use a strong password and do not commit credentials.
+
+Configure both the API and worker processes with:
+
+```dotenv
+OTEL_ENABLED=true
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_ENDPOINT=http://openobserve:5080/api/default
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20<base64-email-colon-password>
+```
+
+For processes running on the host, replace `openobserve` with `localhost`.
+For Compose, put these settings in the gitignored `.env.docker` and recreate
+the backend and worker. Compose interpolation for the `ZO_ROOT_USER_*` values
+is separate from the backend/worker `env_file`: supply those values via the
+shell or `docker compose --env-file .env.docker ...`. Generate the Base64 token
+locally from `email:password`, treating it as a secret. HTTP/protobuf appends
+`/v1/traces` and `/v1/metrics` to the common endpoint; standard
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`
+instead specify full signal URLs, and signal-specific headers override common
+headers. OpenObserve ingestion credentials and transport should be secured
+appropriately outside local development.
+
+To optionally verify ingestion and query results against a running instance,
+set `TEST_OPENOBSERVE_URL` (for example `http://localhost:5080`),
+`TEST_OPENOBSERVE_EMAIL`, and `TEST_OPENOBSERVE_PASSWORD`, then run
+`cd server && uv run pytest tests/unit/test_otlp_http_integration.py`. This
+writes a test trace and metric to the default organization. Log shipping and
+dashboards are not included.
+
 
 ## Query routes
 
