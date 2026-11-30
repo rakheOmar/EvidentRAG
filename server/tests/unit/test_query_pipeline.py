@@ -4,14 +4,22 @@ import json
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import Protocol, cast
+from typing import ClassVar, Protocol, cast
 
+import httpx
 import pytest
 from sqlalchemy.exc import PendingRollbackError
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.application.query_pipeline.query_pipeline import CLIENT_ERROR_MESSAGE
-from app.infrastructure.db.models import Message, Thread
+from app.infrastructure.db.models import (
+    Answer,
+    Document,
+    Evidence,
+    Message,
+    MessageEvidenceCandidate,
+    Thread,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -53,6 +61,7 @@ class _FakeSession:
         self.rollback_calls = 0
         self._needs_rollback = False
         self.expire_identity_after_rollback = False
+        self.operations: list[str] = []
 
     async def scalar(self, statement):
         text = str(statement)
@@ -62,7 +71,7 @@ class _FakeSession:
             return None
         return None
 
-    async def get(self, model, object_id):
+    async def get(self, model, object_id) -> object | None:
         if model is Message and object_id == self.user_message.id:
             return self.user_message
         if model is Message and object_id == self._assistant_message_id:
@@ -84,9 +93,11 @@ class _FakeSession:
                 "UPDATE statement on table 'messages' expected to update 1 row(s); 0 were matched."
             )
         self.committed_statuses.append(self.assistant_message.status)
+        self.operations.append(f"commit:{self.assistant_message.status}")
 
     async def rollback(self) -> None:
         self.rollback_calls += 1
+        self.operations.append("rollback")
         self._needs_rollback = False
         if self.expire_identity_after_rollback and hasattr(
             self.assistant_message, "mark_identity_expired"
@@ -97,6 +108,7 @@ class _FakeSession:
 
     def add(self, obj: object) -> None:
         self.added_objects.append(obj)
+        self.operations.append(f"add:{type(obj).__name__}")
 
 
 class _FakeSessionContext:
@@ -261,7 +273,7 @@ class _FakeConversationRouter:
     async def classify(self, query_text: str):
         class _Result:
             route = "conversation"
-            sub_queries: list[str] = []  # noqa: RUF012 - This class attribute is intentionally shared.
+            sub_queries: ClassVar[list[str]] = []
 
         return _Result()
 
@@ -285,7 +297,7 @@ class _RecordingRouter:
 
         class _Result:
             route = "conversation"
-            sub_queries: list[str] = []  # noqa: RUF012 - This class attribute is intentionally shared.
+            sub_queries: ClassVar[list[str]] = []
 
         return _Result()
 
@@ -364,15 +376,24 @@ def test_query_pipeline_preserves_markdown_block_boundaries_when_joining_segment
 @pytest.mark.parametrize("route", ["comparison", "aggregation"])
 async def test_parallel_routes_isolate_database_sessions(route: str) -> None:
     from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.application.query_pipeline.retrieval import (
+        EvidenceRetriever,
+        RetrievalOutcome,
+    )
+
+    class RecordingRetriever(EvidenceRetriever):
+        def __init__(self) -> None:
+            super().__init__()
+            self.retrieval_sessions: list[object] = []
+
+        async def retrieve(self, session, query_text, **kwargs) -> RetrievalOutcome:
+            self.retrieval_sessions.append(session)
+            return {"evidence_ids": [], "candidates": [], "metadata": {}}
 
     class RecordingPipeline(QueryPipeline):
         def __init__(self, session_factory) -> None:
             super().__init__(session_factory=session_factory, redis=_FakeRedis())
-            self.retrieval_sessions: list[object] = []
-
-        async def _retrieve_evidence(self, session, *args, **kwargs):
-            self.retrieval_sessions.append(session)
-            return [], [], {}
+            self._retriever = RecordingRetriever()
 
     session_factory = _TokenSessionFactory()
     pipeline = RecordingPipeline(session_factory)
@@ -388,9 +409,10 @@ async def test_parallel_routes_isolate_database_sessions(route: str) -> None:
         ["BERT", "transformers"],
     )
 
-    assert len(pipeline.retrieval_sessions) == 2
-    assert len({id(session) for session in pipeline.retrieval_sessions}) == 2
-    assert main_session not in pipeline.retrieval_sessions
+    retriever = cast(RecordingRetriever, pipeline._retriever)
+    assert len(retriever.retrieval_sessions) == 2
+    assert len({id(session) for session in retriever.retrieval_sessions}) == 2
+    assert main_session not in retriever.retrieval_sessions
 
 
 @pytest.mark.asyncio
@@ -413,7 +435,7 @@ async def test_retrieval_rejects_qdrant_points_not_current_in_postgres() -> None
         SimpleNamespace(payload={"evidence_id": str(stale_id)}),
     ]
 
-    filtered = await pipeline._filter_retrievable_points(session, points)
+    filtered = await pipeline._retriever.filter_retrievable_points(session, points)
 
     assert filtered == [points[0]]
 
@@ -652,3 +674,763 @@ async def test_query_pipeline_routes_on_raw_query_despite_rewrite() -> None:
 
     route_event = _read_event(redis, 0)
     assert route_event["data"] == {"route": "conversation", "sub_queries": []}
+
+
+class _FakeEmbeddingClient:
+    def __init__(self, vector: list[float] | None = None) -> None:
+        self.vector = vector or [1.0, 0.0]
+        self.calls: list[list[str]] = []
+
+    async def embed_texts_async(self, texts):
+        self.calls.append(list(texts))
+        return [list(self.vector) for _ in texts]
+
+
+class _FakeQdrantStore:
+    def __init__(self, points) -> None:
+        self.points = points
+        self.calls: list[dict[str, object]] = []
+
+    async def hybrid_search(
+        self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+    ):
+        self.calls.append(
+            {"query_text": query_text, "dense_vector": list(dense_vector)}
+        )
+        return {"fused": list(self.points)}
+
+
+class _FakeRerankClient:
+    def __init__(self, results, *, error: Exception | None = None) -> None:
+        self.results = results
+        self.error = error
+        self.calls: list[dict[str, object]] = []
+
+    async def rerank(self, *, query, documents, top_n):
+        self.calls.append(
+            {"query": query, "documents": list(documents), "top_n": top_n}
+        )
+        if self.error is not None:
+            raise self.error
+        return [
+            SimpleNamespace(index=item["index"], relevance_score=item["score"])
+            for item in self.results
+        ]
+
+
+class _RerankSession:
+    def __init__(self, evidence, *, allowed_ids=None) -> None:
+        self.rows = list(evidence)
+        self.by_id = {row.id: row for row in evidence}
+        self.allowed_ids = set(self.by_id) if allowed_ids is None else set(allowed_ids)
+        self.added: list[object] = []
+        self.get_calls: list[uuid.UUID] = []
+
+    async def scalars(self, statement):
+        if "FROM evidence" in str(statement):
+            return list(self.rows)
+        return []
+
+    async def execute(self, statement):
+        text = str(statement)
+        if "FROM evidence" in text and "JOIN sources" in text:
+            return _FakeExecuteResult([eid for eid in self.allowed_ids])
+        return _FakeExecuteResult([])
+
+    async def get(self, model, object_id):
+        if model is Evidence:
+            self.get_calls.append(object_id)
+            return self.by_id.get(object_id)
+        return None
+
+    def add(self, obj: object) -> None:
+        self.added.append(obj)
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+def _make_rerank_evidence(count: int = 3) -> list[Evidence]:
+    document = Document(title="Test Document")
+    document.id = uuid.uuid4()
+    return [
+        Evidence(
+            id=uuid.uuid4(),
+            document_id=document.id,
+            document=document,
+            content=f"evidence {i}",
+            page=i + 1,
+            extra={},
+        )
+        for i in range(count)
+    ]
+
+
+def _make_rerank_points(evidence) -> list[SimpleNamespace]:
+    return [
+        SimpleNamespace(payload={"evidence_id": str(row.id)}, score=float(i))
+        for i, row in enumerate(evidence)
+    ]
+
+
+def _staged_candidates(
+    session: _RerankSession, stage: str
+) -> list[MessageEvidenceCandidate]:
+    return [
+        cast(MessageEvidenceCandidate, obj)
+        for obj in session.added
+        if getattr(obj, "stage", None) == stage
+    ]
+
+
+async def _boost_second_evidence(monkeypatch, evidence) -> None:
+    import app.application.query_pipeline.retrieval as retrieval_module
+    from app.application.query_pipeline.erm import ErmAdjustment
+
+    boosted_id = evidence[2].id
+
+    async def fake_load(session, *, query_embedding, evidence_ids):
+        assert query_embedding == [1.0, 0.0]
+        return {boosted_id: ErmAdjustment(multiplier=1.5, state="boost")}
+
+    monkeypatch.setattr(retrieval_module, "load_erm_adjustments", fake_load)
+
+
+@pytest.mark.asyncio
+async def test_simple_route_rerank_metadata_and_staged_candidates(monkeypatch) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    await _boost_second_evidence(monkeypatch, evidence)
+    session = _RerankSession(evidence)
+    rerank = _FakeRerankClient(
+        [
+            {"index": 0, "score": 0.9},
+            {"index": 1, "score": 0.8},
+            {"index": 2, "score": 0.7},
+        ]
+    )
+    llm = _FakeStreamingLLM('[{"text":"answer.","evidence_ids":[]}]')
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=redis,
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+        rerank_client=rerank,
+        llm_client=llm,
+    )
+    message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
+
+    payload = await pipeline._run_simple_route(session, message, "query text")
+
+    assert payload is not None
+    evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
+    assert [str(item["id"]) for item in evidence_payloads] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+    assert evidence_payloads[0]["erm_multiplier"] == 1.5
+    assert evidence_payloads[0]["erm_state"] == "boost"
+    assert "erm_state" not in evidence_payloads[1]
+
+    assert rerank.calls == [
+        {
+            "query": "query text",
+            "documents": [row.content for row in evidence],
+            "top_n": 5,
+        }
+    ]
+    assert len(_staged_candidates(session, "fused")) == 3
+    reranked = _staged_candidates(session, "reranked")
+    selected = _staged_candidates(session, "selected")
+    assert [str(row.evidence_id) for row in reranked] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+    assert [row.score for row in reranked] == pytest.approx([1.05, 0.9, 0.8])
+    assert reranked[0].extra == {"erm_multiplier": 1.5, "erm_state": "boost"}
+    assert reranked[1].extra == {}
+    assert [str(row.evidence_id) for row in selected] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+
+    steps = [
+        str(event["data"])
+        for _, event_text in redis.published
+        for event in [json.loads(event_text)]
+        if event["event"] == "content_parts"
+    ]
+    assert any("Reranking top-20 candidates via Cohere..." in step for step in steps)
+    rerank_index = next(
+        i
+        for i, step in enumerate(steps)
+        if "Reranking top-20 candidates via Cohere..." in step
+    )
+    generate_index = next(
+        i for i, step in enumerate(steps) if "Generating Answer..." in step
+    )
+    assert rerank_index < generate_index
+
+
+@pytest.mark.asyncio
+async def test_simple_route_rerank_fallback_keeps_original_order_without_metadata(
+    monkeypatch,
+) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    session = _RerankSession(evidence)
+    rerank = _FakeRerankClient([], error=httpx.TimeoutException("slow reranker"))
+    llm = _FakeStreamingLLM('[{"text":"answer.","evidence_ids":[]}]')
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=redis,
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+        rerank_client=rerank,
+        llm_client=llm,
+    )
+    message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
+
+    payload = await pipeline._run_simple_route(session, message, "query text")
+
+    assert payload is not None
+    evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
+    assert [str(item["id"]) for item in evidence_payloads] == [
+        str(row.id) for row in evidence
+    ]
+    assert all("erm_state" not in item for item in evidence_payloads)
+    assert _staged_candidates(session, "reranked") == []
+    assert _staged_candidates(session, "selected") == []
+    assert any(
+        "Reranking top-20 candidates via Cohere..." in str(json.loads(text)["data"])
+        for _, text in redis.published
+    )
+
+
+@pytest.mark.asyncio
+async def test_retrieve_evidence_returns_explicit_metadata_after_erm(
+    monkeypatch,
+) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    await _boost_second_evidence(monkeypatch, evidence)
+    rerank = _FakeRerankClient(
+        [
+            {"index": 0, "score": 0.9},
+            {"index": 1, "score": 0.8},
+            {"index": 2, "score": 0.7},
+        ]
+    )
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+        rerank_client=rerank,
+    )
+    session = _RerankSession(evidence)
+
+    outcome = await pipeline._retriever.retrieve(
+        session, "retrieval query", rerank_query="rerank query", top_n=2
+    )
+    ids = outcome["evidence_ids"]
+    candidates = outcome["candidates"]
+    metadata = outcome["metadata"]
+
+    assert ids == [evidence[2].id, evidence[0].id]
+    assert rerank.calls[0]["query"] == "rerank query"
+    assert rerank.calls[0]["top_n"] == 2
+    assert [candidate["evidence_id"] for candidate in candidates] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+    ]
+    assert metadata == {evidence[2].id: {"erm_multiplier": 1.5, "erm_state": "boost"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expect_raise"),
+    [
+        (httpx.TimeoutException("slow reranker"), False),
+        (
+            httpx.HTTPStatusError(
+                "unauthorized",
+                request=httpx.Request("POST", "https://example.test/rerank"),
+                response=httpx.Response(401),
+            ),
+            True,
+        ),
+    ],
+)
+async def test_retrieve_evidence_rerank_error_paths(error, expect_raise) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    rerank = _FakeRerankClient([], error=error)
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+        rerank_client=rerank,
+    )
+    session = _RerankSession(evidence)
+
+    if expect_raise:
+        with pytest.raises(httpx.HTTPStatusError):
+            await pipeline._retriever.retrieve(session, "query", top_n=2)
+        return
+
+    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    ids = outcome["evidence_ids"]
+    candidates = outcome["candidates"]
+    metadata = outcome["metadata"]
+    assert ids == [evidence[0].id, evidence[1].id]
+    assert [candidate["evidence_id"] for candidate in candidates] == [
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+    assert metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_rerank_evidence_ids_returns_explicit_metadata(monkeypatch) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    await _boost_second_evidence(monkeypatch, evidence)
+    rerank = _FakeRerankClient(
+        [
+            {"index": 0, "score": 0.9},
+            {"index": 1, "score": 0.8},
+            {"index": 2, "score": 0.7},
+        ]
+    )
+    embedding = _FakeEmbeddingClient()
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=embedding,
+        rerank_client=rerank,
+    )
+    session = _RerankSession(evidence)
+
+    outcome = await pipeline._retriever.rerank_evidence_ids(
+        session, "query text", [row.id for row in evidence], top_n=2
+    )
+    ids = outcome["evidence_ids"]
+    candidates = outcome["candidates"]
+    metadata = outcome["metadata"]
+
+    assert ids == [evidence[2].id, evidence[0].id]
+    assert rerank.calls[0]["query"] == "query text"
+    assert rerank.calls[0]["top_n"] == 2
+    assert embedding.calls == [["query text"]]
+    assert [candidate["evidence_id"] for candidate in candidates] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+    ]
+    assert metadata == {evidence[2].id: {"erm_multiplier": 1.5, "erm_state": "boost"}}
+
+
+@pytest.mark.asyncio
+async def test_rerank_evidence_ids_fallback_keeps_candidates_without_metadata() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    rerank = _FakeRerankClient([], error=httpx.TimeoutException("slow reranker"))
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=_FakeEmbeddingClient(),
+        rerank_client=rerank,
+    )
+    session = _RerankSession(evidence)
+
+    outcome = await pipeline._retriever.rerank_evidence_ids(
+        session, "query text", [row.id for row in evidence], top_n=2
+    )
+    ids = outcome["evidence_ids"]
+    candidates = outcome["candidates"]
+    metadata = outcome["metadata"]
+
+    assert ids == [evidence[0].id, evidence[1].id]
+    assert [candidate["evidence_id"] for candidate in candidates] == [
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+    assert metadata == {}
+
+
+@pytest.mark.asyncio
+async def test_retrieval_paths_without_rerank_client() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+    )
+    session = _RerankSession(evidence)
+
+    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    assert outcome["evidence_ids"] == [evidence[0].id, evidence[1].id]
+    assert len(outcome["candidates"]) == 2
+    assert outcome["metadata"] == {}
+
+    reranked = await pipeline._retriever.rerank_evidence_ids(
+        session, "query", [row.id for row in evidence], top_n=2
+    )
+    assert reranked["evidence_ids"] == [evidence[0].id, evidence[1].id]
+    assert reranked["candidates"] == []
+    assert reranked["metadata"] == {}
+
+
+@pytest.mark.asyncio
+async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    evidence = _make_rerank_evidence()
+    await _boost_second_evidence(monkeypatch, evidence)
+    first_session = _RerankSession(evidence)
+    pipeline = QueryPipeline(
+        session_factory=None,
+        redis=_FakeRedis(),
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(_make_rerank_points(evidence)),
+        rerank_client=_FakeRerankClient(
+            [
+                {"index": 0, "score": 0.9},
+                {"index": 1, "score": 0.8},
+                {"index": 2, "score": 0.7},
+            ]
+        ),
+        llm_client=_FakeStreamingLLM('[{"text":"answer.","evidence_ids":[]}]'),
+    )
+    message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
+
+    first_payload = await pipeline._run_simple_route(
+        first_session, message, "query text"
+    )
+    assert first_payload is not None
+    first_evidence = cast(list[dict[str, object]], first_payload["evidence"])
+    assert first_evidence[0].get("erm_state") == "boost"
+
+    pipeline._retriever._rerank_client = None
+    second_session = _RerankSession(evidence)
+    second_payload = await pipeline._run_simple_route(
+        second_session, message, "query text"
+    )
+
+    assert not hasattr(pipeline, "_last_erm_metadata")
+    assert second_payload is not None
+    second_evidence = cast(list[dict[str, object]], second_payload["evidence"])
+    assert all("erm_state" not in item for item in second_evidence)
+    assert _staged_candidates(second_session, "reranked") == []
+
+
+@pytest.mark.asyncio
+async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
+    from app.application.query_pipeline.retrieval import EvidenceRetriever
+
+    class _LimitsRecordingQdrant:
+        def __init__(self) -> None:
+            self.limits: tuple[int, int, int] | None = None
+
+        async def hybrid_search(
+            self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+        ):
+            self.limits = (dense_limit, sparse_limit, fused_limit)
+            return []
+
+    store = _LimitsRecordingQdrant()
+    retriever = EvidenceRetriever(
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=store,
+    )
+
+    results, vector = await retriever.search("query")
+
+    assert results == []
+    assert vector == [1.0, 0.0]
+    assert store.limits == (20, 20, 20)
+
+
+@pytest.mark.asyncio
+async def test_retriever_without_clients_returns_empty_outcome() -> None:
+    from app.application.query_pipeline.retrieval import EvidenceRetriever
+
+    outcome = await EvidenceRetriever().retrieve(object(), "query")
+
+    assert outcome == {"evidence_ids": [], "candidates": [], "metadata": {}}
+
+
+@pytest.mark.asyncio
+async def test_retriever_rerank_fused_returns_ranked_results_without_staging(
+    monkeypatch,
+) -> None:
+    from app.application.query_pipeline.retrieval import EvidenceRetriever
+
+    evidence = _make_rerank_evidence()
+    await _boost_second_evidence(monkeypatch, evidence)
+    session = _RerankSession(evidence)
+    retriever = EvidenceRetriever(
+        rerank_client=_FakeRerankClient(
+            [
+                {"index": 0, "score": 0.9},
+                {"index": 1, "score": 0.8},
+                {"index": 2, "score": 0.7},
+            ]
+        ),
+    )
+
+    outcome = await retriever.rerank_fused(
+        session,
+        query_text="query text",
+        query_embedding=[1.0, 0.0],
+        fused_points=_make_rerank_points(evidence),
+    )
+
+    assert [str(item) for item in outcome["evidence_ids"]] == [
+        str(evidence[2].id),
+        str(evidence[0].id),
+        str(evidence[1].id),
+    ]
+    assert [row["score"] for row in outcome["ranked"]] == pytest.approx(
+        [1.05, 0.9, 0.8]
+    )
+    assert outcome["metadata"] == {
+        evidence[2].id: {"erm_multiplier": 1.5, "erm_state": "boost"}
+    }
+    assert session.added == []
+
+
+class _FailingStreamLLM:
+    """Streams a partial answer, then drops the connection before finishing."""
+
+    def __init__(self, chunk: str, error: Exception) -> None:
+        self.chunk = chunk
+        self.error = error
+        self.stream_calls: list[object] = []
+
+    async def generate(self, messages, model=None) -> str:
+        return "standalone query"
+
+    async def generate_stream(self, messages):
+        self.stream_calls.append(messages)
+        yield self.chunk
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_marks_failed_and_publishes_error_done() -> None:
+    """A dropped answer stream must reach the client as a failed turn, not a
+    completed one that happens to contain partial text."""
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    stream_error = httpx.ReadError("upstream stream dropped")
+    llm = _FailingStreamLLM('[{"text":"Partial', stream_error)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+
+    with pytest.raises(httpx.ReadError) as raised:
+        await pipeline.run(assistant_message.id)
+
+    assert raised.value is stream_error
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    assert "completed" not in session.committed_statuses
+    assert session.committed_statuses[-1] == "failed"
+    assert not any(isinstance(obj, Answer) for obj in session.added_objects)
+
+    done_events = [
+        _read_event(redis, index)
+        for index in range(len(redis.published))
+        if _read_event(redis, index)["event"] == "done"
+    ]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+    assert done_data["error_message"] == CLIENT_ERROR_MESSAGE
+    assert done_data["content_parts"] == []
+    assert done_data["message_id"] == str(assistant_message.id)
+
+    # The partial chunk was streamed to the client but must not be the final answer.
+    assert any(
+        event["event"] == "content_parts" and "Partial" in str(event["data"])
+        for event in (
+            _read_event(redis, index) for index in range(len(redis.published))
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_malformed_evidence_ids_rolls_back_pending_answer_before_failure() -> (
+    None
+):
+    """Malformed evidence_ids raise after the Answer is added to the session.
+
+    The transaction boundary must roll back *before* the failed status is
+    committed, so no successful commit carries the half-built answer.
+
+    Limitation: the fake session only records calls. It cannot prove that a
+    real database discarded the pending Answer row; that requires a
+    service-backed Postgres test with a disposable database.
+    """
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FakeStreamingLLM('[{"text":"Bad citation.","evidence_ids":"not-a-list"}]')
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+
+    with pytest.raises(ValueError, match="evidence_ids must be a list"):
+        await pipeline.run(assistant_message.id)
+
+    pending_answer = [
+        index
+        for index, operation in enumerate(session.operations)
+        if operation == "add:Answer"
+    ]
+    assert len(pending_answer) == 1
+    rollback_index = session.operations.index("rollback")
+    failed_commit_index = session.operations.index("commit:failed")
+    assert pending_answer[0] < rollback_index < failed_commit_index
+    assert "commit:completed" not in session.operations
+    assert session.rollback_calls == 1
+    assert session.committed_statuses == ["running", "running", "failed"]
+
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    done_event = _read_event(redis, -1)
+    done_data = cast(dict[str, object], done_event["data"])
+    assert done_event["event"] == "done"
+    assert done_data["error"] is True
+    assert done_data["content_parts"] == []
+
+
+class _MissingEvidenceSession(_FakeSession):
+    """A Qdrant hit stays eligible, but its evidence row is gone at generation."""
+
+    def __init__(
+        self,
+        thread,
+        user_message,
+        assistant_message,
+        *,
+        evidence: list[Evidence],
+        eligible_ids: list[uuid.UUID],
+    ) -> None:
+        super().__init__(thread, user_message, assistant_message)
+        self.evidence_by_id = {row.id: row for row in evidence}
+        self.eligible_ids = set(eligible_ids)
+
+    async def get(self, model, object_id):
+        if model is Evidence:
+            return self.evidence_by_id.get(object_id)
+        return await super().get(model, object_id)
+
+    async def scalars(self, statement):
+        if "FROM evidence" in str(statement):
+            return SimpleNamespace(all=lambda: list(self.evidence_by_id.values()))
+        raise AssertionError(f"unexpected scalars query: {statement}")
+
+    async def execute(self, statement):
+        text = str(statement)
+        if "FROM evidence" in text and "JOIN sources" in text:
+            return _FakeExecuteResult(list(self.eligible_ids))
+        return await super().execute(statement)
+
+
+@pytest.mark.asyncio
+async def test_stale_evidence_hit_is_skipped_without_failing_the_answer(
+    monkeypatch,
+) -> None:
+    """Feasible missing-evidence behavior: an eligible Qdrant point whose row
+    disappeared is degraded, not cited, and does not abort a valid answer."""
+    from app.application.query_pipeline import answer_generation as answer_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    degradations: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        answer_module,
+        "record_degradation",
+        lambda name, **fields: degradations.append({"name": name, **fields}),
+    )
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    present = _make_rerank_evidence(1)[0]
+    missing_id = uuid.uuid4()
+    session = _MissingEvidenceSession(
+        thread,
+        user_message,
+        cast(_AssistantMessageLike, assistant_message),
+        evidence=[present],
+        eligible_ids=[present.id, missing_id],
+    )
+    points = _make_rerank_points([present]) + [
+        SimpleNamespace(payload={"evidence_id": str(missing_id)}, score=0.5)
+    ]
+    llm = _RewriteLLM(
+        rewritten="rewritten query",
+        stream_response=(
+            f'[{{"text":"Answer.","evidence_ids":["{present.id}","{missing_id}"]}}]'
+        ),
+    )
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        embedding_client=_FakeEmbeddingClient(),
+        qdrant_store=_FakeQdrantStore(points),
+        llm_client=llm,
+    )
+
+    await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "completed"
+    done_event = _read_event(redis, -1)
+    done_data = cast(dict[str, object], done_event["data"])
+    assert done_event["event"] == "done"
+    assert done_data["error"] is False
+
+    evidence_ids = [
+        ev["id"] for ev in cast(list[dict[str, object]], done_data["evidence"])
+    ]
+    assert evidence_ids == [str(present.id)]
+    assert missing_id not in evidence_ids
+    segment = cast(list[dict[str, object]], done_data["segments"])[0]
+    assert segment["evidence_ids"] == [str(present.id)]
+    assert degradations == [
+        {"name": "missing_evidence", "evidence_id": str(missing_id)}
+    ]
