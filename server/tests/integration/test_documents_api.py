@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.infrastructure.db.models import Document, Source
+from app.infrastructure.storage.local import LocalDocumentStorage
 
 pytestmark = pytest.mark.integration
 
@@ -161,3 +162,23 @@ def test_document_retry_and_delete_tombstones_source(client) -> None:
             assert source.deleted_at is not None
 
     client.portal.call(_assert_tombstone)
+
+
+def test_document_asset_serves_requested_png(client, tmp_path) -> None:
+    _configure_document_dependencies(client)
+    uploaded = _upload(client)
+    document_id = uploaded["document_id"]
+    assert isinstance(document_id, str)
+
+    storage = LocalDocumentStorage(str(tmp_path))
+    client.app.state.document_storage = storage
+    asset_bytes = b"\x89PNG\r\n\x1a\n"
+    storage.write(f"assets/{document_id}/0.png", asset_bytes)
+
+    served = client.get(f"/api/v1/documents/{document_id}/assets/0.png")
+    missing = client.get(f"/api/v1/documents/{document_id}/assets/9.png")
+
+    assert served.status_code == 200
+    assert served.headers["content-type"] == "image/png"
+    assert served.content == asset_bytes
+    assert missing.status_code == 404
