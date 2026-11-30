@@ -6,78 +6,37 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import TypedDict, cast
+from typing import cast
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
+from app.application.query_pipeline.answer_generation import AnswerGenerator
 from app.application.query_pipeline.content_parts import (
     answer_content_parts,
     reasoning_part,
-    text_part,
 )
-from app.application.query_pipeline.erm import (
-    ErmAdjustment,
-    load_erm_adjustments,
+from app.application.query_pipeline.conversation_context import ConversationMemory
+from app.application.query_pipeline.errors import (
+    AnswerGenerationError,
+    NonRetryablePipelineError,
+    NoRelevantEvidenceError,
 )
-from app.application.query_pipeline.json_stream_parser import (
-    JsonStreamParser,
-    join_segment_texts,
+from app.application.query_pipeline.retrieval import (
+    EvidenceRetriever,
+    FusedRerankOutcome,
+    candidate_rows,
 )
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import record_degradation
 from app.infrastructure.db.models import (
-    Answer,
-    Document,
     Evidence,
     Message,
     MessageEvidenceCandidate,
-    Segment,
-    Source,
     Thread,
 )
 from app.infrastructure.llm.context_manager import ContextManager
-
-
-def _candidate_rows(by_id, evidence_ids: list[uuid.UUID]) -> list[dict[str, object]]:
-    return [
-        {
-            "evidence_id": str(evidence_id),
-            "document_title": by_id[evidence_id].document.title,
-            "page": by_id[evidence_id].page,
-            "snippet": by_id[evidence_id].content[:160],
-        }
-        for evidence_id in evidence_ids
-    ]
-
-
-class NonRetryablePipelineError(Exception):
-    """Raised for conditions that cannot succeed on retry (e.g. the target
-    message no longer exists). The worker should not re-enqueue these."""
-
-
-class AnswerGenerationError(NonRetryablePipelineError):
-    """Raised when the model cannot produce a usable structured answer."""
-
-
-class NoRelevantEvidenceError(NonRetryablePipelineError):
-    """Raised when retrieval found no eligible evidence for the query."""
-
-
-class ConversationContext(TypedDict):
-    conversation_history: str | None
-    context_prefix: str | None
-    effective_query_text: str
-
-
-class RankedEvidenceResult(TypedDict):
-    evidence_id: uuid.UUID
-    index: int
-    metadata: dict[str, object] | None
-    score: float
-
 
 MARKDOWN_SEGMENT_INSTRUCTION = (
     'Each object must have a "text" key and an "evidence_ids" key. '
@@ -188,16 +147,23 @@ class QueryPipeline:
     ) -> None:
         self._session_factory = session_factory
         self._redis = redis
-        self._embedding_client = embedding_client
-        self._qdrant_store = qdrant_store
-        self._rerank_client = rerank_client
-        self._llm_client = llm_client
-        self._context_manager = getattr(
-            llm_client, "context_manager", ContextManager("unknown")
+        self._retriever = EvidenceRetriever(
+            embedding_client=embedding_client,
+            qdrant_store=qdrant_store,
+            rerank_client=rerank_client,
         )
+        self._llm_client = llm_client
+        self._conversation = ConversationMemory(llm_client)
         self._arag_router = arag_router
         self._last_publish_at: float | None = None
-        self._last_erm_metadata: dict[uuid.UUID, dict[str, object]] = {}
+        self._answer_generator = AnswerGenerator(
+            llm_client=llm_client,
+            context_manager=getattr(
+                llm_client, "context_manager", ContextManager("unknown")
+            ),
+            publish=self._publish,
+            default_system_prompt=SIMPLE_SYSTEM_PROMPT,
+        )
 
     async def run(self, message_id) -> None:
         started_at = perf_counter()
@@ -207,7 +173,6 @@ class QueryPipeline:
         }
 
         async with self._session_factory() as session:
-            self._last_erm_metadata = {}
             assistant_message = await session.scalar(
                 select(Message)
                 .options(selectinload(Message.thread))
@@ -234,7 +199,7 @@ class QueryPipeline:
             assistant_message_id_str = str(assistant_message_id)
             thread_id_str = str(thread.id)
 
-            context = await self._build_conversation_context(
+            context = await self._conversation.build_context(
                 session, thread, user_message
             )
             effective_query_text = context["effective_query_text"]
@@ -383,7 +348,7 @@ class QueryPipeline:
                         "error": False,
                     },
                 )
-                await self._update_thread_summary(
+                await self._conversation.update_summary(
                     session,
                     thread,
                     user_message.content_text,
@@ -427,124 +392,6 @@ class QueryPipeline:
                 outcome="error",
             )
 
-    async def _build_conversation_context(
-        self,
-        session,
-        thread: Thread,
-        user_message: Message,
-    ) -> ConversationContext:
-        messages = (
-            await session.execute(
-                select(Message)
-                .options(selectinload(Message.answer))
-                .where(
-                    Message.thread_id == thread.id,
-                    Message.position <= user_message.position,
-                )
-                .order_by(Message.position)
-            )
-        ).scalars()
-        prior_messages = [
-            message for message in messages if message.id != user_message.id
-        ]
-
-        transcript_lines: list[str] = []
-        for message in prior_messages:
-            if message.role == "assistant":
-                content = (
-                    message.answer.full_text
-                    if message.answer is not None
-                    else message.content_text
-                )
-            else:
-                content = message.content_text
-            if not content.strip():
-                continue
-            transcript_lines.append(f"{message.role.title()}: {content.strip()}")
-
-        recent_lines = transcript_lines[-6:]
-        context_prefix = ""
-        if thread.summary.strip():
-            context_prefix += f"Prior thread summary:\n{thread.summary.strip()}\n\n"
-        if recent_lines:
-            context_prefix += (
-                "Recent conversation:\n" + "\n".join(recent_lines) + "\n\n"
-            )
-
-        effective_query_text = user_message.content_text
-        if context_prefix and self._llm_client is not None:
-            try:
-                rewritten = await self._llm_client.generate(
-                    [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Rewrite the user's latest message into a single "
-                                "standalone retrieval query using the conversation "
-                                "context. Output ONLY the query and never answer it or "
-                                "add any explanation."
-                            ),
-                        },
-                        {
-                            "role": "user",
-                            "content": (
-                                f"{context_prefix}Latest user message:\n"
-                                f"{user_message.content_text}"
-                            ),
-                        },
-                    ]
-                )
-                effective_query_text = rewritten.strip() or user_message.content_text
-            except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
-                effective_query_text = user_message.content_text
-
-        return {
-            "conversation_history": "\n".join(transcript_lines).strip() or None,
-            "context_prefix": context_prefix.strip() or None,
-            "effective_query_text": effective_query_text,
-        }
-
-    async def _update_thread_summary(
-        self,
-        session,
-        thread: Thread,
-        user_text: str,
-        answer_text: str,
-    ) -> None:
-        if self._llm_client is None:
-            thread.summary = (
-                thread.summary + f"\nUser: {user_text}\nAssistant: {answer_text}"
-            ).strip()[:2000]
-            await session.commit()
-            return
-
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Update the conversation summary for a chat thread. Keep the "
-                    "summary concise, factual, and useful for follow-up retrieval. "
-                    "Return plain text only."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Existing summary:\n{thread.summary or '(none)'}\n\n"
-                    f"New user message:\n{user_text}\n\n"
-                    f"New assistant answer:\n{answer_text}"
-                ),
-            },
-        ]
-        try:
-            summary = (await self._llm_client.generate(messages)).strip()
-        except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
-            summary = (
-                thread.summary + f"\nUser: {user_text}\nAssistant: {answer_text}"
-            ).strip()
-        thread.summary = summary[:4000]
-        await session.commit()
-
     async def _run_simple_route(
         self,
         session,
@@ -561,24 +408,17 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, "Routing Query via Simple Route...")
 
-        if self._embedding_client is None or self._qdrant_store is None:
+        if not self._retriever.can_retrieve:
             return None
 
-        dense_vector = (await self._embedding_client.embed_texts_async([query_text]))[0]
-        search_results = await self._qdrant_store.hybrid_search(
-            query_text=query_text,
-            dense_vector=dense_vector,
-            dense_limit=20,
-            sparse_limit=20,
-            fused_limit=20,
-        )
+        search_results, dense_vector = await self._retriever.search(query_text)
         if isinstance(search_results, dict):
             search_results = {
-                stage: await self._filter_retrievable_points(session, points)
+                stage: await self._retriever.filter_retrievable_points(session, points)
                 for stage, points in search_results.items()
             }
         else:
-            search_results = await self._filter_retrievable_points(
+            search_results = await self._retriever.filter_retrievable_points(
                 session, search_results
             )
         await self._publish(
@@ -616,7 +456,7 @@ class QueryPipeline:
                 candidate
                 for evidence_id in trace_evidence_ids
                 if evidence_id in trace_by_id
-                for candidate in _candidate_rows(trace_by_id, [evidence_id])
+                for candidate in candidate_rows(trace_by_id, [evidence_id])
             ]
             self._trace_retrieval(
                 reasoning_trace,
@@ -637,7 +477,8 @@ class QueryPipeline:
             if raw_eid is None:
                 continue
             selected_evidence_ids.append(uuid.UUID(str(raw_eid)))
-        if self._rerank_client is not None and fused_points:
+        evidence_metadata: dict[uuid.UUID, dict[str, object]] = {}
+        if self._retriever.rerank_client is not None and fused_points:
             await self._publish(
                 message.id,
                 "content_parts",
@@ -650,140 +491,28 @@ class QueryPipeline:
             self._trace_step(
                 reasoning_trace, "Reranking top-20 candidates via Cohere..."
             )
-            selected_evidence_ids = await self._rerank_fused_candidates(
+            outcome = await self._rerank_fused_candidates(
                 session, message, query_text, dense_vector, fused_points
             )
+            selected_evidence_ids = outcome["evidence_ids"]
+            evidence_metadata = outcome["metadata"]
 
         if wide_event is not None:
             wide_event["rerank_count"] = len(selected_evidence_ids)
 
         if self._llm_client is not None and selected_evidence_ids:
-            return await self._generate_and_persist_answer(
+            return await self._answer_generator.generate_and_persist(
                 session,
                 message,
                 query_text,
                 selected_evidence_ids,
                 SIMPLE_SYSTEM_PROMPT,
                 context_prefix=context_prefix,
-                evidence_metadata=getattr(self, "_last_erm_metadata", None),
+                evidence_metadata=evidence_metadata,
                 reasoning_trace=reasoning_trace,
             )
 
         return None
-
-    def _handle_rerank_error(self, exc: Exception, candidate_count: int) -> bool:
-        if isinstance(exc, httpx.TimeoutException):
-            record_degradation(
-                "rerank",
-                reason="timeout",
-                error_type=type(exc).__name__,
-                candidate_count=candidate_count,
-            )
-            return True
-        if isinstance(exc, httpx.HTTPStatusError):
-            if exc.response.status_code not in {408, 429, 500, 502, 503, 504}:
-                return False
-            record_degradation(
-                "rerank",
-                reason="upstream_status",
-                status_code=exc.response.status_code,
-                candidate_count=candidate_count,
-            )
-            return True
-        return False
-
-    async def _retrieve_evidence(
-        self,
-        session,
-        query_text: str,
-        rerank_query: str | None = None,
-        top_n: int = 5,
-        rerank: bool = True,
-    ) -> tuple[
-        list[uuid.UUID], list[dict[str, object]], dict[uuid.UUID, dict[str, object]]
-    ]:
-        if self._embedding_client is None or self._qdrant_store is None:
-            return [], [], {}
-
-        dense_vector = (await self._embedding_client.embed_texts_async([query_text]))[0]
-        search_results = await self._qdrant_store.hybrid_search(
-            query_text=query_text,
-            dense_vector=dense_vector,
-            dense_limit=20,
-            sparse_limit=20,
-            fused_limit=20,
-        )
-        fused_points = (
-            search_results.get("fused", [])
-            if isinstance(search_results, dict)
-            else search_results
-        )
-        fused_points = await self._filter_retrievable_points(session, fused_points)
-        if not fused_points:
-            return [], [], {}
-
-        rerank_q = rerank_query or query_text
-        documents: list[str] = []
-        evidence_ids: list[uuid.UUID] = []
-        candidates: list[dict[str, object]] = []
-
-        referenced: list[uuid.UUID] = []
-        for point in fused_points:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            referenced.append(uuid.UUID(str(raw_eid)))
-        by_id: dict[uuid.UUID, Evidence] = {}
-        if referenced:
-            rows = await session.scalars(
-                select(Evidence)
-                .where(Evidence.id.in_(referenced))
-                .options(selectinload(Evidence.document))
-            )
-            by_id = {row.id: row for row in rows}
-
-        for evidence_id in referenced:
-            evidence = by_id.get(evidence_id)
-            if evidence is None:
-                continue
-            documents.append(evidence.content)
-            evidence_ids.append(evidence_id)
-            candidates.append(
-                {
-                    "evidence_id": str(evidence_id),
-                    "document_title": evidence.document.title,
-                    "page": evidence.page,
-                    "snippet": evidence.content[:160],
-                }
-            )
-
-        if self._rerank_client is not None and rerank:
-            try:
-                results = await self._rerank_client.rerank(
-                    query=rerank_q,
-                    documents=documents,
-                    top_n=top_n,
-                )
-            except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
-                if not self._handle_rerank_error(exc, len(documents)):
-                    raise
-                return evidence_ids[:top_n], candidates[:top_n], {}
-            ranked = await self._apply_erm_to_ranked_results(
-                session,
-                query_embedding=dense_vector,
-                evidence_ids=evidence_ids,
-                results=results,
-            )
-            selected = [item["evidence_id"] for item in ranked[:top_n]]
-            selected_candidates = [candidates[item["index"]] for item in ranked[:top_n]]
-            evidence_metadata = {
-                item["evidence_id"]: item["metadata"]
-                for item in ranked[:top_n]
-                if item["metadata"]
-            }
-            return selected, selected_candidates, evidence_metadata
-
-        return evidence_ids[:top_n], candidates[:top_n], {}
 
     async def _retrieve_evidence_isolated(
         self,
@@ -796,65 +525,18 @@ class QueryPipeline:
         list[uuid.UUID], list[dict[str, object]], dict[uuid.UUID, dict[str, object]]
     ]:
         async with self._session_factory() as retrieval_session:
-            return await self._retrieve_evidence(
+            outcome = await self._retriever.retrieve(
                 retrieval_session,
                 query_text,
                 rerank_query=rerank_query,
                 top_n=top_n,
                 rerank=rerank,
             )
-
-    async def _rerank_evidence_ids(
-        self,
-        session,
-        query_text: str,
-        evidence_ids: list[uuid.UUID],
-        top_n: int,
-    ) -> tuple[
-        list[uuid.UUID], list[dict[str, object]], dict[uuid.UUID, dict[str, object]]
-    ]:
-        if self._rerank_client is None:
-            return evidence_ids[:top_n], [], {}
-
-        rows = await session.scalars(
-            select(Evidence)
-            .where(Evidence.id.in_(evidence_ids))
-            .options(selectinload(Evidence.document))
-        )
-        by_id = {row.id: row for row in rows}
-        ordered_ids = [
-            evidence_id for evidence_id in evidence_ids if evidence_id in by_id
-        ]
-        documents = [by_id[evidence_id].content for evidence_id in ordered_ids]
-        try:
-            results = await self._rerank_client.rerank(
-                query=query_text,
-                documents=documents,
-                top_n=top_n,
+            return (
+                outcome["evidence_ids"],
+                outcome["candidates"],
+                outcome["metadata"],
             )
-        except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
-            if not self._handle_rerank_error(exc, len(documents)):
-                raise
-            selected_ids = ordered_ids[:top_n]
-            return selected_ids, _candidate_rows(by_id, selected_ids), {}
-
-        ranked = await self._apply_erm_to_ranked_results(
-            session,
-            query_embedding=(
-                await self._embedding_client.embed_texts_async([query_text])
-            )[0]
-            if self._embedding_client is not None
-            else [],
-            evidence_ids=ordered_ids,
-            results=results,
-        )
-        selected_ids = [item["evidence_id"] for item in ranked[:top_n]]
-        metadata = {
-            item["evidence_id"]: item["metadata"]
-            for item in ranked[:top_n]
-            if item["metadata"]
-        }
-        return selected_ids, _candidate_rows(by_id, selected_ids), metadata
 
     async def _run_multi_hop_route(
         self,
@@ -886,9 +568,10 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, step_text)
 
-            evidence_ids, candidates, metadata = await self._retrieve_evidence(
-                session, sub_query
-            )
+            retrieval = await self._retriever.retrieve(session, sub_query)
+            evidence_ids = retrieval["evidence_ids"]
+            candidates = retrieval["candidates"]
+            metadata = retrieval["metadata"]
             all_evidence_ids.extend(evidence_ids)
             evidence_metadata_by_id.update(metadata)
             self._trace_retrieval(
@@ -958,7 +641,7 @@ class QueryPipeline:
         )
 
         if self._llm_client is not None and unique_evidence:
-            return await self._generate_and_persist_answer(
+            return await self._answer_generator.generate_and_persist(
                 session,
                 message,
                 query_text,
@@ -1023,20 +706,19 @@ class QueryPipeline:
                     seen.add(eid)
                     all_evidence_ids.append(eid)
 
-        if self._rerank_client is not None and all_evidence_ids:
+        if self._retriever.rerank_client is not None and all_evidence_ids:
             await self._publish(
                 message.id,
                 "content_parts",
                 {"parts": [reasoning_part("Ranking merged evidence...")]},
             )
             self._trace_step(reasoning_trace, "Ranking merged evidence...")
-            (
-                all_evidence_ids,
-                merged_candidates,
-                evidence_metadata_by_id,
-            ) = await self._rerank_evidence_ids(
+            reranked = await self._retriever.rerank_evidence_ids(
                 session, query_text, all_evidence_ids, top_n=10
             )
+            all_evidence_ids = reranked["evidence_ids"]
+            merged_candidates = reranked["candidates"]
+            evidence_metadata_by_id = reranked["metadata"]
             self._trace_retrieval(
                 reasoning_trace, "Reranked merged candidates", merged_candidates
             )
@@ -1046,7 +728,7 @@ class QueryPipeline:
             wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
 
         if self._llm_client is not None and all_evidence_ids:
-            return await self._generate_and_persist_answer(
+            return await self._answer_generator.generate_and_persist(
                 session,
                 message,
                 query_text,
@@ -1104,20 +786,19 @@ class QueryPipeline:
                     seen.add(eid)
                     all_evidence_ids.append(eid)
 
-        if self._rerank_client is not None and all_evidence_ids:
+        if self._retriever.rerank_client is not None and all_evidence_ids:
             await self._publish(
                 message.id,
                 "content_parts",
                 {"parts": [reasoning_part("Ranking merged evidence...")]},
             )
             self._trace_step(reasoning_trace, "Ranking merged evidence...")
-            (
-                all_evidence_ids,
-                merged_candidates,
-                evidence_metadata_by_id,
-            ) = await self._rerank_evidence_ids(
+            reranked = await self._retriever.rerank_evidence_ids(
                 session, query_text, all_evidence_ids, top_n=10
             )
+            all_evidence_ids = reranked["evidence_ids"]
+            merged_candidates = reranked["candidates"]
+            evidence_metadata_by_id = reranked["metadata"]
             self._trace_retrieval(
                 reasoning_trace, "Reranked merged candidates", merged_candidates
             )
@@ -1127,7 +808,7 @@ class QueryPipeline:
             wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
 
         if self._llm_client is not None and all_evidence_ids:
-            return await self._generate_and_persist_answer(
+            return await self._answer_generator.generate_and_persist(
                 session,
                 message,
                 query_text,
@@ -1175,7 +856,7 @@ class QueryPipeline:
                 conversation_history and conversation_history.strip()
             )
 
-        return await self._generate_and_persist_context_answer(
+        return await self._answer_generator.generate_and_persist_context(
             session,
             message,
             user_text,
@@ -1207,37 +888,6 @@ class QueryPipeline:
                     )
                 )
 
-    async def _filter_retrievable_points(self, session, points):
-        point_ids: list[uuid.UUID] = []
-        evidence_ids_by_point: dict[int, uuid.UUID] = {}
-        for point in points:
-            try:
-                evidence_id = uuid.UUID(str(point.payload["evidence_id"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            point_ids.append(evidence_id)
-            evidence_ids_by_point[id(point)] = evidence_id
-        if not point_ids:
-            return []
-
-        result = await session.execute(
-            select(Evidence.id)
-            .join(Document, Document.id == Evidence.document_id)
-            .join(Source, Source.id == Document.source_id)
-            .where(
-                Evidence.id.in_(point_ids),
-                Document.is_current.is_(True),
-                Document.status.in_(("ready", "ready_with_warnings")),
-                Source.deleted_at.is_(None),
-            )
-        )
-        allowed_ids = set(result.scalars())
-        return [
-            point
-            for point in points
-            if evidence_ids_by_point.get(id(point)) in allowed_ids
-        ]
-
     async def _rerank_fused_candidates(
         self,
         session,
@@ -1245,254 +895,26 @@ class QueryPipeline:
         query_text: str,
         query_embedding: list[float],
         fused_points,
-    ) -> list[uuid.UUID]:
-        if self._rerank_client is None:
-            return []
-
-        documents: list[str] = []
-        evidence_ids: list[uuid.UUID] = []
-
-        referenced: list[uuid.UUID] = []
-        for point in fused_points:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            referenced.append(uuid.UUID(str(raw_eid)))
-        by_id: dict[uuid.UUID, Evidence] = {}
-        if referenced:
-            rows = await session.scalars(
-                select(Evidence)
-                .where(Evidence.id.in_(referenced))
-                .options(selectinload(Evidence.document))
-            )
-            by_id = {row.id: row for row in rows}
-
-        for evidence_id in referenced:
-            evidence = by_id.get(evidence_id)
-            if evidence is None:
-                record_degradation("missing_evidence", evidence_id=str(evidence_id))
-                continue
-            documents.append(evidence.content)
-            evidence_ids.append(evidence_id)
-
-        try:
-            results = await self._rerank_client.rerank(
-                query=query_text,
-                documents=documents,
-                top_n=5,
-            )
-        except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
-            if not self._handle_rerank_error(exc, len(documents)):
-                raise
-            return evidence_ids[:5]
-
-        ranked = await self._apply_erm_to_ranked_results(
+    ) -> FusedRerankOutcome:
+        outcome = await self._retriever.rerank_fused(
             session,
+            query_text=query_text,
             query_embedding=query_embedding,
-            evidence_ids=evidence_ids,
-            results=results,
+            fused_points=fused_points,
         )
-
-        selected_evidence_ids: list[uuid.UUID] = []
-        self._last_erm_metadata = {
-            item["evidence_id"]: item["metadata"] for item in ranked if item["metadata"]
-        }
-
         for stage in ("reranked", "selected"):
-            for rank, item in enumerate(ranked):
-                evidence_id = item["evidence_id"]
+            for rank, item in enumerate(outcome["ranked"]):
                 session.add(
                     MessageEvidenceCandidate(
                         message_id=message.id,
                         stage=stage,
-                        evidence_id=evidence_id,
+                        evidence_id=item["evidence_id"],
                         rank=rank,
                         score=item["score"],
                         extra=item["metadata"] or {},
                     )
                 )
-                if stage == "selected":
-                    selected_evidence_ids.append(evidence_id)
-
-        return selected_evidence_ids
-
-    async def _generate_and_persist_answer(
-        self,
-        session,
-        message: Message,
-        query_text: str,
-        selected_evidence_ids: list[uuid.UUID],
-        system_prompt: str | None = None,
-        context_prefix: str | None = None,
-        evidence_metadata: dict[uuid.UUID, dict[str, object]] | None = None,
-        reasoning_trace: list[dict[str, object]] | None = None,
-    ) -> dict[str, object] | None:
-        if self._llm_client is None:
-            return None
-
-        parser = JsonStreamParser()
-        evidence_contents: list[str] = []
-        evidence_payloads: list[dict[str, object]] = []
-        for evidence_id in selected_evidence_ids:
-            evidence = await session.get(Evidence, evidence_id)
-            if evidence is None:
-                record_degradation("missing_evidence", evidence_id=str(evidence_id))
-                continue
-            evidence_contents.append(evidence.content)
-            asset_key = (evidence.extra or {}).get("asset_key")
-            evidence_payloads.append(
-                {
-                    "id": str(evidence_id),
-                    "content": evidence.content,
-                    "kind": (evidence.extra or {}).get("kind", "text"),
-                    "asset_key": asset_key,
-                    "asset_url": (
-                        f"/api/v1/documents/{evidence.document_id}/assets/"
-                        f"{str(asset_key).rsplit('/', 1)[-1]}"
-                        if asset_key
-                        else None
-                    ),
-                    **(evidence_metadata or {}).get(evidence_id, {}),
-                }
-            )
-
-        prompt = system_prompt or SIMPLE_SYSTEM_PROMPT
-
-        user_content = f"Question: {query_text}\n"
-        if context_prefix:
-            user_content += f"{context_prefix}\n\n"
-        user_content += "Evidence:\n" + "\n\n".join(
-            f"[ID: {ev['id']}] {ev['content']}" for ev in evidence_payloads
-        )
-
-        messages = [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": user_content},
-        ]
-
-        usage_messages = messages
-        usage_completion = ""
-        async for chunk in self._llm_client.generate_stream(messages):
-            usage_completion += chunk
-            parser.feed(chunk)
-            accumulated = parser.get_accumulated_text()
-            await self._publish(
-                message.id,
-                "content_parts",
-                {
-                    "parts": [
-                        reasoning_part("Generating Answer..."),
-                        text_part(accumulated),
-                    ]
-                },
-                throttle=False,
-            )
-        self._trace_step(reasoning_trace, "Generating Answer...")
-
-        parsed = parser.parse_final()
-        if not parsed:
-            retry_prompt = (
-                prompt
-                + " Previous output could not be parsed. Return ONLY a valid JSON "
-                + "array of objects with exactly the keys text and evidence_ids."
-            )
-            retry_parser = JsonStreamParser()
-            await self._publish(
-                message.id,
-                "content_parts",
-                {"parts": [reasoning_part("Formatting the answer...")]},
-                throttle=False,
-            )
-            retry_messages = [
-                {"role": "system", "content": retry_prompt},
-                {"role": "user", "content": user_content},
-            ]
-            usage_messages = retry_messages
-            usage_completion = ""
-            async for chunk in self._llm_client.generate_stream(retry_messages):
-                usage_completion += chunk
-                retry_parser.feed(chunk)
-                await self._publish(
-                    message.id,
-                    "content_parts",
-                    {
-                        "parts": [
-                            reasoning_part("Formatting the answer..."),
-                            text_part(retry_parser.get_accumulated_text()),
-                        ]
-                    },
-                    throttle=False,
-                )
-            parsed = retry_parser.parse_final()
-            if not parsed:
-                raise AnswerGenerationError(
-                    "The answer model returned unusable structured output. Please retry."
-                )
-        return self._persist_segments(
-            session,
-            message,
-            parsed,
-            evidence_payloads,
-            reasoning_trace,
-            self._context_manager.measure(
-                usage_messages,
-                usage_completion,
-            ).as_dict(),
-        )
-
-    async def _generate_and_persist_context_answer(
-        self,
-        session,
-        message: Message,
-        question_text: str,
-        context_text: str,
-        system_prompt: str,
-        reasoning_trace: list[dict[str, object]] | None = None,
-    ) -> dict[str, object] | None:
-        if self._llm_client is None:
-            return None
-
-        parser = JsonStreamParser()
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": f"Question: {question_text}\n\n{context_text}",
-            },
-        ]
-
-        usage_completion = ""
-        async for chunk in self._llm_client.generate_stream(messages):
-            usage_completion += chunk
-            parser.feed(chunk)
-            accumulated = parser.get_accumulated_text()
-            await self._publish(
-                message.id,
-                "content_parts",
-                {
-                    "parts": [
-                        reasoning_part("Generating Answer from thread memory..."),
-                        text_part(accumulated),
-                    ]
-                },
-                throttle=False,
-            )
-        self._trace_step(reasoning_trace, "Generating Answer from thread memory...")
-
-        parsed = parser.parse_final()
-        if not parsed:
-            return None
-        return self._persist_segments(
-            session,
-            message,
-            parsed,
-            [],
-            reasoning_trace,
-            self._context_manager.measure(
-                messages,
-                usage_completion,
-            ).as_dict(),
-        )
+        return outcome
 
     def _trace_step(
         self,
@@ -1535,140 +957,6 @@ class QueryPipeline:
             }
         )
 
-    async def _apply_erm_to_ranked_results(
-        self,
-        session,
-        *,
-        query_embedding: list[float],
-        evidence_ids: list[uuid.UUID],
-        results,
-    ) -> list[RankedEvidenceResult]:
-        adjustments = await load_erm_adjustments(
-            session,
-            query_embedding=query_embedding,
-            evidence_ids=evidence_ids,
-        )
-
-        ranked: list[RankedEvidenceResult] = []
-        for result in results:
-            evidence_id = evidence_ids[result.index]
-            adjustment = adjustments.get(evidence_id)
-            multiplier = adjustment.multiplier if adjustment is not None else 1.0
-            base_score = result.relevance_score
-            ranked.append(
-                {
-                    "evidence_id": evidence_id,
-                    "index": result.index,
-                    "metadata": self._erm_metadata(adjustment),
-                    "score": base_score * multiplier,
-                }
-            )
-
-        ranked.sort(key=lambda item: cast(float, item["score"]), reverse=True)
-        return ranked
-
-    def _erm_metadata(
-        self, adjustment: ErmAdjustment | None
-    ) -> dict[str, object] | None:
-        if adjustment is None or adjustment.state is None:
-            return None
-        return {
-            "erm_multiplier": adjustment.multiplier,
-            "erm_state": adjustment.state,
-        }
-
-    def _persist_segments(
-        self,
-        session,
-        message: Message,
-        parsed_segments: list[dict[str, object]],
-        evidence_payloads: list[dict[str, object]],
-        reasoning_trace: list[dict[str, object]] | None = None,
-        context_usage: dict[str, object] | None = None,
-    ) -> dict[str, object]:
-        valid_ids = {ev["id"] for ev in evidence_payloads}
-
-        def _resolve_citation(raw: object) -> str | None:
-            raw_str = str(raw).strip()
-            for prefix in ("[ID: ", "id: ", "ID: ", "id=", "ID="):
-                if raw_str.startswith(prefix):
-                    raw_str = raw_str.removeprefix(prefix).removesuffix("]")
-                    break
-            try:
-                parsed = uuid.UUID(raw_str)
-                if str(parsed) in valid_ids:
-                    return str(parsed)
-            except (ValueError, AttributeError):
-                pass
-            return None
-
-        full_text_parts = [str(item["text"]) for item in parsed_segments]
-        answer = Answer(
-            id=uuid.uuid4(),
-            message_id=message.id,
-            full_text=join_segment_texts(full_text_parts),
-            reasoning_trace=list(reasoning_trace) if reasoning_trace else [],
-        )
-        session.add(answer)
-
-        segment_payloads: list[dict[str, object]] = []
-
-        for segment_index, item in enumerate(parsed_segments):
-            text = str(item["text"])
-            raw_evidence_ids = item.get("evidence_ids", [])
-            if not isinstance(raw_evidence_ids, list):
-                raise ValueError("evidence_ids must be a list")  # noqa: TRY004 - Preserve the existing exception contract.
-
-            resolved: list[str] = []
-            for raw in raw_evidence_ids:
-                citation = _resolve_citation(raw)
-                if citation:
-                    resolved.append(citation)
-
-            segment_id = uuid.uuid4()
-            session.add(
-                Segment(
-                    id=segment_id,
-                    answer_id=answer.id,
-                    segment_index=segment_index,
-                    text=text,
-                    evidence_ids=resolved,
-                )
-            )
-
-            segment_payloads.append(
-                {
-                    "id": str(segment_id),
-                    "segment_index": segment_index,
-                    "text": text,
-                    "evidence_ids": resolved,
-                    "rating": None,
-                }
-            )
-        answer.extra = {
-            **(answer.extra or {}),
-            "context_usage": context_usage or {},
-            "retrieved_evidence_ids": [str(ev["id"]) for ev in evidence_payloads],
-            "evidence_metadata": {
-                str(ev["id"]): {
-                    key: value
-                    for key, value in ev.items()
-                    if key in {"erm_multiplier", "erm_state"}
-                }
-                for ev in evidence_payloads
-                if "erm_state" in ev or "erm_multiplier" in ev
-            },
-        }
-        return {
-            "id": str(answer.id),
-            "message_id": str(message.id),
-            "full_text": answer.full_text,
-            "reasoning_trace": answer.reasoning_trace,
-            "segments": segment_payloads,
-            "evidence": evidence_payloads,
-            "context_usage": context_usage or {},
-        }
-
     async def _publish(
         self,
         message_id,
@@ -1688,7 +976,7 @@ class QueryPipeline:
         message = json.dumps({"event": event, "data": data})
         try:
             await self._redis.publish(channel, message)
-        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+        except Exception as exc:  # noqa: BLE001 - event publishing is best effort
             record_degradation(
                 "message_event_publish",
                 message_id=str(message_id),

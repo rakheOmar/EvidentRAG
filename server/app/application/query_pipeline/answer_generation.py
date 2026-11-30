@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from typing import Protocol
+
+from app.application.query_pipeline.content_parts import reasoning_part, text_part
+from app.application.query_pipeline.errors import AnswerGenerationError
+from app.application.query_pipeline.json_stream_parser import (
+    JsonStreamParser,
+    join_segment_texts,
+)
+from app.core.telemetry import record_degradation
+from app.infrastructure.db.models import Answer, Evidence, Segment
+from app.infrastructure.llm.context_manager import ContextManager
+
+
+class EventPublisher(Protocol):
+    async def __call__(
+        self,
+        message_id,
+        event: str,
+        data: Mapping[str, object],
+        throttle: bool = True,
+    ) -> None: ...
+
+
+class AnswerGenerator:
+    """Streams the model's structured answer and persists its segments.
+
+    Owns the LLM client, token accounting, and the event publisher callback.
+    Callers keep orchestration, session/transaction boundaries, routing traces,
+    and output assembly in ``QueryPipeline``.
+    """
+
+    def __init__(
+        self,
+        *,
+        llm_client=None,
+        context_manager: ContextManager | None = None,
+        publish: EventPublisher,
+        default_system_prompt: str = "",
+    ) -> None:
+        self._llm_client = llm_client
+        self._context_manager = context_manager or ContextManager("unknown")
+        self._publish = publish
+        self._default_system_prompt = default_system_prompt
+
+    async def generate_and_persist(
+        self,
+        session,
+        message,
+        query_text: str,
+        selected_evidence_ids: list[uuid.UUID],
+        system_prompt: str | None = None,
+        *,
+        context_prefix: str | None = None,
+        evidence_metadata: dict[uuid.UUID, dict[str, object]] | None = None,
+        reasoning_trace: list[dict[str, object]] | None = None,
+    ) -> dict[str, object] | None:
+        if self._llm_client is None:
+            return None
+
+        parser = JsonStreamParser()
+        evidence_contents: list[str] = []
+        evidence_payloads: list[dict[str, object]] = []
+        for evidence_id in selected_evidence_ids:
+            evidence = await session.get(Evidence, evidence_id)
+            if evidence is None:
+                record_degradation("missing_evidence", evidence_id=str(evidence_id))
+                continue
+            evidence_contents.append(evidence.content)
+            asset_key = (evidence.extra or {}).get("asset_key")
+            evidence_payloads.append(
+                {
+                    "id": str(evidence_id),
+                    "content": evidence.content,
+                    "kind": (evidence.extra or {}).get("kind", "text"),
+                    "asset_key": asset_key,
+                    "asset_url": (
+                        f"/api/v1/documents/{evidence.document_id}/assets/"
+                        f"{str(asset_key).rsplit('/', 1)[-1]}"
+                        if asset_key
+                        else None
+                    ),
+                    **(evidence_metadata or {}).get(evidence_id, {}),
+                }
+            )
+
+        prompt = system_prompt or self._default_system_prompt
+
+        user_content = f"Question: {query_text}\n"
+        if context_prefix:
+            user_content += f"{context_prefix}\n\n"
+        user_content += "Evidence:\n" + "\n\n".join(
+            f"[ID: {ev['id']}] {ev['content']}" for ev in evidence_payloads
+        )
+
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": user_content},
+        ]
+
+        usage_messages = messages
+        usage_completion = ""
+        async for chunk in self._llm_client.generate_stream(messages):
+            usage_completion += chunk
+            parser.feed(chunk)
+            accumulated = parser.get_accumulated_text()
+            await self._publish(
+                message.id,
+                "content_parts",
+                {
+                    "parts": [
+                        reasoning_part("Generating Answer..."),
+                        text_part(accumulated),
+                    ]
+                },
+                throttle=False,
+            )
+        if reasoning_trace is not None:
+            reasoning_trace.append({"type": "step", "text": "Generating Answer..."})
+
+        parsed = parser.parse_final()
+        if not parsed:
+            retry_prompt = (
+                prompt
+                + " Previous output could not be parsed. Return ONLY a valid JSON "
+                + "array of objects with exactly the keys text and evidence_ids."
+            )
+            retry_parser = JsonStreamParser()
+            await self._publish(
+                message.id,
+                "content_parts",
+                {"parts": [reasoning_part("Formatting the answer...")]},
+                throttle=False,
+            )
+            retry_messages = [
+                {"role": "system", "content": retry_prompt},
+                {"role": "user", "content": user_content},
+            ]
+            usage_messages = retry_messages
+            usage_completion = ""
+            async for chunk in self._llm_client.generate_stream(retry_messages):
+                usage_completion += chunk
+                retry_parser.feed(chunk)
+                await self._publish(
+                    message.id,
+                    "content_parts",
+                    {
+                        "parts": [
+                            reasoning_part("Formatting the answer..."),
+                            text_part(retry_parser.get_accumulated_text()),
+                        ]
+                    },
+                    throttle=False,
+                )
+            parsed = retry_parser.parse_final()
+            if not parsed:
+                raise AnswerGenerationError(
+                    "The answer model returned unusable structured output. Please retry."
+                )
+        return self.persist_segments(
+            session,
+            message,
+            parsed,
+            evidence_payloads,
+            reasoning_trace,
+            self._context_manager.measure(
+                usage_messages,
+                usage_completion,
+            ).as_dict(),
+        )
+
+    async def generate_and_persist_context(
+        self,
+        session,
+        message,
+        question_text: str,
+        context_text: str,
+        system_prompt: str,
+        reasoning_trace: list[dict[str, object]] | None = None,
+    ) -> dict[str, object] | None:
+        if self._llm_client is None:
+            return None
+
+        parser = JsonStreamParser()
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": f"Question: {question_text}\n\n{context_text}",
+            },
+        ]
+
+        usage_completion = ""
+        async for chunk in self._llm_client.generate_stream(messages):
+            usage_completion += chunk
+            parser.feed(chunk)
+            accumulated = parser.get_accumulated_text()
+            await self._publish(
+                message.id,
+                "content_parts",
+                {
+                    "parts": [
+                        reasoning_part("Generating Answer from thread memory..."),
+                        text_part(accumulated),
+                    ]
+                },
+                throttle=False,
+            )
+        if reasoning_trace is not None:
+            reasoning_trace.append(
+                {"type": "step", "text": "Generating Answer from thread memory..."}
+            )
+
+        parsed = parser.parse_final()
+        if not parsed:
+            return None
+        return self.persist_segments(
+            session,
+            message,
+            parsed,
+            [],
+            reasoning_trace,
+            self._context_manager.measure(
+                messages,
+                usage_completion,
+            ).as_dict(),
+        )
+
+    def persist_segments(
+        self,
+        session,
+        message,
+        parsed_segments: list[dict[str, object]],
+        evidence_payloads: list[dict[str, object]],
+        reasoning_trace: list[dict[str, object]] | None = None,
+        context_usage: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        valid_ids = {ev["id"] for ev in evidence_payloads}
+
+        def _resolve_citation(raw: object) -> str | None:
+            raw_str = str(raw).strip()
+            for prefix in ("[ID: ", "id: ", "ID: ", "id=", "ID="):
+                if raw_str.startswith(prefix):
+                    raw_str = raw_str.removeprefix(prefix).removesuffix("]")
+                    break
+            try:
+                parsed = uuid.UUID(raw_str)
+                if str(parsed) in valid_ids:
+                    return str(parsed)
+            except (ValueError, AttributeError):
+                pass
+            return None
+
+        full_text_parts = [str(item["text"]) for item in parsed_segments]
+        answer = Answer(
+            id=uuid.uuid4(),
+            message_id=message.id,
+            full_text=join_segment_texts(full_text_parts),
+            reasoning_trace=list(reasoning_trace) if reasoning_trace else [],
+        )
+        session.add(answer)
+
+        segment_payloads: list[dict[str, object]] = []
+
+        for segment_index, item in enumerate(parsed_segments):
+            text = str(item["text"])
+            raw_evidence_ids = item.get("evidence_ids", [])
+            if not isinstance(raw_evidence_ids, list):
+                raise ValueError("evidence_ids must be a list")  # noqa: TRY004
+
+            resolved: list[str] = []
+            for raw in raw_evidence_ids:
+                citation = _resolve_citation(raw)
+                if citation:
+                    resolved.append(citation)
+
+            segment_id = uuid.uuid4()
+            session.add(
+                Segment(
+                    id=segment_id,
+                    answer_id=answer.id,
+                    segment_index=segment_index,
+                    text=text,
+                    evidence_ids=resolved,
+                )
+            )
+
+            segment_payloads.append(
+                {
+                    "id": str(segment_id),
+                    "segment_index": segment_index,
+                    "text": text,
+                    "evidence_ids": resolved,
+                    "rating": None,
+                }
+            )
+        answer.extra = {
+            **(answer.extra or {}),
+            "context_usage": context_usage or {},
+            "retrieved_evidence_ids": [str(ev["id"]) for ev in evidence_payloads],
+            "evidence_metadata": {
+                str(ev["id"]): {
+                    key: value
+                    for key, value in ev.items()
+                    if key in {"erm_multiplier", "erm_state"}
+                }
+                for ev in evidence_payloads
+                if "erm_state" in ev or "erm_multiplier" in ev
+            },
+        }
+        return {
+            "id": str(answer.id),
+            "message_id": str(message.id),
+            "full_text": answer.full_text,
+            "reasoning_trace": answer.reasoning_trace,
+            "segments": segment_payloads,
+            "evidence": evidence_payloads,
+            "context_usage": context_usage or {},
+        }
