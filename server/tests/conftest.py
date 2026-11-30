@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+import os
 from collections.abc import Iterator
 from dataclasses import replace
-import os
-from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,7 +12,7 @@ from sqlalchemy import text
 
 from app import main as main_module
 from app.core.config import DatabaseSettings, Settings
-from app.infrastructure.db.models import Base
+from app.infrastructure.db.session import create_engine
 
 
 def _is_disposable_database(database_name: str) -> bool:
@@ -55,19 +55,19 @@ def _test_client(*, reset_schema: bool) -> Iterator[TestClient]:
     original_settings = main_module.settings
     main_module.settings = _integration_settings(original_settings)
     try:
-        with TestClient(main_module.app) as test_client:
+        if reset_schema:
 
             async def _reset_schema() -> None:
-                test_app = cast("object", test_client.app)
-                state = getattr(test_app, "state")
-                async with state.engine.begin() as conn:
-                    await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-                    await conn.execute(text("CREATE SCHEMA public"))
-                    await conn.run_sync(Base.metadata.create_all)
+                engine = create_engine(main_module.settings.db)
+                try:
+                    async with engine.begin() as conn:
+                        await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+                        await conn.execute(text("CREATE SCHEMA public"))
+                finally:
+                    await engine.dispose()
 
-            if reset_schema:
-                assert test_client.portal is not None
-                test_client.portal.call(_reset_schema)
+            asyncio.run(_reset_schema())
+        with TestClient(main_module.app) as test_client:
             yield test_client
     except (ConnectionRefusedError, RedisError) as exc:
         pytest.skip(f"integration stack unavailable: {exc}")

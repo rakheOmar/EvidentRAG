@@ -24,8 +24,7 @@ from app.api.schemas.threads import (
 from app.api.sse.sse import redis_pubsub_stream, sse_event
 from app.application.query_pipeline.content_parts import answer_content_parts
 from app.core.logging import enrich_wide_event
-from app.core.telemetry import inject_job_context
-from app.core.telemetry import record_degradation
+from app.core.telemetry import inject_job_context, record_degradation
 from app.infrastructure.db.models import (
     Answer,
     Evidence,
@@ -80,7 +79,7 @@ async def _generate_thread_title(request: Request, content: str) -> str:
 
     try:
         title = _plain_thread_title(await llm_client.generate(messages))
-    except Exception:
+    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
         return fallback
 
     return title or fallback

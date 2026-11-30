@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from contextvars import ContextVar, Token
-from datetime import datetime, timezone
 import json
 import logging
+from contextvars import ContextVar, Token
+from datetime import UTC, datetime
 from logging.config import dictConfig
 
 from app.core.config import Settings
@@ -11,7 +11,7 @@ from app.core.runtime_context import get_runtime_context
 
 try:
     from opentelemetry import trace
-except Exception:  # pragma: no cover - handled when deps are absent
+except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.  # pragma: no cover - handled when deps are absent
     trace = None
 
 
@@ -90,9 +90,7 @@ class ContextFilter(logging.Filter):
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, object] = {
-            "timestamp": datetime.fromtimestamp(
-                record.created, tz=timezone.utc
-            ).isoformat(),
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
         }

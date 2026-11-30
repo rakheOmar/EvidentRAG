@@ -5,7 +5,6 @@ from unittest import mock
 
 import pytest
 
-
 pytestmark = pytest.mark.e2e
 
 

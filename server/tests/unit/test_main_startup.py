@@ -8,7 +8,6 @@ import app.main as main_module
 from tests.support.runtime_fakes import ApplicationRuntimeHarness
 from tests.support.settings import build_runtime_settings
 
-
 app = main_module.app
 
 

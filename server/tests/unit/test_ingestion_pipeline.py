@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -115,7 +115,7 @@ def test_docling_chunks_preserve_page_and_section_provenance(monkeypatch) -> Non
 
 
 def test_processing_lease_distinguishes_active_and_abandoned_jobs() -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     assert _processing_lease_active(
         SimpleNamespace(updated_at=now - timedelta(seconds=30)), 60

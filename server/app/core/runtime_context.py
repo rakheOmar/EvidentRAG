@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, version
 import os
 import subprocess
-from typing import TYPE_CHECKING
 import uuid
+from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from app.core.config import Settings
@@ -59,7 +59,7 @@ def _commit_hash() -> str:
             .decode("utf-8")
             .strip()
         )
-    except Exception:
+    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
         return "unknown"
 
 

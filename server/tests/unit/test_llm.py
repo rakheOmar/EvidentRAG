@@ -44,7 +44,7 @@ class _MockStreamContext:
     async def __aenter__(self) -> _MockResponse:
         return self._response
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         pass
 
 

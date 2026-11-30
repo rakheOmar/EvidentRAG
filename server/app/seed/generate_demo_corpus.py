@@ -3,9 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from collections.abc import Sequence
 
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -100,7 +100,7 @@ def generate_demo_corpus(source_dir: Path, output_dir: Path) -> list[Path]:
         for chunk_index, chunk in enumerate(chunks):
             page = _chunk_page(chunk)
             if not isinstance(page, int):
-                raise ValueError(
+                raise ValueError(  # noqa: TRY004 - Preserve the existing exception contract.
                     f"Missing page number for chunk {chunk_index} in {pdf_path.name}"
                 )
 

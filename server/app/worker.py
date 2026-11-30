@@ -1,19 +1,21 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 import logging
-from datetime import datetime, timedelta, timezone
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from typing import Mapping
 
 from arq import func
-from arq.cron import cron
 from arq.connections import RedisSettings
-from opentelemetry import context as otel_context, propagate, trace
+from arq.cron import cron
+from opentelemetry import context as otel_context
+from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind
 from redis.asyncio import Redis
+from sqlalchemy import select
 
+from app.application.ingestion.pipeline import DocumentIngestionPipeline
 from app.application.query_pipeline.arag_router import AragRouter
 from app.application.query_pipeline.query_pipeline import (
     NonRetryablePipelineError,
@@ -28,16 +30,14 @@ from app.core.logging import (
     set_wide_event,
 )
 from app.core.telemetry import configure_telemetry, record_degradation
+from app.infrastructure.ai.scheduler import AIRequestScheduler
+from app.infrastructure.db.models import Document, Source
 from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.embeddings.embedding import EmbeddingClient
 from app.infrastructure.llm.llm import LLMClient
 from app.infrastructure.qdrant.client import QdrantStore
 from app.infrastructure.reranker.reranker import RerankClient
-from app.infrastructure.ai.scheduler import AIRequestScheduler
-from app.application.ingestion.pipeline import DocumentIngestionPipeline
 from app.infrastructure.storage.local import LocalDocumentStorage
-from app.infrastructure.db.models import Document, Source
-from sqlalchemy import select
 
 settings = get_settings()
 configure_logging(settings)
@@ -78,7 +78,7 @@ async def startup(ctx: dict) -> None:
 
         try:
             llm_client.set_model_catalog(await llm_client.list_models())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
             wide_event["model_catalog"] = {
                 "outcome": "degraded",
                 "error_type": type(exc).__name__,
@@ -257,7 +257,7 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
     ) as wide_event:
         deleted_sources = 0
         deleted_documents = 0
-        cutoff = datetime.now(timezone.utc) - timedelta(
+        cutoff = datetime.now(UTC) - timedelta(
             days=settings.ingestion.audit_retention_days
         )
         storage = ctx["document_storage"]
@@ -280,7 +280,7 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
                         await ctx["qdrant_store"].delete_document_points(
                             str(document.id)
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
                         source_clean = False
                         record_degradation(
                             "deleted_document_index_cleanup",
@@ -317,7 +317,7 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
                     str(document.id), eligible
                 )
                 reconciled += 1
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
                 failures += 1
                 record_degradation(
                     "document_eligibility_reconciliation",
@@ -330,7 +330,7 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
 
 
 class WorkerSettings:
-    functions = [
+    functions = [  # noqa: RUF012 - This class attribute is intentionally shared.
         run_message_pipeline,
         func(
             run_document_ingestion,
@@ -338,7 +338,7 @@ class WorkerSettings:
             timeout=settings.ingestion.job_timeout_seconds,
         ),
     ]
-    cron_jobs = [
+    cron_jobs = [  # noqa: RUF012 - This class attribute is intentionally shared.
         cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
         cron(reconcile_document_eligibility, minute=0, unique=True),
     ]

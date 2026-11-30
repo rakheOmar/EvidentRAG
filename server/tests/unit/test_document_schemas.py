@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from app.api.schemas.documents import DocumentResponse
@@ -19,8 +19,8 @@ def test_document_response_exposes_document_id_for_upload_contract() -> None:
         page_count=0,
         byte_size=12,
         error_message=None,
-        created_at=datetime(2026, 7, 11, tzinfo=timezone.utc),
-        updated_at=datetime(2026, 7, 11, tzinfo=timezone.utc),
+        created_at=datetime(2026, 7, 11, tzinfo=UTC),
+        updated_at=datetime(2026, 7, 11, tzinfo=UTC),
     )
 
     assert response.document_id == document_id

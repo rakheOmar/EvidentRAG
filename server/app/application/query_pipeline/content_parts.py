@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-
 _MODEL_IMAGE_MARKDOWN = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 
 

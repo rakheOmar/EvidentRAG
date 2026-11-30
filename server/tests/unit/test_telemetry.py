@@ -119,7 +119,7 @@ def test_configure_telemetry_uses_standard_exporter_configuration(monkeypatch) -
 
 def test_configure_telemetry_emits_one_success_event(monkeypatch) -> None:
     _patch_noop_metric_dependencies(monkeypatch)
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     log_records: list[tuple[str, dict[str, Any]]] = []
 
@@ -155,7 +155,7 @@ def test_configure_telemetry_emits_one_success_event(monkeypatch) -> None:
 
 
 def test_configure_telemetry_emits_one_skipped_event(monkeypatch) -> None:
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     log_records: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
@@ -174,7 +174,7 @@ def test_configure_telemetry_emits_one_skipped_event(monkeypatch) -> None:
 
 def test_configure_telemetry_selects_http_protobuf_exporter(monkeypatch) -> None:
     _patch_noop_metric_dependencies(monkeypatch)
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     selected_exporters: list[str] = []
 
@@ -216,7 +216,7 @@ def test_configure_telemetry_selects_http_protobuf_exporter(monkeypatch) -> None
 
 def test_telemetry_runtime_flushes_and_shuts_down_once(monkeypatch) -> None:
     _patch_noop_metric_dependencies(monkeypatch)
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     lifecycle_calls: list[str] = []
 
@@ -260,7 +260,7 @@ def test_telemetry_runtime_flushes_and_shuts_down_once(monkeypatch) -> None:
 def test_configure_telemetry_instruments_fastapi_and_httpx_with_metrics(
     monkeypatch,
 ) -> None:
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     captured: dict[str, Any] = {}
     lifecycle_calls: list[str] = []
@@ -395,7 +395,7 @@ def test_configure_telemetry_instruments_fastapi_and_httpx_with_metrics(
 
 
 def test_inject_job_context_includes_trace_and_request_id(monkeypatch) -> None:
-    import app.core.telemetry as telemetry
+    from app.core import telemetry
 
     def fake_inject(carrier: dict[str, str]) -> None:
         carrier["traceparent"] = "00-abc-def-01"

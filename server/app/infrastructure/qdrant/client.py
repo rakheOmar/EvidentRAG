@@ -10,8 +10,8 @@ from qdrant_client.http.models import (
     Filter,
     Fusion,
     FusionQuery,
-    Modifier,
     MatchValue,
+    Modifier,
     PayloadSchemaType,
     Prefetch,
     SparseVector,
@@ -96,7 +96,7 @@ class QdrantStore:
                 await self._client.create_payload_index(
                     self._collection, field_name=field_name, field_schema=schema
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
                 record_degradation(
                     "qdrant_payload_index",
                     field=field_name,

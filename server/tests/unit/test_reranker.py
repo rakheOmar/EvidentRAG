@@ -18,7 +18,7 @@ class _MockResponse:
         if self._status_code >= 400:
             raise httpx.HTTPStatusError(
                 f"{self._status_code} Client Error",
-                request=httpx.Request("POST", "https://api.cohere.com/v2/rerank"),  # noqa: E501
+                request=httpx.Request("POST", "https://api.cohere.com/v2/rerank"),
                 response=httpx.Response(self._status_code),
             )
 

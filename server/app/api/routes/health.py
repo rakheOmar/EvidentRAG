@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
-from sqlalchemy import text
-
 from fastapi import APIRouter, Request
+from sqlalchemy import text
 
 router = APIRouter()
 
@@ -13,7 +12,7 @@ async def _check_postgres(request: Request) -> dict:
     try:
         async with request.app.state.engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-    except Exception:
+    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
         return {"status": "unhealthy"}
 
     return {"status": "healthy"}
@@ -22,7 +21,7 @@ async def _check_postgres(request: Request) -> dict:
 async def _check_qdrant(request: Request) -> dict:
     try:
         await request.app.state.qdrant_store.health_check()
-    except Exception:
+    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
         return {"status": "unhealthy"}
 
     return {"status": "healthy"}
@@ -31,7 +30,7 @@ async def _check_qdrant(request: Request) -> dict:
 async def _check_redis(request: Request) -> dict:
     try:
         await request.app.state.redis.ping()
-    except Exception:
+    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
         return {"status": "unhealthy"}
 
     return {"status": "healthy"}
