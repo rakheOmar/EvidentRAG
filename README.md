@@ -79,8 +79,8 @@ over SSE.
 
 | Layer     | Choices |
 |-----------|---------|
-| Backend   | FastAPI, SQLAlchemy (async), ARQ, Qdrant client, Redis, httpx — Python 3.13, managed with `uv` |
-| Frontend  | React 19 + Vite (via `vp`), assistant-ui, Tailwind, ultracite — Node 22, npm |
+| Backend   | FastAPI, SQLAlchemy (async), ARQ, Qdrant client, Redis, httpx — Python 3.13, managed with uv 0.11.2 |
+| Frontend  | React 19 + Vite (via `vp`), assistant-ui, Tailwind, ultracite — Node 22, Bun 1.4.4 |
 | Storage   | PostgreSQL (pgvector), Qdrant, Redis |
 | Infra     | Multi-stage `Dockerfile` (client build → server image) + `server/Dockerfile` for the worker; `docker-compose.yml` wires Postgres/Qdrant/Redis/backend/worker |
 
@@ -114,7 +114,7 @@ docker compose exec backend python -m app.seed.seed_demo_data
 
 ## Local development
 
-Requirements: Python 3.13 + `uv`, Node 22 + npm, and a running Postgres
+Requirements: Python 3.13 + uv 0.11.2, Node 22 + Bun 1.4.4, and a running Postgres
 (pgvector), Qdrant, and Redis (the `docker-compose.yml` provides these).
 
 ### 1. Backend
@@ -122,7 +122,7 @@ Requirements: Python 3.13 + `uv`, Node 22 + npm, and a running Postgres
 ```bash
 cd server
 cp .env.example .env.local        # gitignored — holds your real credentials
-uv sync
+uv sync --frozen
 uv run uvicorn app.main:app --reload --port 8000
 uv run arq app.worker.WorkerSettings
 ```
@@ -131,8 +131,8 @@ uv run arq app.worker.WorkerSettings
 
 ```bash
 cd client
-npm install
-npm run dev
+bun install --frozen-lockfile
+bun run dev
 ```
 
 ### 3. Dev logs
@@ -189,7 +189,7 @@ uv run pytest
 
 # Client
 cd client
-npm test
+bun run test
 ```
 
 ### Pre-commit checks
@@ -206,10 +206,10 @@ uv run ruff format .
 
 # Client
 cd client
-npm run typecheck
-npm test
-npm run fix
-npm run check
+bun run typecheck
+bun run test
+bun run fix
+bun run check
 ```
 
 

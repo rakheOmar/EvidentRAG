@@ -1,0 +1,17 @@
+.git/
+**/node_modules/
+**/.venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+**/.vite/
+**/dist/
+**/dist-ssr/
+**/build/
+**/*.egg-info/
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+server/data/

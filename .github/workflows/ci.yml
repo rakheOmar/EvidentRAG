@@ -22,23 +22,24 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
+          version: "0.11.2"
           python-version: "3.13"
           enable-cache: true
 
       - name: Sync dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Lint
-        run: uv run ruff check .
+        run: uv run --locked ruff check .
 
       - name: Format check
-        run: uv run ruff format . --check
+        run: uv run --locked ruff format . --check
 
       - name: Type check
-        run: uv run basedpyright
+        run: uv run --locked basedpyright
 
       - name: Tests
-        run: uv run pytest
+        run: uv run --locked pytest
 
   client:
     name: Client (Vite)
@@ -53,17 +54,20 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: client/package-lock.json
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
 
       - name: Install dependencies
-        run: npm ci
+        run: bun install --frozen-lockfile
 
       - name: Type check
-        run: npm run typecheck
+        run: bun run typecheck
 
       - name: Tests
-        run: npm test
+        run: bun run test
 
       - name: Lint & format check
-        run: npm run check
+        run: bun run check
