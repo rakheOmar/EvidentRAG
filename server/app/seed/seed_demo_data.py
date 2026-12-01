@@ -281,6 +281,7 @@ async def run_seed_demo_data(seed_dir: Path = DEFAULT_SEED_DIR) -> int:
             seed_dir=seed_dir,
         )
     finally:
+        embedding_client.close()
         await redis.aclose()
         await qdrant_store.close()
         await engine.dispose()

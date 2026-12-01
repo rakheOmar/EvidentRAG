@@ -71,6 +71,7 @@ def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
         }
     ]
     assert runtime.lifecycle == [
+        "embedding_closed",
         "job_queue_closed",
         "redis_closed",
         "engine_disposed",
@@ -114,6 +115,7 @@ def test_startup_skips_demo_seeding_when_disabled(monkeypatch) -> None:
     assert runtime.llm_client is not None
     assert runtime.llm_client.catalog == ["model-test"]
     assert runtime.lifecycle == [
+        "embedding_closed",
         "job_queue_closed",
         "redis_closed",
         "engine_disposed",

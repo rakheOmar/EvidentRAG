@@ -59,6 +59,7 @@ async def startup(ctx: dict) -> None:
         },
     }
     telemetry = None
+    embedding_client = None
     wide_event_token = set_wide_event(wide_event)
 
     try:
@@ -98,10 +99,12 @@ async def startup(ctx: dict) -> None:
         ctx["document_storage"] = LocalDocumentStorage(settings.ingestion.storage_path)
 
         wide_event["outcome"] = "success"
-    except Exception as exc:
+    except BaseException as exc:
         wide_event["outcome"] = "error"
         wide_event["error_type"] = type(exc).__name__
         wide_event["error_message"] = str(exc)
+        if embedding_client is not None:
+            embedding_client.close()
         if telemetry is not None:
             telemetry.shutdown()
         raise
@@ -119,6 +122,9 @@ async def shutdown(ctx: dict) -> None:
     wide_event: dict[str, object] = {"event": "worker_shutdown"}
 
     try:
+        embedding_client = ctx.get("embedding_client")
+        if embedding_client is not None:
+            embedding_client.close()
         redis = ctx.get("redis")
         if redis is not None:
             await redis.aclose()

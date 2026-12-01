@@ -7,11 +7,177 @@ import sys
 import time
 from base64 import b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
 import httpx
 import pytest
+
+
+def test_embedding_request_exports_http_client_span(tmp_path: Path) -> None:
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+
+    hostile_env = tmp_path / ".env"
+    hostile_env.write_text("OTEL_SDK_DISABLED=true\nOTEL_TRACES_SAMPLER=always_off\n")
+    exports: list[bytes] = []
+    embedding_requests: list[tuple[str, bytes]] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.endswith("/v1/traces"):
+                exports.append(body)
+                response = b""
+            elif self.path.endswith("/v1/metrics"):
+                response = b""
+            else:
+                embedding_requests.append((self.path, body))
+                response = b'{"embeddings":[{"values":[0.25,0.75]}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import os
+from dotenv import load_dotenv
+load_dotenv(os.environ["TEST_HOSTILE_ENV"])
+from app.core.config import EmbeddingSettings, get_settings
+from app.core.telemetry import configure_telemetry
+from app.infrastructure.embeddings.embedding import EmbeddingClient
+runtime = configure_telemetry(None, get_settings())
+client = EmbeddingClient(EmbeddingSettings(
+    api_base=os.environ["TEST_EMBEDDING_URL"], api_key="test-key",
+    seed_demo_data=False, model="test-model", dimensions=2,
+))
+assert client.embed_texts(["hello"]) == [[0.25, 0.75]]
+runtime.shutdown()
+""",
+            ],
+            env={
+                **{
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.startswith(("OTEL_", "GOOGLE_GENAI_"))
+                },
+                "OTEL_ENABLED": "true",
+                "TEST_HOSTILE_ENV": str(hostile_env),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "GOOGLE_GENAI_HTTP_CLIENT": "httpx2",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                "TEST_EMBEDDING_URL": f"http://127.0.0.1:{server.server_port}",
+            },
+            check=True,
+            timeout=30,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert len(embedding_requests) == 1
+    path, body = embedding_requests[0]
+    assert "embedContent" in path or "batchEmbedContents" in path
+    assert b"hello" in body
+    spans = [
+        span
+        for body in exports
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scope in resource.scope_spans
+        for span in scope.spans
+    ]
+    assert any(
+        span.kind == span.SPAN_KIND_CLIENT and span.name == "POST" for span in spans
+    )
+
+
+def test_sql_query_exports_database_span(tmp_path: Path) -> None:
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+
+    hostile_env = tmp_path / ".env"
+    hostile_env.write_text("OTEL_SDK_DISABLED=true\nOTEL_TRACES_SAMPLER=always_off\n")
+    exports: list[bytes] = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.endswith("/v1/traces"):
+                exports.append(body)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+from types import SimpleNamespace
+import os
+from dotenv import load_dotenv
+load_dotenv(os.environ["TEST_HOSTILE_ENV"])
+from sqlalchemy import create_engine, text
+from app.core.config import get_settings
+from app.core.telemetry import configure_telemetry
+runtime = configure_telemetry(None, get_settings())
+engine = create_engine("sqlite://")
+runtime.instrument_sqlalchemy(SimpleNamespace(sync_engine=engine))
+with engine.connect() as connection:
+    assert connection.execute(text("SELECT 42")).scalar_one() == 42
+engine.dispose()
+runtime.shutdown()
+""",
+            ],
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("OTEL_")},
+                "OTEL_ENABLED": "true",
+                "TEST_HOSTILE_ENV": str(hostile_env),
+                "PYTHON_DOTENV_DISABLED": "1",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+            },
+            check=True,
+            timeout=30,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    spans = [
+        span
+        for body in exports
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scope in resource.scope_spans
+        for span in scope.spans
+    ]
+    assert any(
+        span.kind == span.SPAN_KIND_CLIENT and "SELECT" in span.name for span in spans
+    )
 
 
 @pytest.mark.parametrize("signal_overrides", [False, True])

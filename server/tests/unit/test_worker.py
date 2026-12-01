@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from typing import Any
@@ -238,6 +239,27 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     assert startup_event["degradations"] == [
         {"stage": "qdrant_payload_index", "field": "source_id"}
     ]
+    await worker_module.shutdown(ctx)
+    assert "embedding_closed" in runtime.lifecycle
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_cancellation_closes_embedding_client(monkeypatch) -> None:
+    from app import worker as worker_module
+    from tests.support.runtime_fakes import FakeLLMClient
+
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_worker(monkeypatch, worker_module)
+
+    async def cancelled(_self):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(FakeLLMClient, "list_models", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await worker_module.startup({})
+
+    assert "embedding_closed" in runtime.lifecycle
+    assert "telemetry_shutdown" in runtime.lifecycle
 
 
 @pytest.mark.asyncio

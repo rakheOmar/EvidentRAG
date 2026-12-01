@@ -84,8 +84,14 @@ over SSE.
 | Storage   | PostgreSQL (pgvector), Qdrant, Redis |
 | Infra     | Multi-stage `Dockerfile` (client build → server image) + `server/Dockerfile` for the worker; `docker-compose.yml` wires Postgres/Qdrant/Redis/backend/worker |
 
+The embedding client supplies an HTTPX transport so OpenTelemetry can trace
+outbound Google GenAI requests even though GenAI 3 defaults to `httpx2`.
+
 
 ## Docker deployment
+
+**Existing Qdrant data?** Follow the [volume upgrade instructions](#upgrading-an-existing-qdrant-volume)
+before starting the stack.
 
 ```bash
 # 1. Create the compose env file from the template
@@ -115,6 +121,152 @@ from the backend container:
 docker compose exec backend python -m app.seed.seed_demo_data
 ```
 
+
+### Upgrading an existing Qdrant volume
+
+Do not start the new Compose image directly against a volume from Qdrant 1.18.
+Back up the data and verify the backup first. Follow the
+[Qdrant upgrade guide](https://qdrant.tech/documentation/upgrades/): upgrade the
+server one minor version at a time, using the latest patch of each intermediate
+minor (1.18 → 1.19 → 1.20), and verify it is healthy at each step before
+proceeding. Upgrade clients after the server. Review the 1.20 internal
+authentication changes for your deployment. Preserve the backup until the
+migration is verified; do not delete or recreate the volume to upgrade.
+
+For the single-node Compose deployment, the following Bash example upgrades an
+existing 1.18.2 volume. Run it from the project directory, with enough free disk
+space for a backup. If the current version is older than 1.18, follow the
+upstream guide through every earlier minor first. For clusters, custom security
+settings, or remote Docker hosts, use the upstream procedure instead.
+
+Run each block separately and **stop on any failed command**. Do not paste the
+entire procedure into a shell: the manual checkpoints protect the data. The
+backup contains potentially sensitive evidence; use a private local directory
+outside the repository on an encrypted filesystem, restrict access and retain
+an independent protected copy.
+
+Use the same shell, Compose project, environment and Docker context throughout.
+This example requires Python 3 and the unmodified Compose volume configuration.
+Choose an existing private backup parent outside the repository; the commands
+create a unique directory and never overwrite an earlier archive.
+
+```bash
+BACKUP_PARENT='<absolute-private-directory-outside-repository>'
+test -d "$BACKUP_PARENT" || exit 1
+BACKUP_PARENT="$(cd "$BACKUP_PARENT" && pwd -P)"
+REPO="$(git rev-parse --show-toplevel)"
+case "$BACKUP_PARENT/" in "$REPO/"*) echo "Backup must be outside the repository" >&2; exit 1;; esac
+umask 077
+BACKUP_DIR="$(mktemp -d "$BACKUP_PARENT/qdrant-backup.XXXXXXXX")" || exit 1
+
+# Stop all writers before taking a consistent backup. Never use `down -v`.
+docker compose stop backend worker qdrant || exit 1
+QDRANT_CONTAINER="$(docker compose ps -aq qdrant)" || exit 1
+test -n "$QDRANT_CONTAINER" || { echo "No existing Qdrant container" >&2; exit 1; }
+test "$(docker inspect -f '{{.State.Running}}' "$QDRANT_CONTAINER")" = false || exit 1
+QDRANT_VOLUME="$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/qdrant/storage") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' "$QDRANT_CONTAINER")" || exit 1
+test -n "$QDRANT_VOLUME" || { echo "No named Qdrant storage volume" >&2; exit 1; }
+docker volume inspect "$QDRANT_VOLUME" >/dev/null || exit 1
+
+# Ensure Compose will use the exact volume mounted by the existing container.
+check_qdrant_volume() {
+  docker volume inspect "$QDRANT_VOLUME" >/dev/null || return 1
+  docker compose config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+mounts = [v for v in c["services"]["qdrant"]["volumes"] if v["target"] == "/qdrant/storage"]
+assert len(mounts) == 1 and mounts[0]["type"] == "volume"
+assert c["volumes"][mounts[0]["source"]]["name"] == sys.argv[1]
+' "$QDRANT_VOLUME"
+}
+check_qdrant_volume || { echo "Compose volume does not match existing storage" >&2; exit 1; }
+printf 'Backing up existing volume: %s\n' "$QDRANT_VOLUME"
+```
+
+**Checkpoint:** Confirm the printed volume is the intended data, and that all
+writers and Qdrant are stopped. Do not proceed if the project or mount is wrong.
+
+```bash
+check_qdrant_volume || exit 1
+docker run --rm --mount "type=volume,src=$QDRANT_VOLUME,dst=/data,readonly" \
+  --mount "type=bind,src=$BACKUP_DIR,dst=/backup" alpine \
+  sh -c 'umask 077; tar czf /backup/storage.tar.gz -C /data .' || exit 1
+tar tzf "$BACKUP_DIR/storage.tar.gz" > /dev/null || exit 1
+printf 'Backup: %s\n' "$BACKUP_DIR/storage.tar.gz"
+```
+
+**Checkpoint:** Restore and validate the archive in a separate disposable
+volume using Qdrant 1.18.2 before proceeding; an archive listing alone does not
+prove recoverability. Confirm expected collections and representative point
+contents, and retain an independent protected copy.
+
+For example, restore into a newly created volume, never the original volume:
+
+```bash
+RESTORE_NAME="qdrant-restore-$(basename "$BACKUP_DIR")"
+if docker volume inspect "$RESTORE_NAME" >/dev/null 2>&1; then
+  echo "Restore volume already exists; stop and choose a new name" >&2
+  exit 1
+fi
+docker volume create "$RESTORE_NAME" || exit 1
+docker run --rm --mount "type=volume,src=$RESTORE_NAME,dst=/data" \
+  --mount "type=bind,src=$BACKUP_DIR,dst=/backup,readonly" alpine \
+  tar xzf /backup/storage.tar.gz -C /data || exit 1
+docker run -d --rm --name "$RESTORE_NAME" -p 127.0.0.1::6333 \
+  --mount "type=volume,src=$RESTORE_NAME,dst=/qdrant/storage" \
+  qdrant/qdrant:v1.18.2 || exit 1
+docker port "$RESTORE_NAME" 6333
+```
+
+Use the printed localhost port to inspect `/readyz`, `/collections`, and
+representative point payloads and vectors. Only after confirming this is the
+disposable restore container and volume, clean them up:
+
+```bash
+docker stop "$RESTORE_NAME"
+docker volume rm "$RESTORE_NAME"
+```
+
+**Checkpoint:** Proceed only after the restored data has been verified.
+
+```bash
+# Temporarily override only the Qdrant image for the intermediate minor.
+cat > "$BACKUP_DIR/qdrant-upgrade.override.yml" <<'EOF'
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.19.2
+EOF
+check_qdrant_volume || exit 1
+docker compose -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" up -d qdrant
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+curl --fail http://localhost:6333/readyz
+curl --fail http://localhost:6333/collections
+```
+
+**Checkpoint:** Verify expected collections and representative points on 1.19.2.
+Stop and investigate failures before running the next block.
+
+```bash
+docker compose -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" stop qdrant
+check_qdrant_volume || exit 1
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+docker compose up -d qdrant
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+curl --fail http://localhost:6333/readyz
+curl --fail http://localhost:6333/collections
+```
+
+**Checkpoint:** Verify collections and representative points on 1.20.3 before
+restarting clients.
+
+```bash
+docker compose up -d --build backend worker
+```
+
+Wait for readiness if a check initially fails; stop and investigate any failed
+check rather than continuing. Restoring a backup is a separate recovery operation: stop
+Qdrant and restore to a separate volume using the matching original server
+version, not over the migrated volume.
 
 ## Local development
 
