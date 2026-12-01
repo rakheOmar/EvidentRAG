@@ -94,7 +94,7 @@ def _response(document: Document) -> DocumentResponse:
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     request: Request,
-    file: UploadFile = File(...),  # noqa: B008 - FastAPI declares the upload parameter here.
+    file: UploadFile = File(...),  # noqa: B008 - FastAPI parameter declaration
     source_key: str | None = Form(None),
 ) -> DocumentResponse:
     if request.app.state.job_queue is None:
@@ -330,7 +330,7 @@ async def delete_document(document_id: UUID, request: Request) -> None:
                 await request.app.state.qdrant_store.set_document_eligibility(
                     str(version.id), False
                 )
-            except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+            except Exception as exc:  # noqa: BLE001 - reconciliation must not block deletion
                 record_degradation(
                     "document_delete_index_reconciliation",
                     document_id=str(version.id),

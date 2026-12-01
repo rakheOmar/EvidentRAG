@@ -168,7 +168,7 @@ def _extract_pdf(
                     bounding_box=bounding_box,
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+        except Exception as exc:  # noqa: BLE001 - individual visual failures are recoverable
             failed_visuals += 1
             record_degradation(
                 "document_visual_extraction",
@@ -481,7 +481,7 @@ class DocumentIngestionPipeline:
             await self._qdrant_store.set_document_eligibility(
                 str(document_id), eligible
             )
-        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+        except Exception as exc:  # noqa: BLE001 - reconciliation is best effort
             record_degradation(
                 "document_eligibility_reconciliation",
                 document_id=str(document_id),

@@ -26,9 +26,18 @@ class RerankClient:
         self._api_key = settings.api_key
         self._rerank_model = settings.model
         self._scheduler = scheduler
-        self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+            )
         )
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
 
     async def rerank(
         self,

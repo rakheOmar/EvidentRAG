@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.logging import reset_request_id, set_request_id
 from tests.support.settings import build_runtime_settings
@@ -34,10 +35,14 @@ def _patch_noop_metric_dependencies(monkeypatch) -> None:
         pass
 
     monkeypatch.setattr(
-        "app.core.telemetry.OTLPMetricExporter", lambda: object(), raising=False
+        "app.core.telemetry.OTLPMetricExporter",
+        lambda: object(),
+        raising=False,
     )
     monkeypatch.setattr(
-        "app.core.telemetry.HttpOTLPMetricExporter", lambda: object(), raising=False
+        "app.core.telemetry.HttpOTLPMetricExporter",
+        lambda: object(),
+        raising=False,
     )
     monkeypatch.setattr(
         "app.core.telemetry.PeriodicExportingMetricReader",
@@ -372,7 +377,9 @@ def test_configure_telemetry_instruments_fastapi_and_httpx_with_metrics(
         "tracer_provider": tracer_provider,
     }
 
-    runtime.instrument_sqlalchemy(SimpleNamespace(sync_engine="sync-engine"))
+    runtime.instrument_sqlalchemy(
+        cast(AsyncEngine, SimpleNamespace(sync_engine="sync-engine"))
+    )
 
     assert captured["sqlalchemy_instrument_kwargs"] == {
         "engine": "sync-engine",

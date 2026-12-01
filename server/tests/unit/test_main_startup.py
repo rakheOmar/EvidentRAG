@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -9,6 +11,94 @@ from tests.support.runtime_fakes import ApplicationRuntimeHarness
 from tests.support.settings import build_runtime_settings
 
 app = main_module.app
+
+
+def test_shutdown_continues_after_job_queue_close_failure(monkeypatch) -> None:
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_main(monkeypatch, main_module)
+    app.state.telemetry = runtime.telemetry
+
+    async def fail_close():
+        raise RuntimeError("queue close failed")
+
+    runtime.job_queue.aclose = fail_close
+    with pytest.raises(RuntimeError, match="queue close failed"), TestClient(app):
+        pass
+
+    assert runtime.lifecycle == [
+        "rerank_closed",
+        "llm_closed",
+        "embedding_closed",
+        "redis_closed",
+        "qdrant_closed",
+        "engine_disposed",
+        "telemetry_shutdown",
+    ]
+
+
+def test_shutdown_flushes_telemetry_after_runtime_close_failure(monkeypatch) -> None:
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_main(monkeypatch, main_module)
+    app.state.telemetry = runtime.telemetry
+
+    async def fail_close(_runtime):
+        raise RuntimeError("runtime close failed")
+
+    monkeypatch.setattr(main_module, "close_runtime", fail_close)
+    with pytest.raises(RuntimeError, match="runtime close failed"), TestClient(app):
+        pass
+
+    assert runtime.lifecycle == ["job_queue_closed", "telemetry_shutdown"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary", [RuntimeError("startup failed"), asyncio.CancelledError("cancelled")]
+)
+async def test_startup_keeps_primary_error_when_cleanup_fails(
+    monkeypatch, primary
+) -> None:
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_main(monkeypatch, main_module)
+    app.state.telemetry = runtime.telemetry
+
+    async def fail_startup(_self):
+        raise primary
+
+    async def fail_queue():
+        raise RuntimeError("queue failed")
+
+    from tests.support.runtime_fakes import FakeQdrantStore
+
+    monkeypatch.setattr(FakeQdrantStore, "ensure_collection", fail_startup)
+    runtime.job_queue.aclose = fail_queue
+    with pytest.raises(type(primary)) as caught:
+        async with main_module.lifespan(app):
+            pass
+    assert caught.value is primary
+    assert "queue failed" in "\n".join(primary.__notes__)
+    assert "telemetry_shutdown" in runtime.lifecycle
+
+
+def test_shutdown_keeps_first_failure_and_reports_later_failure(monkeypatch) -> None:
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_main(monkeypatch, main_module)
+    app.state.telemetry = runtime.telemetry
+    first = RuntimeError("queue failed")
+
+    async def fail_queue():
+        raise first
+
+    async def fail_runtime(_runtime):
+        raise RuntimeError("runtime failed")
+
+    runtime.job_queue.aclose = fail_queue
+    monkeypatch.setattr(main_module, "close_runtime", fail_runtime)
+    with pytest.raises(RuntimeError) as caught, TestClient(app):
+        pass
+    assert caught.value is first
+    assert "runtime failed" in "\n".join(first.__notes__)
+    assert "telemetry_shutdown" in runtime.lifecycle
 
 
 def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
@@ -71,9 +161,12 @@ def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
         }
     ]
     assert runtime.lifecycle == [
-        "embedding_closed",
         "job_queue_closed",
+        "rerank_closed",
+        "llm_closed",
+        "embedding_closed",
         "redis_closed",
+        "qdrant_closed",
         "engine_disposed",
         "telemetry_shutdown",
     ]
@@ -115,9 +208,12 @@ def test_startup_skips_demo_seeding_when_disabled(monkeypatch) -> None:
     assert runtime.llm_client is not None
     assert runtime.llm_client.catalog == ["model-test"]
     assert runtime.lifecycle == [
-        "embedding_closed",
         "job_queue_closed",
+        "rerank_closed",
+        "llm_closed",
+        "embedding_closed",
         "redis_closed",
+        "qdrant_closed",
         "engine_disposed",
     ]
 

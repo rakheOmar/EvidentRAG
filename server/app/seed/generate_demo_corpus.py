@@ -100,7 +100,7 @@ def generate_demo_corpus(source_dir: Path, output_dir: Path) -> list[Path]:
         for chunk_index, chunk in enumerate(chunks):
             page = _chunk_page(chunk)
             if not isinstance(page, int):
-                raise ValueError(  # noqa: TRY004 - Preserve the existing exception contract.
+                raise ValueError(  # noqa: TRY004 - missing page is invalid corpus data
                     f"Missing page number for chunk {chunk_index} in {pdf_path.name}"
                 )
 

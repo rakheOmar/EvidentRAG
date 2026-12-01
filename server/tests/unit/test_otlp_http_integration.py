@@ -538,14 +538,15 @@ def test_worker_startup_activates_telemetry_in_separate_process() -> None:
 import asyncio
 from pytest import MonkeyPatch
 from app import worker
+from app.core import bootstrap
 from tests.support.runtime_fakes import ApplicationRuntimeHarness
 
-settings, configure, create_engine = worker.settings, worker.configure_telemetry, worker.create_engine
+settings, configure, create_engine = worker.settings, worker.configure_telemetry, bootstrap.create_engine
 patch = MonkeyPatch()
 ApplicationRuntimeHarness().patch_worker(patch, worker)
 worker.settings = settings
 worker.configure_telemetry = configure
-worker.create_engine = create_engine
+bootstrap.create_engine = create_engine
 
 async def main():
     ctx = {}

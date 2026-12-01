@@ -101,14 +101,16 @@ class FakeEmbeddingClient:
         self.runtime.lifecycle.append("embedding_closed")
 
 
-class FakeLLMClient(FakeEmbeddingClient):
+class FakeLLMClient:
     def __init__(
         self,
         runtime: ApplicationRuntimeHarness,
         settings: object,
         scheduler: object | None,
     ) -> None:
-        super().__init__(runtime, settings, scheduler)
+        self.runtime = runtime
+        self.settings = settings
+        self.scheduler = scheduler
         self.catalog: list[str] | None = None
         self.list_models_calls = 0
 
@@ -121,9 +123,13 @@ class FakeLLMClient(FakeEmbeddingClient):
     def set_model_catalog(self, models: list[str]) -> None:
         self.catalog = models
 
+    async def close(self) -> None:
+        self.runtime.lifecycle.append("llm_closed")
 
-class FakeRerankClient(FakeEmbeddingClient):
-    pass
+
+class FakeRerankClient(FakeLLMClient):
+    async def close(self) -> None:
+        self.runtime.lifecycle.append("rerank_closed")
 
 
 class FakeAragRouter:
@@ -219,16 +225,24 @@ class ApplicationRuntimeHarness:
     def _patch_runtime_dependencies(
         self, monkeypatch: MonkeyPatch, module: Any
     ) -> None:
+        from app.core import bootstrap as bootstrap_module
+
         monkeypatch.setattr(module, "settings", self.settings)
-        monkeypatch.setattr(module, "create_engine", self.create_engine)
+        monkeypatch.setattr(bootstrap_module, "create_engine", self.create_engine)
         monkeypatch.setattr(
-            module, "create_session_factory", self.create_session_factory
+            bootstrap_module,
+            "create_session_factory",
+            self.create_session_factory,
         )
-        monkeypatch.setattr(module, "QdrantStore", self.create_qdrant_store)
-        monkeypatch.setattr(module, "EmbeddingClient", self.create_embedding_client)
-        monkeypatch.setattr(module, "LLMClient", self.create_llm_client)
-        monkeypatch.setattr(module, "RerankClient", self.create_rerank_client)
-        monkeypatch.setattr(module.Redis, "from_url", staticmethod(self.create_redis))
+        monkeypatch.setattr(bootstrap_module, "QdrantStore", self.create_qdrant_store)
+        monkeypatch.setattr(
+            bootstrap_module, "EmbeddingClient", self.create_embedding_client
+        )
+        monkeypatch.setattr(bootstrap_module, "LLMClient", self.create_llm_client)
+        monkeypatch.setattr(bootstrap_module, "RerankClient", self.create_rerank_client)
+        monkeypatch.setattr(
+            bootstrap_module.Redis, "from_url", staticmethod(self.create_redis)
+        )
 
     def patch_main(self, monkeypatch: MonkeyPatch, module: Any) -> None:
         self._patch_runtime_dependencies(monkeypatch, module)

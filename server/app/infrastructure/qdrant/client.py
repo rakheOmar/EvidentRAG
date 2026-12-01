@@ -96,7 +96,7 @@ class QdrantStore:
                 await self._client.create_payload_index(
                     self._collection, field_name=field_name, field_schema=schema
                 )
-            except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
+            except Exception:  # noqa: BLE001 - payload index creation is best effort
                 record_degradation(
                     "qdrant_payload_index",
                     field=field_name,

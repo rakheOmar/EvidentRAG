@@ -59,7 +59,7 @@ def _commit_hash() -> str:
             .decode("utf-8")
             .strip()
         )
-    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
+    except Exception:  # noqa: BLE001 - runtime metadata is best effort
         return "unknown"
 
 

@@ -24,9 +24,18 @@ class LLMClient:
         self._utility_model = settings.utility_model
         self._scheduler = scheduler
         self.context_manager = ContextManager(self._generation_model)
-        self._client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0),
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0),
+            )
         )
+
+    async def close(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
 
     async def generate(
         self,

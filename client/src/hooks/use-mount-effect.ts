@@ -1,4 +1,3 @@
-/* eslint-disable no-restricted-syntax */
 import { useEffect } from "react";
 
 export function useMountEffect(effect: () => undefined | (() => void)) {
