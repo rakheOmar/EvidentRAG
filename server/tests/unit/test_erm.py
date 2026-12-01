@@ -51,7 +51,7 @@ class _FakeWriteSession:
         elif isinstance(obj, ErmScore):
             self.scores[(obj.query_embedding_hash, obj.evidence_id)] = obj
         else:
-            raise AssertionError(f"Unexpected object added: {obj}")  # noqa: TRY004 - Preserve the existing exception contract.
+            raise AssertionError(f"Unexpected object added: {obj}")  # noqa: TRY004 - test assertion
 
     async def flush(self) -> None:
         return None

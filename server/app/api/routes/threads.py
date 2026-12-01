@@ -79,7 +79,7 @@ async def _generate_thread_title(request: Request, content: str) -> str:
 
     try:
         title = _plain_thread_title(await llm_client.generate(messages))
-    except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.
+    except Exception:  # noqa: BLE001 - title generation is best effort
         return fallback
 
     return title or fallback

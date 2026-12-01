@@ -4,7 +4,9 @@ import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import perf_counter
+from typing import ClassVar
 
 from arq import func
 from arq.connections import RedisSettings
@@ -12,7 +14,6 @@ from arq.cron import cron
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind
-from redis.asyncio import Redis
 from sqlalchemy import select
 
 from app.application.ingestion.pipeline import DocumentIngestionPipeline
@@ -21,6 +22,7 @@ from app.application.query_pipeline.query_pipeline import (
     NonRetryablePipelineError,
     QueryPipeline,
 )
+from app.core.bootstrap import CleanupStack, close_runtime, create_runtime
 from app.core.config import get_settings
 from app.core.logging import (
     configure_logging,
@@ -30,13 +32,7 @@ from app.core.logging import (
     set_wide_event,
 )
 from app.core.telemetry import configure_telemetry, record_degradation
-from app.infrastructure.ai.scheduler import AIRequestScheduler
 from app.infrastructure.db.models import Document, Source
-from app.infrastructure.db.session import create_engine, create_session_factory
-from app.infrastructure.embeddings.embedding import EmbeddingClient
-from app.infrastructure.llm.llm import LLMClient
-from app.infrastructure.qdrant.client import QdrantStore
-from app.infrastructure.reranker.reranker import RerankClient
 from app.infrastructure.storage.local import LocalDocumentStorage
 
 settings = get_settings()
@@ -59,42 +55,34 @@ async def startup(ctx: dict) -> None:
         },
     }
     telemetry = None
-    embedding_client = None
+    runtime = None
     wide_event_token = set_wide_event(wide_event)
 
     try:
         telemetry = configure_telemetry(None, settings)
         ctx["telemetry"] = telemetry
-        engine = create_engine(settings.db)
-        if telemetry is not None:
-            telemetry.instrument_sqlalchemy(engine)
-        session_factory = create_session_factory(engine)
-        qdrant_store = QdrantStore(settings.qdrant)
-        redis = Redis.from_url(settings.redis.url)
-        scheduler = AIRequestScheduler(redis, settings.rate_limits)
-        embedding_client = EmbeddingClient(settings.embeddings, scheduler=scheduler)
-        llm_client = LLMClient(settings.llm, scheduler=scheduler)
-        rerank_client = RerankClient(settings.reranker, scheduler=scheduler)
-        arag_router = AragRouter(llm_client=llm_client)
+        runtime = await create_runtime(settings, telemetry)
+        arag_router = AragRouter(llm_client=runtime.llm_client)
 
         try:
-            llm_client.set_model_catalog(await llm_client.list_models())
-        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+            runtime.llm_client.set_model_catalog(await runtime.llm_client.list_models())
+        except Exception as exc:  # noqa: BLE001 - startup tolerates unavailable model catalog
             wide_event["model_catalog"] = {
                 "outcome": "degraded",
                 "error_type": type(exc).__name__,
                 "error_message": str(exc),
             }
 
-        await qdrant_store.ensure_collection()
+        await runtime.qdrant_store.ensure_collection()
 
-        ctx["engine"] = engine
-        ctx["session_factory"] = session_factory
-        ctx["qdrant_store"] = qdrant_store
-        ctx["embedding_client"] = embedding_client
-        ctx["llm_client"] = llm_client
-        ctx["rerank_client"] = rerank_client
-        ctx["redis"] = redis
+        ctx["engine"] = runtime.engine
+        ctx["session_factory"] = runtime.session_factory
+        ctx["qdrant_store"] = runtime.qdrant_store
+        ctx["embedding_client"] = runtime.embedding_client
+        ctx["llm_client"] = runtime.llm_client
+        ctx["rerank_client"] = runtime.rerank_client
+        ctx["redis"] = runtime.redis
+        ctx["runtime"] = runtime
         ctx["arag_router"] = arag_router
         ctx["document_storage"] = LocalDocumentStorage(settings.ingestion.storage_path)
 
@@ -103,10 +91,11 @@ async def startup(ctx: dict) -> None:
         wide_event["outcome"] = "error"
         wide_event["error_type"] = type(exc).__name__
         wide_event["error_message"] = str(exc)
-        if embedding_client is not None:
-            embedding_client.close()
-        if telemetry is not None:
-            telemetry.shutdown()
+        async with CleanupStack(exc) as cleanup:
+            if telemetry is not None:
+                cleanup.callback(telemetry.shutdown)
+            if runtime is not None:
+                cleanup.push_async_callback(partial(close_runtime, runtime))
         raise
     finally:
         wide_event["duration_ms"] = round((perf_counter() - started_at) * 1000, 2)
@@ -122,23 +111,16 @@ async def shutdown(ctx: dict) -> None:
     wide_event: dict[str, object] = {"event": "worker_shutdown"}
 
     try:
-        embedding_client = ctx.get("embedding_client")
-        if embedding_client is not None:
-            embedding_client.close()
-        redis = ctx.get("redis")
-        if redis is not None:
-            await redis.aclose()
-
-        engine = ctx.get("engine")
-        if engine is not None:
-            await engine.dispose()
-
-        telemetry = ctx.get("telemetry")
-        if telemetry is not None:
-            telemetry.shutdown()
+        async with CleanupStack() as cleanup:
+            telemetry = ctx.get("telemetry")
+            if telemetry is not None:
+                cleanup.callback(telemetry.shutdown)
+            runtime = ctx.get("runtime")
+            if runtime is not None:
+                cleanup.push_async_callback(partial(close_runtime, runtime))
 
         wide_event["outcome"] = "success"
-    except Exception as exc:
+    except BaseException as exc:
         wide_event["outcome"] = "error"
         wide_event["error_type"] = type(exc).__name__
         wide_event["error_message"] = str(exc)
@@ -286,7 +268,7 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
                         await ctx["qdrant_store"].delete_document_points(
                             str(document.id)
                         )
-                    except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+                    except Exception as exc:  # noqa: BLE001 - cleanup continues after source failure
                         source_clean = False
                         record_degradation(
                             "deleted_document_index_cleanup",
@@ -323,7 +305,7 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
                     str(document.id), eligible
                 )
                 reconciled += 1
-            except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+            except Exception as exc:  # noqa: BLE001 - reconcile remaining documents after failure
                 failures += 1
                 record_degradation(
                     "document_eligibility_reconciliation",
@@ -336,7 +318,7 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
 
 
 class WorkerSettings:
-    functions = [  # noqa: RUF012 - This class attribute is intentionally shared.
+    functions: ClassVar[list] = [
         run_message_pipeline,
         func(
             run_document_ingestion,
@@ -344,7 +326,7 @@ class WorkerSettings:
             timeout=settings.ingestion.job_timeout_seconds,
         ),
     ]
-    cron_jobs = [  # noqa: RUF012 - This class attribute is intentionally shared.
+    cron_jobs: ClassVar[list] = [
         cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
         cron(reconcile_document_eligibility, minute=0, unique=True),
     ]

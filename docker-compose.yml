@@ -87,6 +87,7 @@ services:
         required: false
     environment:
       APP_ENV: production
+      OTEL_SERVICE_NAME: evidentrag-worker
       POSTGRES_HOST: postgres
       POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}

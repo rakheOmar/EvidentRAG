@@ -1,12 +1,12 @@
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 from time import perf_counter
 
 from arq.connections import ArqRedis
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
-from redis.asyncio import Redis
 
 from app.api.errors import (
     http_exception_handler,
@@ -19,6 +19,7 @@ from app.api.routes.health import router as health_router
 from app.api.routes.models import router as models_router
 from app.api.routes.sentence_traces import router as sentence_traces_router
 from app.api.routes.threads import router as threads_router
+from app.core.bootstrap import CleanupStack, Runtime, close_runtime, create_runtime
 from app.core.config import get_settings
 from app.core.logging import (
     configure_logging,
@@ -27,13 +28,7 @@ from app.core.logging import (
 )
 from app.core.telemetry import configure_telemetry
 from app.frontend import mount_frontend
-from app.infrastructure.ai.scheduler import AIRequestScheduler
 from app.infrastructure.db.migrations import upgrade_database
-from app.infrastructure.db.session import create_engine, create_session_factory
-from app.infrastructure.embeddings.embedding import EmbeddingClient
-from app.infrastructure.llm.llm import LLMClient
-from app.infrastructure.qdrant.client import QdrantStore
-from app.infrastructure.reranker.reranker import RerankClient
 from app.infrastructure.storage.local import LocalDocumentStorage
 from app.seed.seed_demo_data import seed_demo_data
 
@@ -59,10 +54,8 @@ async def lifespan(app: FastAPI):
             "evidence_collection": settings.qdrant.evidence_collection,
         },
     }
-    engine = None
-    redis = None
     job_queue = None
-    embedding_client = None
+    runtime: Runtime | None = None
     wide_event_token = set_wide_event(startup_event)
     startup_context_active = True
     startup_logged = False
@@ -73,21 +66,19 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(upgrade_database, settings.db)
         startup_event["database_schema_ready"] = True
 
-        engine = create_engine(settings.db)
-        if app.state.telemetry is not None:
-            app.state.telemetry.instrument_sqlalchemy(engine)
-        session_factory = create_session_factory(engine)
-        qdrant_store = QdrantStore(settings.qdrant)
-        redis = Redis.from_url(settings.redis.url)
-        scheduler = AIRequestScheduler(redis, settings.rate_limits)
-        embedding_client = EmbeddingClient(settings.embeddings, scheduler=scheduler)
-        llm_client = LLMClient(settings.llm, scheduler=scheduler)
-        rerank_client = RerankClient(settings.reranker, scheduler=scheduler)
+        runtime = await create_runtime(settings, app.state.telemetry)
+        engine = runtime.engine
+        session_factory = runtime.session_factory
+        qdrant_store = runtime.qdrant_store
+        redis = runtime.redis
+        embedding_client = runtime.embedding_client
+        llm_client = runtime.llm_client
+        rerank_client = runtime.rerank_client
         job_queue = ArqRedis.from_url(settings.redis.url)
 
         try:
             model_catalog = await llm_client.list_models()
-        except Exception as exc:  # noqa: BLE001 - Preserve the existing failure boundary.
+        except Exception as exc:  # noqa: BLE001 - startup tolerates unavailable model catalog
             model_catalog = []
             startup_event["model_catalog"] = {
                 "outcome": "degraded",
@@ -146,29 +137,45 @@ async def lifespan(app: FastAPI):
             logger.error("app_startup", extra={"wide_event": startup_event})
         raise
     finally:
+        primary = sys.exception()
         if startup_context_active:
             reset_wide_event(wide_event_token)
         shutdown_started_at = perf_counter()
         shutdown_event: dict[str, object] = {"event": "app_shutdown"}
         try:
-            if embedding_client is not None:
-                embedding_client.close()
-                shutdown_event["embedding_closed"] = True
-            if job_queue is not None:
-                await job_queue.aclose()
-                shutdown_event["job_queue_closed"] = True
-            if redis is not None:
-                await redis.aclose()
-                shutdown_event["redis_closed"] = True
-            if engine is not None:
-                await engine.dispose()
-                shutdown_event["engine_disposed"] = True
-            telemetry = getattr(app.state, "telemetry", None)
-            if telemetry is not None:
-                telemetry.shutdown()
-                shutdown_event["telemetry_shutdown"] = True
-            shutdown_event["outcome"] = "success"
-        except Exception as exc:
+            async with CleanupStack(primary) as cleanup:
+                telemetry = getattr(app.state, "telemetry", None)
+                if telemetry is not None:
+
+                    def shutdown_telemetry() -> None:
+                        telemetry.shutdown()
+                        shutdown_event["telemetry_shutdown"] = True
+
+                    cleanup.callback(shutdown_telemetry)
+                if runtime is not None:
+
+                    async def shutdown_runtime() -> None:
+                        await close_runtime(runtime)
+                        shutdown_event["redis_closed"] = True
+                        shutdown_event["qdrant_closed"] = True
+                        shutdown_event["engine_disposed"] = True
+
+                    cleanup.push_async_callback(shutdown_runtime)
+                if job_queue is not None:
+
+                    async def shutdown_queue() -> None:
+                        await job_queue.aclose()
+                        shutdown_event["job_queue_closed"] = True
+
+                    cleanup.push_async_callback(shutdown_queue)
+            if cleanup.failures:
+                failure = cleanup.failures[0]
+                shutdown_event["outcome"] = "error"
+                shutdown_event["error_type"] = type(failure).__name__
+                shutdown_event["error_message"] = str(failure)
+            else:
+                shutdown_event["outcome"] = "success"
+        except BaseException as exc:
             shutdown_event["outcome"] = "error"
             shutdown_event["error_type"] = type(exc).__name__
             shutdown_event["error_message"] = str(exc)

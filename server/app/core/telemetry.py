@@ -27,6 +27,7 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import Settings
 from app.core.logging import append_wide_event, get_request_id
@@ -93,10 +94,10 @@ class TelemetryRuntime:
     _sqlalchemy_instrumented: bool = field(default=False, init=False)
     _is_shutdown: bool = field(default=False, init=False)
 
-    def instrument_sqlalchemy(self, engine: object) -> None:
+    def instrument_sqlalchemy(self, engine: AsyncEngine) -> None:
         if self._sqlalchemy_instrumented:
             return
-        sync_engine = getattr(engine, "sync_engine")  # noqa: B009 - Engine is typed dynamically.
+        sync_engine = engine.sync_engine
         self.sqlalchemy_instrumentor.instrument(
             engine=sync_engine,
             tracer_provider=self.tracer_provider,

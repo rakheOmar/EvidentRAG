@@ -166,12 +166,12 @@ def test_document_retry_and_delete_tombstones_source(client) -> None:
 
 def test_document_asset_serves_requested_png(client, tmp_path) -> None:
     _configure_document_dependencies(client)
+    storage = LocalDocumentStorage(str(tmp_path))
+    client.app.state.document_storage = storage
     uploaded = _upload(client)
     document_id = uploaded["document_id"]
     assert isinstance(document_id, str)
 
-    storage = LocalDocumentStorage(str(tmp_path))
-    client.app.state.document_storage = storage
     asset_bytes = b"\x89PNG\r\n\x1a\n"
     storage.write(f"assets/{document_id}/0.png", asset_bytes)
 

@@ -11,7 +11,7 @@ from app.core.runtime_context import get_runtime_context
 
 try:
     from opentelemetry import trace
-except Exception:  # noqa: BLE001 - Preserve the existing failure boundary.  # pragma: no cover - handled when deps are absent
+except Exception:  # noqa: BLE001  # pragma: no cover - tracing is optional
     trace = None
 
 

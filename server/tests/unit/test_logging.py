@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import cast
 
 from app.core.config import get_settings
 from app.core.logging import ContextFilter, JsonFormatter, configure_logging
@@ -24,12 +25,13 @@ def test_context_filter_adds_shared_deployment_context(monkeypatch) -> None:
 
     ContextFilter(settings).filter(record)
 
-    assert getattr(record, "service_name") == settings.otel.service_name  # noqa: B009 - The filter adds this attribute dynamically.
-    assert getattr(record, "environment") == settings.app.environment  # noqa: B009 - The filter adds this attribute dynamically.
-    assert getattr(record, "version") == "1.2.3"  # noqa: B009 - The filter adds this attribute dynamically.
-    assert getattr(record, "commit_hash") == "abc123"  # noqa: B009 - The filter adds this attribute dynamically.
-    assert getattr(record, "instance_id") == "instance-7"  # noqa: B009 - The filter adds this attribute dynamically.
-    assert getattr(record, "region") == "ap-south-1"  # noqa: B009 - The filter adds this attribute dynamically.
+    deployment_context = cast("dict[str, str]", record.__dict__)
+    assert deployment_context["service_name"] == settings.otel.service_name
+    assert deployment_context["environment"] == settings.app.environment
+    assert deployment_context["version"] == "1.2.3"
+    assert deployment_context["commit_hash"] == "abc123"
+    assert deployment_context["instance_id"] == "instance-7"
+    assert deployment_context["region"] == "ap-south-1"
 
 
 def test_configure_logging_suppresses_duplicate_framework_events() -> None:

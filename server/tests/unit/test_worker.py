@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from app.core.bootstrap import Runtime
 from app.core.logging import enrich_wide_event, get_request_id
 from tests.support.runtime_fakes import ApplicationRuntimeHarness
 
@@ -219,7 +220,12 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
 
     document_storage = ctx.pop("document_storage")
     assert document_storage.__class__.__name__ == "LocalDocumentStorage"
+    bootstrap_runtime = cast(Runtime, ctx["runtime"])
+    assert bootstrap_runtime.redis is runtime.redis
+    assert bootstrap_runtime.qdrant_store is runtime.qdrant_store
+    assert bootstrap_runtime.engine is runtime.engine
     assert ctx == {
+        "runtime": bootstrap_runtime,
         "engine": runtime.engine,
         "session_factory": runtime.session_factory,
         "qdrant_store": runtime.qdrant_store,
@@ -294,26 +300,137 @@ async def test_worker_startup_records_model_catalog_degradation(monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_worker_shutdown_closes_redis_and_disposes_engine() -> None:
+async def test_worker_shutdown_closes_runtime_and_disposes_engine() -> None:
     from app import worker as worker_module
 
     runtime = ApplicationRuntimeHarness()
+    qdrant_store = runtime.create_qdrant_store(runtime.settings.qdrant)
     ctx = {
-        "redis": runtime.redis,
-        "engine": runtime.engine,
+        "runtime": SimpleNamespace(
+            llm_client=runtime.create_llm_client(runtime.settings.llm),
+            rerank_client=runtime.create_rerank_client(runtime.settings.reranker),
+            embedding_client=SimpleNamespace(
+                close=lambda: runtime.lifecycle.append("embedding_closed")
+            ),
+            redis=runtime.redis,
+            qdrant_store=qdrant_store,
+            engine=runtime.engine,
+        ),
         "telemetry": runtime.telemetry,
     }
 
     await worker_module.shutdown(ctx)
 
     assert runtime.redis.closed is True
+    assert qdrant_store.closed is True
     assert runtime.engine.disposed is True
     assert runtime.telemetry.shutdown_calls == 1
     assert runtime.lifecycle == [
+        "rerank_closed",
+        "llm_closed",
+        "embedding_closed",
         "redis_closed",
+        "qdrant_closed",
         "engine_disposed",
         "telemetry_shutdown",
     ]
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_flushes_telemetry_when_runtime_close_fails(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+
+    runtime = ApplicationRuntimeHarness()
+
+    async def fail_close(_runtime):
+        raise RuntimeError("runtime close failed")
+
+    monkeypatch.setattr(worker_module, "close_runtime", fail_close)
+    with pytest.raises(RuntimeError, match="runtime close failed"):
+        await worker_module.shutdown(
+            {"runtime": object(), "telemetry": runtime.telemetry}
+        )
+    assert runtime.telemetry.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_cancellation_flushes_telemetry_when_close_fails(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.runtime_fakes import FakeLLMClient
+
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_worker(monkeypatch, worker_module)
+
+    async def cancelled(_self):
+        raise asyncio.CancelledError()
+
+    async def fail_close(_runtime):
+        raise RuntimeError("runtime close failed")
+
+    monkeypatch.setattr(FakeLLMClient, "list_models", cancelled)
+    monkeypatch.setattr(worker_module, "close_runtime", fail_close)
+    with pytest.raises(asyncio.CancelledError):
+        await worker_module.startup({})
+    assert runtime.telemetry.shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_keeps_first_failure_and_reports_telemetry_failure(
+    monkeypatch,
+):
+    from app import worker as worker_module
+
+    first = RuntimeError("runtime failed")
+
+    async def fail_close(_runtime):
+        raise first
+
+    def fail_telemetry():
+        raise RuntimeError("telemetry failed")
+
+    monkeypatch.setattr(worker_module, "close_runtime", fail_close)
+    with pytest.raises(RuntimeError) as caught:
+        await worker_module.shutdown(
+            {"runtime": object(), "telemetry": SimpleNamespace(shutdown=fail_telemetry)}
+        )
+    assert caught.value is first
+    assert "telemetry failed" in "\n".join(first.__notes__)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary", [RuntimeError("startup failed"), asyncio.CancelledError("cancelled")]
+)
+async def test_worker_startup_preserves_primary_and_both_cleanup_failures(
+    monkeypatch, primary
+):
+    from app import worker as worker_module
+    from tests.support.runtime_fakes import FakeQdrantStore
+
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_worker(monkeypatch, worker_module)
+
+    async def fail_startup(_self):
+        raise primary
+
+    async def fail_close(_runtime):
+        raise RuntimeError("runtime failed")
+
+    def fail_telemetry():
+        raise RuntimeError("telemetry failed")
+
+    monkeypatch.setattr(FakeQdrantStore, "ensure_collection", fail_startup)
+    monkeypatch.setattr(worker_module, "close_runtime", fail_close)
+    monkeypatch.setattr(runtime.telemetry, "shutdown", fail_telemetry)
+    with pytest.raises(type(primary)) as caught:
+        await worker_module.startup({})
+    assert caught.value is primary
+    notes = "\n".join(primary.__notes__)
+    assert "runtime failed" in notes and "telemetry failed" in notes
 
 
 def test_worker_settings_registers_message_pipeline() -> None:
