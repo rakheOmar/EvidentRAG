@@ -85,27 +85,31 @@ over SSE.
 | Infra     | Multi-stage `Dockerfile` (client build → server image) + `server/Dockerfile` for the worker; `docker-compose.yml` wires Postgres/Qdrant/Redis/backend/worker |
 
 
-## Quickstart (Docker)
+## Docker deployment
 
 ```bash
 # 1. Create the compose env file from the template
-cp .env.docker.example .env.docker
+cp .env.example .env.docker
 
 # 2. Edit .env.docker and fill in at least your LLM / embedding credentials
 #    (see "Configuration" below)
 
 # 3. Build and start the stack
-docker compose up --build
+docker compose --env-file .env.docker up --build
 ```
 
 - API:       http://localhost:8000
 - Worker:    runs as the `worker` compose service
-- Client:    http://localhost:5173 (Vite dev server) or the built client served from the backend image
+- Client:    http://localhost:8000 (built client served by the backend)
+
+Compose uses `.env.docker` for application settings and, with `--env-file`,
+for Postgres credential interpolation. For services on the host, replace
+`localhost` in container-side endpoint settings with `host.docker.internal`.
 
 ### Seed demo data (optional)
 
-The worker keeps a healthcheck running. To populate a knowledge base with the
-bundled samples, run the seeding script from the backend container:
+To populate a knowledge base with the bundled samples, run the seeding script
+from the backend container:
 
 ```bash
 docker compose exec backend python -m app.seed.seed_demo_data
@@ -114,55 +118,92 @@ docker compose exec backend python -m app.seed.seed_demo_data
 
 ## Local development
 
-Requirements: Python 3.13 + uv 0.11.2, Node 22 + Bun 1.4.4, and a running Postgres
-(pgvector), Qdrant, and Redis (the `docker-compose.yml` provides these).
+The primary Windows workflow runs the API, worker, and Vite locally, with
+Postgres, Qdrant, and Redis in Docker. Install Docker Desktop, Python 3.13 + uv,
+Node 22 + Bun, and PowerShell 7 (`pwsh`).
 
-### 1. Backend
+From the repository root, prepare credentials and dependencies once:
 
-```bash
-cd server
-cp .env.example .env.local        # gitignored — holds your real credentials
+```powershell
+Copy-Item .env.example .env.local
+# Edit .env.local with your model endpoints and credentials.
+Push-Location server
 uv sync --frozen
-uv run uvicorn app.main:app --reload --port 8000
-uv run arq app.worker.WorkerSettings
-```
-
-### 2. Frontend
-
-```bash
-cd client
+Pop-Location
+Push-Location client
 bun install --frozen-lockfile
-bun run dev
+Pop-Location
 ```
 
-### 3. Dev logs
+Start everything with one command:
 
-A background dev setup tee's each service to its own log under `logs/`:
+```powershell
+pwsh -NoProfile -File ./dev.ps1
+```
 
-| Service | Log |
-|---------|-----|
-| Client (Vite)  | `logs/frontend.log` |
-| Server (uvicorn) | `logs/backend.log` |
-| Worker (ARQ)   | `logs/worker.log` |
+Open http://127.0.0.1:5173; Vite proxies API requests to
+http://127.0.0.1:8000. API and frontend source changes reload automatically;
+restart the command after worker code changes. Both backend processes use the
+same `DOCUMENT_STORAGE_PATH`, relative to `server/` unless absolute. Ctrl+C
+requests local process shutdown but deliberately leaves Docker infrastructure and
+its named volumes intact. Local processes run in a Windows job: after a short
+grace period, remaining descendants are terminated even if a wrapper exits first.
+Each launch writes a new `logs/session-*/` directory (including separate
+`*.error.log` files); they may contain sensitive application data.
+
+Subsequent launches automatically reuse the same still-running infrastructure
+when its container IDs match this worktree's record in `logs/infrastructure/`.
+The launcher checks their Compose configuration and never recreates them.
+It also requires healthy Postgres and Redis containers and a ready Qdrant.
+Unrecorded projects require explicit `-ReuseInfrastructure`; stopped or changed
+containers require manual investigation or a different project and ports.
+Concurrent launcher startup for the same project is serialized by a Windows
+mutex; other Docker commands do not honor this lock and must not change the
+project while the launcher is inspecting or starting it.
+PostgreSQL credentials only initialize a new
+database volume; editing an env file does not update an existing database.
+Assignments in the selected env file override the parent environment; other
+inherited variables remain available. Compose uses the same selected file, not
+an implicit `.env`. Empty PostgreSQL credentials are rejected because Compose
+would otherwise substitute defaults. Other explicit empty assignments remain
+empty; if the installed PowerShell cannot preserve them, the launcher stops and
+asks for an upgrade. The launcher prevents Python from loading an additional
+default env file. Launcher port parameters and local service addresses override
+both. Telemetry is
+disabled by default. If enabled, configure its endpoint for the host, not a
+Docker-only service hostname.
+
+To avoid an existing stack's ports or data, choose a different project and ports:
+
+```powershell
+pwsh -File ./dev.ps1 -Project evidentrag-other -PostgresPort 15432 -QdrantPort 16333 -QdrantGrpcPort 16334 -RedisPort 16379 -ApiPort 18000 -FrontendPort 15173
+```
+
+To start infrastructure alone, run `docker compose --env-file .env.local -p evidentrag-dev up -d
+postgres qdrant redis` with the intended credentials before creating its volumes.
+Compose can recreate existing project containers; inspect the project before running
+this command. Do not run the deployment stack on the same ports at
+the same time. The optional Compose `dev` profile exposes a containerized Vite
+server on port 3000; it is not the live-edit workflow.
 
 
 ## Configuration
 
 All configuration is environment-driven. The authoritative, fully-commented set
-of variables lives in `.env.example` (local) and `.env.docker.example` (compose).
+of variables lives in `.env.example` for both local and Compose environments.
 The main groups are:
 
 | Group        | Purpose | Notable variables |
 |--------------|---------|-------------------|
-| LLM          | Generation + routing models and gateways | `LLM_PROVIDER`, `GENERATION_MODEL`, `UTILITY_MODEL`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `GROQ_API_KEY` |
-| Embeddings   | Dense + multimodal embedding models | `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, `GEMINI_EMBEDDING_MODEL`, `GEMINI_VISION_MODEL`, `GEMINI_API_KEY` |
-| Retrieval    | Reranking + hybrid search tuning | `RERANKER_MODEL`, `RERANKER_PROVIDER` |
-| Ingestion    | Chunking + multimodal parsing | `INGESTION_USE_GEMINI`, `INGESTION_CHUNK_SIZE`, `INGESTION_CHUNK_OVERLAP` |
-| AI scheduler | Adaptive delay between LLM calls | `AI_SCHEDULER_ENABLED`, `AI_SCHEDULER_MIN_DELAY`, `AI_SCHEDULER_MIN_CONFIDENCE`, `AI_SCHEDULER_MAX_DELAY` |
-| Postgres     | Relational + pgvector store | `POSTGRES_*`, `DATABASE_URL` |
-| Qdrant       | Vector + BM25 index | `QDRANT_HOST`, `QDRANT_PORT`, `QDRANT_API_KEY`, `QDRANT_URL` |
-| Redis        | Queue + ERM cache | `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_URL` |
-| App / observability | CORS, logging, OTEL | `CORS_ORIGINS`, `LOG_LEVEL`, `OTEL_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` |
+| LLM          | Generation + routing models and gateways | `LLM_API_BASE`, `LLM_API_KEY`, `GENERATION_MODEL`, `UTILITY_MODEL` |
+| Embeddings   | Dense + multimodal embedding models | `GEMINI_API_KEY`, `GEMINI_EMBEDDING_MODEL`, `GEMINI_EMBEDDING_DIMENSIONS` |
+| Retrieval    | Reranking | `RERANKER_API_BASE`, `RERANKER_API_KEY`, `RERANKER_MODEL` |
+| Ingestion    | Document storage and limits | `DOCUMENT_STORAGE_PATH`, `MAX_DOCUMENT_UPLOAD_BYTES` |
+| AI scheduler | API call concurrency and rate limits | `AI_RETRY_WINDOW_SECONDS`, `LLM_GENERATION_CONCURRENCY` |
+| Postgres     | Relational + pgvector store | `POSTGRES_*` |
+| Qdrant       | Vector + BM25 index | `QDRANT_URL`, `EVIDENCE_COLLECTION_NAME` |
+| Redis        | Queue + ERM cache | `REDIS_URL` |
+| App / observability | Logging and OTEL | `LOG_LEVEL`, `OTEL_ENABLED`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` |
 
 > `.env.local` is gitignored and holds your real secrets. Never commit it.
 
@@ -259,7 +300,7 @@ bun run check
 ├── Dockerfile           multi-stage: client build → server image
 ├── docker-compose.yml   postgres + qdrant + redis + backend + worker
 ├── .env.example         local dev env reference
-├── .env.docker.example  compose env reference
+├── dev.ps1              Windows local-development launcher
 ├── CONTEXT.md           domain model & ubiquitous language
 ├── AGENTS.md            contributor workflow & pre-commit checks
 └── docs/                ADRs and agent docs
