@@ -97,6 +97,9 @@ class FakeEmbeddingClient:
         self.settings = settings
         self.scheduler = scheduler
 
+    def close(self) -> None:
+        self.runtime.lifecycle.append("embedding_closed")
+
 
 class FakeLLMClient(FakeEmbeddingClient):
     def __init__(

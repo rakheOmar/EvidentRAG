@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from time import sleep
 from typing import Any, Protocol, TypeVar
 
+import httpx
 from google import genai
 from google.genai import types
 
@@ -37,14 +38,28 @@ class EmbeddingClient:
         if settings.batch_size < 1:
             raise ValueError("Embedding batch size must be greater than zero")
         self._batch_size = min(settings.batch_size, MAX_EMBEDDING_REQUEST_SIZE)
-        self._client = (
-            genai.Client(
-                api_key=settings.api_key,
-                http_options=types.HttpOptions(base_url=settings.api_base),
-            )
-            if settings.api_key
-            else None
+        self._http_client = (
+            httpx.Client(follow_redirects=True) if settings.api_key else None
         )
+        try:
+            self._client = (
+                genai.Client(
+                    api_key=settings.api_key,
+                    http_options=types.HttpOptions(
+                        base_url=settings.api_base,
+                        httpx_client=self._http_client,
+                    ),
+                )
+                if settings.api_key
+                else None
+            )
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._http_client is not None:
+            self._http_client.close()
 
     def _models(self):
         if self._client is None:
