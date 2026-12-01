@@ -60,6 +60,9 @@ services:
       APP_ENV: production
       CLIENT_DIST_PATH: client/dist
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       DOCUMENT_STORAGE_PATH: /app/data/documents
@@ -85,6 +88,9 @@ services:
     environment:
       APP_ENV: production
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       DOCUMENT_STORAGE_PATH: /app/data/documents
@@ -108,7 +114,7 @@ services:
     ports:
       - "3000:3000"
     environment:
-      VITE_API_URL: http://localhost:8000
+      VITE_PROXY_TARGET: http://backend:8000
     depends_on:
       - backend
 

@@ -20,9 +20,9 @@ export default defineConfig({
 	},
 	server: {
 		proxy: {
-			"/api": "http://localhost:8000",
+			"/api": process.env.VITE_PROXY_TARGET || "http://localhost:8000",
 			"/events": {
-				target: "http://localhost:8000",
+				target: process.env.VITE_PROXY_TARGET || "http://localhost:8000",
 				ws: true,
 			},
 		},
