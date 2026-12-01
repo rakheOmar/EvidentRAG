@@ -109,7 +109,9 @@ docker compose --env-file .env.docker up --build
 - Client:    http://localhost:8000 (built client served by the backend)
 
 Compose uses `.env.docker` for application settings and, with `--env-file`,
-for Postgres credential interpolation. For services on the host, replace
+for Postgres credential interpolation. Shell variables override that file for
+Postgres credentials across the database, API, and worker. Changing credentials
+does not update an already initialized Postgres volume. For services on the host, replace
 `localhost` in container-side endpoint settings with `host.docker.internal`.
 
 ### Seed demo data (optional)
@@ -123,6 +125,11 @@ docker compose exec backend python -m app.seed.seed_demo_data
 
 
 ### Upgrading an existing Qdrant volume
+
+**Deployment only:** The procedure below uses `docker-compose.yml` and its
+deployment project. Do not run these commands to migrate Docker development data
+or select a development volume with them. Development-volume migration requires
+a separately verified procedure for that specific project and volume.
 
 Do not start the new Compose image directly against a volume from Qdrant 1.18.
 Back up the data and verify the backup first. Follow the
@@ -146,12 +153,20 @@ outside the repository on an encrypted filesystem, restrict access and retain
 an independent protected copy.
 
 Use the same shell, Compose project, environment and Docker context throughout.
+Identify the existing deployment project with `docker compose ls` and verify it
+against the intended containers and volumes. Do not guess the project name: `-p`
+overrides other project selection and a wrong name can select or create different
+resources. Use the actual deployment's `.env.docker` and unchanged shell
+environment; shell variables override values in that file.
 This example requires Python 3 and the unmodified Compose volume configuration.
 Choose an existing private backup parent outside the repository; the commands
 create a unique directory and never overwrite an earlier archive.
 
 ```bash
 BACKUP_PARENT='<absolute-private-directory-outside-repository>'
+COMPOSE_PROJECT='<existing-deployment-project>'
+test "$COMPOSE_PROJECT" != '<existing-deployment-project>' && test -n "$COMPOSE_PROJECT" || { echo "Choose the verified deployment project" >&2; exit 1; }
+test -f .env.docker || { echo "Missing deployment .env.docker" >&2; exit 1; }
 test -d "$BACKUP_PARENT" || exit 1
 BACKUP_PARENT="$(cd "$BACKUP_PARENT" && pwd -P)"
 REPO="$(git rev-parse --show-toplevel)"
@@ -160,8 +175,8 @@ umask 077
 BACKUP_DIR="$(mktemp -d "$BACKUP_PARENT/qdrant-backup.XXXXXXXX")" || exit 1
 
 # Stop all writers before taking a consistent backup. Never use `down -v`.
-docker compose stop backend worker qdrant || exit 1
-QDRANT_CONTAINER="$(docker compose ps -aq qdrant)" || exit 1
+docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml stop backend worker qdrant || exit 1
+QDRANT_CONTAINER="$(docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml ps -aq qdrant)" || exit 1
 test -n "$QDRANT_CONTAINER" || { echo "No existing Qdrant container" >&2; exit 1; }
 test "$(docker inspect -f '{{.State.Running}}' "$QDRANT_CONTAINER")" = false || exit 1
 QDRANT_VOLUME="$(docker inspect -f '{{range .Mounts}}{{if and (eq .Destination "/qdrant/storage") (eq .Type "volume")}}{{.Name}}{{end}}{{end}}' "$QDRANT_CONTAINER")" || exit 1
@@ -171,7 +186,7 @@ docker volume inspect "$QDRANT_VOLUME" >/dev/null || exit 1
 # Ensure Compose will use the exact volume mounted by the existing container.
 check_qdrant_volume() {
   docker volume inspect "$QDRANT_VOLUME" >/dev/null || return 1
-  docker compose config --format json | python3 -c '
+  docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml config --format json | python3 -c '
 import json, sys
 c = json.load(sys.stdin)
 mounts = [v for v in c["services"]["qdrant"]["volumes"] if v["target"] == "/qdrant/storage"]
@@ -237,8 +252,8 @@ services:
     image: qdrant/qdrant:v1.19.2
 EOF
 check_qdrant_volume || exit 1
-docker compose -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" up -d qdrant
-test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" up -d qdrant || exit 1
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
 curl --fail http://localhost:6333/readyz
 curl --fail http://localhost:6333/collections
 ```
@@ -247,11 +262,11 @@ curl --fail http://localhost:6333/collections
 Stop and investigate failures before running the next block.
 
 ```bash
-docker compose -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" stop qdrant
+docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml -f "$BACKUP_DIR/qdrant-upgrade.override.yml" stop qdrant || exit 1
 check_qdrant_volume || exit 1
-test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
-docker compose up -d qdrant
-test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
+docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml up -d qdrant || exit 1
+test "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/qdrant/storage"}}{{.Name}}{{end}}{{end}}' "$(docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml ps -aq qdrant)")" = "$QDRANT_VOLUME" || exit 1
 curl --fail http://localhost:6333/readyz
 curl --fail http://localhost:6333/collections
 ```
@@ -260,7 +275,7 @@ curl --fail http://localhost:6333/collections
 restarting clients.
 
 ```bash
-docker compose up -d --build backend worker
+docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker -f docker-compose.yml up -d --build backend worker || exit 1
 ```
 
 Wait for readiness if a check initially fails; stop and investigate any failed
@@ -268,75 +283,42 @@ check rather than continuing. Restoring a backup is a separate recovery operatio
 Qdrant and restore to a separate volume using the matching original server
 version, not over the migrated volume.
 
-## Local development
+## Docker development
 
-The primary Windows workflow runs the API, worker, and Vite locally, with
-Postgres, Qdrant, and Redis in Docker. Install Docker Desktop, Python 3.13 + uv,
-Node 22 + Bun, and PowerShell 7 (`pwsh`).
-
-From the repository root, prepare credentials and dependencies once:
+Install Docker Desktop with Compose. From the repository root, copy
+`.env.example` to `.env.docker` and set your model credentials. Then start all
+services with one command:
 
 ```powershell
-Copy-Item .env.example .env.local
-# Edit .env.local with your model endpoints and credentials.
-Push-Location server
-uv sync --frozen
-Pop-Location
-Push-Location client
-bun install --frozen-lockfile
-Pop-Location
+docker compose --env-file .env.docker -f docker-compose.dev.yml up --build
 ```
 
-Start everything with one command:
+Open http://127.0.0.1:13000. The API is also available on port 18000.
+`DEV_FRONTEND_PORT` and `DEV_API_PORT` override those host ports. API, worker,
+and frontend source changes reload automatically; Windows filesystem polling
+uses extra CPU. Reloading the worker can interrupt an in-flight job. Dependency
+or lockfile changes require rebuilding the images and restarting the command.
+Both backend services share a document volume. Postgres and Redis must be healthy
+and Qdrant ready before the application starts.
 
-```powershell
-pwsh -NoProfile -File ./dev.ps1
-```
+Ctrl+C stops this Compose stack without deleting its named volumes. Never use
+`down -v` for data you need. The default `evidentrag-docker-dev` project has its
+own volumes. Before starting, inspect existing projects and choose another
+project name and ports if that name is already in use. Compose's `-p` option or
+`COMPOSE_PROJECT_NAME` can override the default and select existing data; Compose
+does not refuse such collisions and may recreate that project's containers. Do
+not point development at a live Qdrant volume. Do not run the deployment-only
+[Qdrant upgrade commands](#upgrading-an-existing-qdrant-volume) against
+development data. Before starting a newer server on existing development data,
+back it up and obtain a separately verified migration procedure for that exact
+project and volume. PostgreSQL credentials only initialize a new volume; changing
+them later does not change an existing database.
 
-Open http://127.0.0.1:5173; Vite proxies API requests to
-http://127.0.0.1:8000. API and frontend source changes reload automatically;
-restart the command after worker code changes. Both backend processes use the
-same `DOCUMENT_STORAGE_PATH`, relative to `server/` unless absolute. Ctrl+C
-requests local process shutdown but deliberately leaves Docker infrastructure and
-its named volumes intact. Local processes run in a Windows job: after a short
-grace period, remaining descendants are terminated even if a wrapper exits first.
-Each launch writes a new `logs/session-*/` directory (including separate
-`*.error.log` files); they may contain sensitive application data.
-
-Subsequent launches automatically reuse the same still-running infrastructure
-when its container IDs match this worktree's record in `logs/infrastructure/`.
-The launcher checks their Compose configuration and never recreates them.
-It also requires healthy Postgres and Redis containers and a ready Qdrant.
-Unrecorded projects require explicit `-ReuseInfrastructure`; stopped or changed
-containers require manual investigation or a different project and ports.
-Concurrent launcher startup for the same project is serialized by a Windows
-mutex; other Docker commands do not honor this lock and must not change the
-project while the launcher is inspecting or starting it.
-PostgreSQL credentials only initialize a new
-database volume; editing an env file does not update an existing database.
-Assignments in the selected env file override the parent environment; other
-inherited variables remain available. Compose uses the same selected file, not
-an implicit `.env`. Empty PostgreSQL credentials are rejected because Compose
-would otherwise substitute defaults. Other explicit empty assignments remain
-empty; if the installed PowerShell cannot preserve them, the launcher stops and
-asks for an upgrade. The launcher prevents Python from loading an additional
-default env file. Launcher port parameters and local service addresses override
-both. Telemetry is
-disabled by default. If enabled, configure its endpoint for the host, not a
-Docker-only service hostname.
-
-To avoid an existing stack's ports or data, choose a different project and ports:
-
-```powershell
-pwsh -File ./dev.ps1 -Project evidentrag-other -PostgresPort 15432 -QdrantPort 16333 -QdrantGrpcPort 16334 -RedisPort 16379 -ApiPort 18000 -FrontendPort 15173
-```
-
-To start infrastructure alone, run `docker compose --env-file .env.local -p evidentrag-dev up -d
-postgres qdrant redis` with the intended credentials before creating its volumes.
-Compose can recreate existing project containers; inspect the project before running
-this command. Do not run the deployment stack on the same ports at
-the same time. The optional Compose `dev` profile exposes a containerized Vite
-server on port 3000; it is not the live-edit workflow.
+Compose shell environment variables take precedence over `.env.docker` for
+interpolation. API and worker container endpoints override host endpoints in that
+file. For an API or telemetry collector running on the host, use
+`host.docker.internal`, not container-local `localhost`. Real embedding and
+reranking require their configured cloud credentials.
 
 
 ## Configuration
@@ -452,7 +434,7 @@ bun run check
 ├── Dockerfile           multi-stage: client build → server image
 ├── docker-compose.yml   postgres + qdrant + redis + backend + worker
 ├── .env.example         local dev env reference
-├── dev.ps1              Windows local-development launcher
+├── docker-compose.dev.yml isolated Docker development stack
 ├── CONTEXT.md           domain model & ubiquitous language
 ├── AGENTS.md            contributor workflow & pre-commit checks
 └── docs/                ADRs and agent docs

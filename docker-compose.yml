@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
     ports:
-      - "${DEV_POSTGRES_PORT:-5432}:5432"
+      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -18,15 +18,15 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.20.3
     ports:
-      - "${DEV_QDRANT_PORT:-6333}:6333"
-      - "${DEV_QDRANT_GRPC_PORT:-6334}:6334"
+      - "6333:6333"
+      - "6334:6334"
     volumes:
       - qdrant_storage:/qdrant/storage
 
   redis:
     image: redis:7-alpine
     ports:
-      - "${DEV_REDIS_PORT:-6379}:6379"
+      - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -60,6 +60,9 @@ services:
       APP_ENV: production
       CLIENT_DIST_PATH: client/dist
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       DOCUMENT_STORAGE_PATH: /app/data/documents
@@ -85,6 +88,9 @@ services:
     environment:
       APP_ENV: production
       POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       DOCUMENT_STORAGE_PATH: /app/data/documents

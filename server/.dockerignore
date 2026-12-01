@@ -8,3 +8,7 @@ __pycache__/
 *.pyo
 *.pyd
 .python-version
+.env
+.env.*
+!.env.example
+data/
