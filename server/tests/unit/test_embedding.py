@@ -86,6 +86,57 @@ def test_embedding_client_uses_configured_api_base(monkeypatch) -> None:
     assert captured["http_options"].base_url == "http://embedding-proxy.test"
 
 
+def test_embedding_client_closes_transport_when_sdk_initialization_fails(
+    monkeypatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fail_client(**kwargs):
+        captured["transport"] = kwargs["http_options"].httpx_client
+        raise RuntimeError("SDK initialization failed")
+
+    monkeypatch.setattr(
+        "app.infrastructure.embeddings.embedding.genai.Client", fail_client
+    )
+    with pytest.raises(RuntimeError, match="SDK initialization failed"):
+        EmbeddingClient(
+            EmbeddingSettings(
+                api_base="http://unused",
+                api_key="gemini-key",
+                seed_demo_data=False,
+                model="test",
+                dimensions=768,
+            )
+        )
+
+    assert captured["transport"].is_closed
+
+
+def test_embedding_client_closes_owned_transport(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def build_client(**kwargs):
+        captured.update(kwargs)
+        return _FakeGenAIClient("gemini-key")
+
+    monkeypatch.setattr(
+        "app.infrastructure.embeddings.embedding.genai.Client", build_client
+    )
+    client = EmbeddingClient(
+        EmbeddingSettings(
+            api_base="http://embedding.test",
+            api_key="gemini-key",
+            seed_demo_data=False,
+            model="gemini-embedding-2",
+            dimensions=768,
+        )
+    )
+    transport = captured["http_options"].httpx_client
+    assert not transport.is_closed
+    client.close()
+    assert transport.is_closed
+
+
 def test_missing_embedding_key_fails_on_use_instead_of_startup() -> None:
     client = EmbeddingClient(
         EmbeddingSettings(

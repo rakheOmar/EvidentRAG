@@ -185,6 +185,10 @@ class _SeedEntrypointEmbedding:
     def __init__(self, settings: object, scheduler: object) -> None:
         self.settings = settings
         self.scheduler = scheduler
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def test_validate_seed_schema_matches_thread_message_model() -> None:
@@ -664,6 +668,7 @@ async def test_run_seed_demo_data_uses_runtime_dependencies(
     assert embedding_client is not None
     assert embedding_client.settings is settings.embeddings
     assert embedding_client.scheduler is not None
+    assert embedding_client.closed is True
     assert captured["seed_kwargs"] == {
         "session_factory": session_factory,
         "qdrant_store": qdrant_store,

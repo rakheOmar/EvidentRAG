@@ -13,6 +13,11 @@ jobs:
   server:
     name: Server (FastAPI)
     runs-on: ubuntu-latest
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.3
+        ports:
+          - 6333:6333
     defaults:
       run:
         working-directory: server
@@ -29,6 +34,11 @@ jobs:
       - name: Sync dependencies
         run: uv sync --locked
 
+      - name: Audit Python dependencies
+        run: |
+          uv export --locked --no-hashes --no-emit-project --all-groups -o /tmp/evidentrag-requirements.txt
+          uvx pip-audit==2.10.1 -r /tmp/evidentrag-requirements.txt --no-deps --disable-pip --progress-spinner off
+
       - name: Lint
         run: uv run --locked ruff check .
 
@@ -39,6 +49,8 @@ jobs:
         run: uv run --locked basedpyright
 
       - name: Tests
+        env:
+          TEST_QDRANT_URL: http://127.0.0.1:6333
         run: uv run --locked pytest
 
   client:

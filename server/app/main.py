@@ -62,6 +62,7 @@ async def lifespan(app: FastAPI):
     engine = None
     redis = None
     job_queue = None
+    embedding_client = None
     wide_event_token = set_wide_event(startup_event)
     startup_context_active = True
     startup_logged = False
@@ -150,6 +151,9 @@ async def lifespan(app: FastAPI):
         shutdown_started_at = perf_counter()
         shutdown_event: dict[str, object] = {"event": "app_shutdown"}
         try:
+            if embedding_client is not None:
+                embedding_client.close()
+                shutdown_event["embedding_closed"] = True
             if job_queue is not None:
                 await job_queue.aclose()
                 shutdown_event["job_queue_closed"] = True
