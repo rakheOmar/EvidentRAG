@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_deployment_qdrant_upgrade_pins_project_and_env_on_every_compose_command():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (ROOT / "docs" / "previous-operations-guide.md").read_text(
+        encoding="utf-8"
+    )
     procedure = readme.split("### Upgrading an existing Qdrant volume", 1)[1].split(
         "## Docker development", 1
     )[0]

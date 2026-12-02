@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from time import perf_counter
 
-import httpx
+from google.genai.errors import ClientError
 from qdrant_client.http.models import PointStruct
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -46,8 +46,8 @@ async def _embed_batch(
     try:
         vectors = await embedding_client.embed_texts_async(list(texts))
         return vectors, []
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code != 400:
+    except ClientError as exc:
+        if exc.code != 400:
             raise
         if len(texts) == 1:
             return [], [0]

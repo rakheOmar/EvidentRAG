@@ -5,11 +5,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
+from google.genai.errors import ClientError
 
 from app.seed.seed_demo_data import (
     EXPECTED_THREAD_SCHEMA_TABLES,
+    _embed_batch,
     _validate_seed_schema,
     run_seed_demo_data,
     seed_demo_data,
@@ -122,16 +123,25 @@ class _BadChunkEmbeddingClient:
     async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
         self.calls.append(texts)
         if any(text == "bad" for text in texts):
-            raise httpx.HTTPStatusError(
-                "400 Client Error",
-                request=httpx.Request(
-                    "POST", "http://optiplex-3020:8081/v1/embeddings"
-                ),
-                response=httpx.Response(400),
-            )
+            raise ClientError(400, {"error": {"message": "bad chunk"}})
         return [
             [float(index), float(index) + 0.1] for index, _ in enumerate(texts, start=1)
         ]
+
+
+@pytest.mark.asyncio
+async def test_embed_batch_propagates_non_400_google_error() -> None:
+    class _UnauthorizedEmbeddingClient:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            raise ClientError(403, {"error": {"message": "forbidden"}})
+
+    with pytest.raises(ClientError) as exc:
+        await _embed_batch(
+            _UnauthorizedEmbeddingClient(),  # type: ignore[reportArgumentType]
+            ["text"],
+            ["locator"],
+        )
+    assert exc.value.code == 403
 
 
 class _FakeQdrantStore:
