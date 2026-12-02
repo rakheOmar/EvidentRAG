@@ -45,20 +45,17 @@ Review your diff against the completion criteria before reporting done:
 
 ## Dev server
 
-A background terminal runs all three services continuously, with each one tee'd
-to its own log file:
-
-| Service | Log file |
-|---|---|
-| Client (Vite dev server) | `logs/frontend.log` |
-| Server (FastAPI + uvicorn) | `logs/backend.log` |
-| Worker (ARQ task queue) | `logs/worker.log` |
-
-All logs live under `C:\Users\rakhe\Desktop\Code\Projects\RAG\logs`.
+See [Docker development](README.md#docker-development) for the current stack.
+Inspect the actual Compose project and service state before relying on it; do not
+assume services are running or logs are written to local files.
 
 ## Pre-commit checks
 
 Run these before considering work complete (step 4 above).
+Report each check as passed, failed, or skipped, including test counts and reasons
+for skips and failures. State which services were available and whether integration
+and e2e tests actually ran or were skipped; do not imply full coverage from a
+passing test command alone.
 
 ### Server (`server/`)
 
