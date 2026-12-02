@@ -2,13 +2,6 @@
 
 import { ThreadListPrimitive } from "@assistant-ui/react";
 import {
-	ChevronDownIcon,
-	FileTextIcon,
-	ListIcon,
-	MenuIcon,
-	PlusIcon,
-} from "lucide-react";
-import {
 	createContext,
 	type Dispatch,
 	type FC,
@@ -39,6 +32,13 @@ import {
 	DropdownMenuRadioItem,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+	ChevronDownIcon,
+	FileTextIcon,
+	ListIcon,
+	MenuIcon,
+	PlusIcon,
+} from "@/components/ui/icons";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
 import {
 	Tooltip,
@@ -229,7 +229,7 @@ const DocumentsNavigation: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
 			className={cn(
 				buttonVariants({ variant: "ghost" }),
 				"h-8 justify-start gap-2 overflow-hidden rounded-md px-2.5 font-normal text-sm hover:bg-muted data-active:bg-muted",
-				collapsed ? "w-8 px-2.5" : "w-full",
+				collapsed ? "w-8 gap-0 px-2" : "w-full",
 				isActive && "data-active",
 			)}
 			data-active={isActive}

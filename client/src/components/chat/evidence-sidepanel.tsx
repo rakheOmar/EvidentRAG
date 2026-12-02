@@ -1,6 +1,5 @@
 "use client";
 
-import { XIcon } from "lucide-react";
 import { type FC, useCallback, useMemo } from "react";
 import { useEvidencePanel } from "@/components/chat/evidence-context";
 import {
@@ -17,6 +16,7 @@ import {
 	DrawerHeader,
 	DrawerTitle,
 } from "@/components/ui/drawer";
+import { XIcon } from "@/components/ui/icons";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
@@ -39,24 +39,31 @@ interface EvidenceSidepanelProps {
 	open: boolean;
 }
 
-const EvidenceAccordionItem: FC<{ item: EvidencePanelData }> = ({ item }) => (
+const EvidenceAccordionItem: FC<{ item: EvidencePanelData; index: number }> = ({
+	item,
+	index,
+}) => (
 	<AccordionItem className="min-w-0" value={item.id}>
-		<AccordionTrigger className="min-w-0 px-4 py-2.5">
-			<div className="flex min-w-0 items-center gap-2">
-				{item.document_title ? (
-					<span className="truncate font-medium text-sm">
-						{item.document_title}
-					</span>
-				) : null}
+		<AccordionTrigger className="min-w-0 gap-3 px-4 py-3 hover:no-underline">
+			<div className="flex min-w-0 flex-1 items-center gap-3 text-left">
+				<span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted font-medium text-muted-foreground text-xs tabular-nums">
+					{index + 1}
+				</span>
+				<span
+					className="min-w-0 flex-1 truncate font-medium text-sm"
+					title={item.document_title ?? "Untitled source"}
+				>
+					{item.document_title ?? "Untitled source"}
+				</span>
 				{typeof item.page === "number" && Number.isFinite(item.page) ? (
-					<span className="shrink-0 text-sidebar-foreground/50 text-xs">
+					<span className="shrink-0 text-muted-foreground text-xs tabular-nums">
 						p. {item.page}
 					</span>
 				) : null}
 			</div>
 		</AccordionTrigger>
 		<AccordionContent>
-			<div className="min-w-0 space-y-1.5 px-4 pb-3">
+			<div className="min-w-0 space-y-3 px-4 pb-4">
 				{item.erm_state ? (
 					<div className="flex items-center gap-2">
 						<Badge
@@ -76,14 +83,17 @@ const EvidenceAccordionItem: FC<{ item: EvidencePanelData }> = ({ item }) => (
 						)}
 					</div>
 				) : null}
-				{item.context_header ? (
-					<p className="font-medium text-[11px] text-sidebar-foreground/40 uppercase tracking-wider">
-						{item.context_header}
-					</p>
-				) : null}
-				<p className="wrap-break-word text-foreground/90 text-wrap-pretty text-xs leading-relaxed">
+				<p className="wrap-break-word text-foreground/90 text-pretty text-sm leading-relaxed">
 					{item.content}
 				</p>
+				{item.context_header ? (
+					<details className="text-muted-foreground text-xs">
+						<summary className="cursor-pointer">Passage context</summary>
+						<p className="mt-2 wrap-break-word leading-relaxed">
+							{item.context_header}
+						</p>
+					</details>
+				) : null}
 			</div>
 		</AccordionContent>
 	</AccordionItem>
@@ -154,8 +164,8 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 				onValueChange={handleValueChange}
 				value={accordionValue}
 			>
-				{evidence?.map((item) => (
-					<EvidenceAccordionItem item={item} key={item.id} />
+				{evidence?.map((item, index) => (
+					<EvidenceAccordionItem index={index} item={item} key={item.id} />
 				))}
 			</Accordion>
 		),
@@ -171,7 +181,7 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 							Evidence
 						</DrawerTitle>
 					</DrawerHeader>
-					<ScrollArea className="flex-1">{accordionContent}</ScrollArea>
+					<ScrollArea className="min-h-0 flex-1">{accordionContent}</ScrollArea>
 				</DrawerContent>
 			</Drawer>
 		);
@@ -182,7 +192,7 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 			aria-hidden={!open}
 			aria-label="Evidence details"
 			className={cn(
-				"flex w-full flex-col overflow-hidden rounded-xl border border-sidebar-border bg-sidebar text-sidebar-foreground shadow-lg transition-[transform,opacity] duration-300 ease-in-out",
+				"flex w-full flex-col overflow-hidden rounded-sm border border-sidebar-border bg-sidebar text-sidebar-foreground transition-[transform,opacity] duration-300 ease-in-out",
 				open
 					? "translate-x-0 opacity-100"
 					: "pointer-events-none translate-x-8 opacity-0",
@@ -190,7 +200,12 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 			onKeyDown={handleKeyDown}
 		>
 			<div className="flex shrink-0 items-center justify-between border-sidebar-border border-b px-4 py-3">
-				<h2 className="font-medium text-sm">Evidence</h2>
+				<div>
+					<h2 className="font-semibold text-sm">Evidence</h2>
+					<p className="mt-0.5 text-muted-foreground text-xs">
+						{evidence?.length ?? 0} cited passages
+					</p>
+				</div>
 				<Button
 					aria-label="Close evidence panel"
 					className="relative size-6 before:absolute before:-inset-2 before:content-[''] active:scale-96"
@@ -201,7 +216,7 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 					<XIcon className="size-3.5" />
 				</Button>
 			</div>
-			<ScrollArea className="flex-1">{accordionContent}</ScrollArea>
+			<ScrollArea className="min-h-0 flex-1">{accordionContent}</ScrollArea>
 		</section>
 	);
 };

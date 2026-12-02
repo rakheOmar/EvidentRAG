@@ -7,18 +7,13 @@ import {
 	useAuiState,
 } from "@assistant-ui/react";
 import {
-	ArchiveIcon,
-	MoreHorizontalIcon,
-	PlusIcon,
-	TrashIcon,
-} from "lucide-react";
-import {
 	type ComponentPropsWithoutRef,
 	type FC,
 	Fragment,
 	forwardRef,
 	useMemo,
 } from "react";
+import { useParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -26,6 +21,12 @@ import {
 	DropdownMenuItem,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+	ArchiveIcon,
+	MoreHorizontalIcon,
+	PlusIcon,
+	TrashIcon,
+} from "@/components/ui/icons";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
@@ -201,25 +202,33 @@ const ThreadListSkeleton: FC = () => (
 	</div>
 );
 
-export const ThreadListItem: FC = () => (
-	<ThreadListItemPrimitive.Root
-		className="group relative flex h-8 items-center rounded-md transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none has-data-[state=open]:bg-muted has-focus-visible:bg-muted data-active:bg-muted"
-		data-slot="aui_thread-list-item"
-	>
-		<ThreadListItemPrimitive.Trigger
-			className="flex h-full min-w-0 flex-1 items-center rounded-md px-2.5 text-start text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 group-hover:pe-9 group-has-data-[state=open]:pe-9 group-has-focus-visible:pe-9 group-data-active:pe-9"
-			data-slot="aui_thread-list-item-trigger"
+export const ThreadListItem: FC = () => {
+	const { threadId } = useParams<{ threadId?: string }>();
+	const itemId = useAuiState((s) => s.threadListItem.id);
+	const isActive = threadId === itemId;
+
+	return (
+		<ThreadListItemPrimitive.Root
+			aria-current={isActive ? "true" : undefined}
+			className="group relative flex h-8 items-center rounded-md transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none has-data-[state=open]:bg-muted has-focus-visible:bg-muted data-active:bg-muted"
+			data-active={isActive ? "true" : undefined}
+			data-slot="aui_thread-list-item"
 		>
-			<span
-				className="min-w-0 flex-1 truncate"
-				data-slot="aui_thread-list-item-title"
+			<ThreadListItemPrimitive.Trigger
+				className="flex h-full min-w-0 flex-1 items-center rounded-md px-2.5 text-start text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 group-hover:pe-9 group-has-data-[state=open]:pe-9 group-has-focus-visible:pe-9 group-data-active:pe-9"
+				data-slot="aui_thread-list-item-trigger"
 			>
-				<ThreadListItemPrimitive.Title fallback="New Chat" />
-			</span>
-		</ThreadListItemPrimitive.Trigger>
-		<ThreadListItemMore />
-	</ThreadListItemPrimitive.Root>
-);
+				<span
+					className="min-w-0 flex-1 truncate"
+					data-slot="aui_thread-list-item-title"
+				>
+					<ThreadListItemPrimitive.Title fallback="New Chat" />
+				</span>
+			</ThreadListItemPrimitive.Trigger>
+			<ThreadListItemMore />
+		</ThreadListItemPrimitive.Root>
+	);
+};
 
 const ThreadListItemMore: FC = () => (
 	<DropdownMenu>

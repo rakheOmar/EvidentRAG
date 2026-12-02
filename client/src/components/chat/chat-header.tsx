@@ -2,10 +2,10 @@
 
 import { useAuiState } from "@assistant-ui/react";
 import { useQuery } from "@tanstack/react-query";
-import { PanelLeftIcon, ShareIcon } from "lucide-react";
 import { type FC, memo } from "react";
 import { ContextDisplayRing } from "@/components/assistant-ui/context-display";
 import { TooltipIconButton } from "@/components/assistant-ui/tooltip-icon-button";
+import { PanelLeftIcon } from "@/components/ui/icons";
 import { fetchModelContext } from "@/lib/api";
 import { MobileSidebar } from "./chat-sidebar";
 
@@ -54,16 +54,6 @@ const Header = memo(function Header({
 				modelContextWindow={modelContext?.context_window ?? 128_000}
 				side="bottom"
 			/>
-			<TooltipIconButton
-				className="size-8"
-				disabled
-				side="bottom"
-				size="icon"
-				tooltip="Share"
-				variant="ghost"
-			>
-				<ShareIcon className="size-4" />
-			</TooltipIconButton>
 		</header>
 	);
 });

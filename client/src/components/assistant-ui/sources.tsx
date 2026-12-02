@@ -1,8 +1,8 @@
 "use client";
 
 import type { SourceMessagePartComponent } from "@assistant-ui/react";
-import { FileTextIcon } from "lucide-react";
 import { type ComponentProps, memo, useState } from "react";
+import { FileTextIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 import { Badge, type BadgeProps, badgeVariants } from "./badge";
 

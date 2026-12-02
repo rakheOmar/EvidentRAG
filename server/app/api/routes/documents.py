@@ -112,6 +112,15 @@ async def upload_document(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail="Only PDF uploads are supported",
         )
+    if (
+        len(filename) > 255
+        or "/" in filename
+        or "\\" in filename
+        or any(ord(character) < 32 or ord(character) == 127 for character in filename)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename"
+        )
     content = await _read_upload(
         file, request.app.state.settings.ingestion.max_upload_bytes
     )

@@ -9,13 +9,6 @@ import {
 	useScrollLock,
 	useToolCallElapsed,
 } from "@assistant-ui/react";
-import {
-	AlertCircleIcon,
-	CheckIcon,
-	ChevronDownIcon,
-	LoaderIcon,
-	XCircleIcon,
-} from "lucide-react";
 import { memo, useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +16,13 @@ import {
 	CollapsibleContent,
 	CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import {
+	AlertCircleIcon,
+	CheckIcon,
+	ChevronDownIcon,
+	LoaderIcon,
+	XCircleIcon,
+} from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 
 const ANIMATION_DURATION = 200;

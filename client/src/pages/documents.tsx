@@ -10,17 +10,6 @@ import {
 	useReactTable,
 } from "@tanstack/react-table";
 import {
-	FileTextIcon,
-	FileUpIcon,
-	LoaderCircleIcon,
-	PanelLeftIcon,
-	RefreshCwIcon,
-	SearchIcon,
-	ShareIcon,
-	Trash2Icon,
-	TriangleAlertIcon,
-} from "lucide-react";
-import {
 	type ChangeEvent,
 	type DragEvent,
 	type MouseEvent,
@@ -50,6 +39,23 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogHeader,
+	DialogTitle,
+} from "@/components/ui/dialog";
+import {
+	FileTextIcon,
+	FileUpIcon,
+	LoaderCircleIcon,
+	PanelLeftIcon,
+	RefreshCwIcon,
+	SearchIcon,
+	Trash2Icon,
+	TriangleAlertIcon,
+} from "@/components/ui/icons";
+import {
 	Table,
 	TableBody,
 	TableCell,
@@ -72,7 +78,7 @@ const MAX_UPLOAD_SIZE = 25 * 1024 * 1024;
 const DOCUMENT_HEADER_CLASSES: Record<string, string> = {
 	actions: "h-9 w-10 px-0 text-right",
 	byte_size:
-		"hidden h-9 w-19 text-right text-muted-foreground text-xs uppercase tracking-[0.08em] sm:table-cell",
+		"hidden h-9 w-28 text-right text-muted-foreground text-xs uppercase tracking-[0.08em] sm:table-cell",
 	original_filename:
 		"h-9 w-full px-0 text-muted-foreground text-xs uppercase tracking-[0.08em]",
 	progress:
@@ -87,7 +93,7 @@ const DOCUMENT_CELL_CLASSES: Record<string, string> = {
 	actions:
 		"w-10 rounded-r-xl px-2 text-right transition-colors duration-300 ease-out group-focus-within:bg-muted/35 group-hover:bg-muted/35",
 	byte_size:
-		"hidden text-muted-foreground text-sm tabular-nums transition-colors duration-300 ease-out group-focus-within:bg-muted/35 group-hover:bg-muted/35 sm:table-cell",
+		"hidden whitespace-nowrap text-right text-muted-foreground text-sm tabular-nums transition-colors duration-300 ease-out group-focus-within:bg-muted/35 group-hover:bg-muted/35 sm:table-cell",
 	original_filename:
 		"min-w-0 whitespace-normal rounded-l-xl px-2 py-2.5 transition-colors duration-300 ease-out group-focus-within:bg-muted/35 group-hover:bg-muted/35",
 	progress:
@@ -249,12 +255,12 @@ function DocumentNameCell({ document }: { document: DocumentRecord }) {
 	return (
 		<div className="min-w-0">
 			<div className="flex min-w-0 items-center gap-3">
-				<div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground ring-1 ring-foreground/10">
+				<div className="flex size-6 shrink-0 items-center justify-center text-muted-foreground">
 					<FileTextIcon className="size-4" />
 				</div>
 				<div className="min-w-0 flex-1">
 					<div className="flex min-w-0 items-center gap-2">
-						<p className="truncate font-medium text-sm">
+						<p className="min-w-0 wrap-anywhere font-medium text-sm">
 							{document.original_filename ?? document.title}
 						</p>
 						{document.is_current ? (
@@ -312,9 +318,9 @@ function DocumentTable({
 						<div className="flex justify-center" title="Ingestion complete">
 							<HugeiconsIcon
 								aria-label="Ingestion complete"
-								className="size-5 text-emerald-500"
+								className="size-4 text-emerald-600"
 								icon={Tick02Icon}
-								strokeWidth={2.4}
+								strokeWidth={2}
 							/>
 						</div>
 					);
@@ -375,8 +381,8 @@ function DocumentTable({
 	return (
 		<Table
 			aria-label="Documents"
-			className="table-fixed"
-			containerClassName="overflow-x-hidden"
+			className="table-fixed sm:min-w-[720px]"
+			containerClassName="overflow-x-auto"
 		>
 			<TableHeader className="[&_tr]:border-b-0">
 				{table.getHeaderGroups().map((headerGroup) => (
@@ -416,6 +422,7 @@ function DocumentsScreen() {
 	const { notify } = useErrorFeedback();
 	const queryClient = useQueryClient();
 	const [dragging, setDragging] = useState(false);
+	const [uploadOpen, setUploadOpen] = useState(false);
 	const [filter, setFilter] = useState<DocumentFilter>("all");
 	const [searchTerm, setSearchTerm] = useState("");
 	const [uploadError, setUploadError] = useState<string | null>(null);
@@ -462,6 +469,7 @@ function DocumentsScreen() {
 			setUploadError(null);
 			try {
 				await uploadMutation.mutateAsync(files);
+				setUploadOpen(false);
 			} catch (error) {
 				const appError = notify(error);
 				setUploadError(appError.message);
@@ -561,7 +569,7 @@ function DocumentsScreen() {
 					Drop PDFs here or choose files
 				</span>
 				<span className="mt-1 text-muted-foreground text-sm">
-					Files are processed securely and become available when ready.
+					Files become available when processing is complete.
 				</span>
 			</button>
 		);
@@ -595,16 +603,6 @@ function DocumentsScreen() {
 					<PanelLeftIcon className="size-4" />
 				</TooltipIconButton>
 				<span className="min-w-0 truncate font-medium text-sm">Documents</span>
-				<TooltipIconButton
-					className="ml-auto size-8"
-					disabled
-					side="bottom"
-					size="icon"
-					tooltip="Share"
-					variant="ghost"
-				>
-					<ShareIcon className="size-4" />
-				</TooltipIconButton>
 			</header>
 			<div className="mx-auto flex w-full max-w-[920px] flex-col px-4 pt-5 pb-8 md:px-6 md:pt-10 md:pb-12">
 				<div className="flex min-h-12 flex-wrap items-center gap-3 md:gap-4">
@@ -612,7 +610,7 @@ function DocumentsScreen() {
 						<SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
 						<input
 							aria-label="Search documents"
-							className="h-9 w-full rounded-full border bg-background py-2 pr-3 pl-9 text-sm outline-none transition-[border-color,box-shadow] placeholder:text-muted-foreground focus:border-foreground/40 focus:ring-2 focus:ring-ring/30"
+							className="h-9 w-full rounded-lg border bg-background py-2 pr-3 pl-9 text-sm outline-none transition-[border-color,box-shadow] placeholder:text-muted-foreground focus:border-foreground/40 focus:ring-2 focus:ring-ring/30"
 							onChange={handleSearchChange}
 							placeholder="Search"
 							type="search"
@@ -622,7 +620,8 @@ function DocumentsScreen() {
 					<Button
 						className="active:scale-[0.96]"
 						disabled={uploadMutation.isPending}
-						onClick={handleUploadClick}
+						onClick={() => setUploadOpen(true)}
+						size="lg"
 					>
 						{uploadMutation.isPending ? (
 							<LoaderCircleIcon className="animate-spin" />
@@ -680,6 +679,40 @@ function DocumentsScreen() {
 					) : null}
 				</section>
 			</div>
+
+			<Dialog onOpenChange={setUploadOpen} open={uploadOpen}>
+				<DialogContent>
+					<DialogHeader>
+						<DialogTitle>Upload documents</DialogTitle>
+						<DialogDescription>
+							Add PDFs to your library. Each file can be up to 25 MB.
+						</DialogDescription>
+					</DialogHeader>
+					<button
+						className={`flex min-h-44 w-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed p-6 text-center outline-none focus-visible:ring-2 focus-visible:ring-ring ${dragging ? "border-primary bg-primary/5" : "border-border hover:bg-muted/45"}`}
+						disabled={uploadMutation.isPending}
+						onClick={handleUploadClick}
+						onDragEnter={handleDragEnter}
+						onDragLeave={handleDragLeave}
+						onDragOver={handleDragOver}
+						onDrop={handleDrop}
+						type="button"
+					>
+						<FileUpIcon className="size-6 text-muted-foreground" />
+						<span className="font-medium">Drop PDFs here or choose files</span>
+						<span className="text-muted-foreground text-xs">
+							{uploadMutation.isPending
+								? "Uploading…"
+								: "PDF · up to 25 MB per file"}
+						</span>
+					</button>
+					{uploadError ? (
+						<p className="text-destructive text-sm" role="alert">
+							{uploadError}
+						</p>
+					) : null}
+				</DialogContent>
+			</Dialog>
 
 			<AlertDialog
 				onOpenChange={handleDialogOpenChange}

@@ -8,13 +8,6 @@ import {
 	useAuiState,
 } from "@assistant-ui/react";
 import {
-	AlertCircleIcon,
-	FileText,
-	Loader2Icon,
-	PlusIcon,
-	XIcon,
-} from "lucide-react";
-import {
 	type FC,
 	type PropsWithChildren,
 	type ReactElement,
@@ -30,6 +23,13 @@ import {
 	DialogTitle,
 	DialogTrigger,
 } from "@/components/ui/dialog";
+import {
+	AlertCircleIcon,
+	FileText,
+	Loader2Icon,
+	PlusIcon,
+	XIcon,
+} from "@/components/ui/icons";
 import {
 	Tooltip,
 	TooltipContent,

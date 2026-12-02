@@ -100,6 +100,22 @@ def test_document_upload_validates_pdf_inputs(client) -> None:
     assert missing.json()["error"]["code"] == "validation_error"
 
 
+@pytest.mark.parametrize(
+    "filename", ["../notes.pdf", "folder\\notes.pdf", "a" * 252 + ".pdf"]
+)
+def test_document_upload_rejects_unsafe_filenames(client, filename: str) -> None:
+    queue, storage, _ = _configure_document_dependencies(client)
+
+    response = client.post(
+        "/api/v1/documents",
+        files={"file": (filename, b"%PDF-1.7\ncontent", "application/pdf")},
+    )
+
+    assert response.status_code == 400
+    assert not queue.calls
+    assert not storage.writes
+
+
 def test_document_upload_list_and_detail(client) -> None:
     queue, storage, _ = _configure_document_dependencies(client)
     uploaded = _upload(client)
