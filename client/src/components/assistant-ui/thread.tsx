@@ -34,13 +34,6 @@ import {
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
-	ArrowDownIcon,
-	ArrowUpIcon,
-	MicIcon,
-	PencilIcon,
-	SquareIcon,
-} from "lucide-react";
-import {
 	type ComponentType,
 	createContext,
 	type FC,
@@ -60,7 +53,6 @@ import {
 	ChainOfThought,
 	ChainOfThoughtContent,
 	ChainOfThoughtHeader,
-	ChainOfThoughtSearchResults,
 	ChainOfThoughtStep,
 } from "@/components/assistant-ui/chain-of-thought";
 import { InlineCitationText } from "@/components/assistant-ui/inline-citations";
@@ -87,6 +79,13 @@ import {
 	CollapsibleContent,
 	CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import {
+	ArrowDownIcon,
+	ArrowUpIcon,
+	MicIcon,
+	PencilIcon,
+	SquareIcon,
+} from "@/components/ui/icons";
 import {
 	Popover,
 	PopoverContent,
@@ -256,10 +255,10 @@ const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
 		<ThreadPrimitive.Root
 			className="aui-root aui-thread-root @container flex h-full flex-col bg-background"
 			style={{
-				["--thread-max-width" as string]: "44rem",
+				["--thread-max-width" as string]: "54rem",
 				["--composer-bg" as string]:
 					"color-mix(in oklab, var(--color-muted) 30%, var(--color-background))",
-				["--composer-radius" as string]: "1.5rem",
+				["--composer-radius" as string]: "10px",
 				["--composer-padding" as string]: "8px",
 			}}
 		>
@@ -291,7 +290,7 @@ const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
 						className={cn(
 							"aui-thread-viewport-footer flex flex-col gap-4 overflow-visible bg-background pb-4 md:pb-6",
 							!isEmpty &&
-								"sticky bottom-0 mt-auto rounded-t-(--composer-radius)",
+								"sticky bottom-0 mt-auto rounded-t-(--composer-radius) before:pointer-events-none before:absolute before:-top-16 before:left-1/2 before:h-16 before:w-[100cqw] before:-translate-x-1/2 before:bg-linear-to-t before:from-background/70 before:to-transparent before:backdrop-blur-[6px] before:[mask-image:linear-gradient(to_top,black,transparent)]",
 						)}
 					>
 						<ThreadScrollToBottom />
@@ -326,7 +325,7 @@ const ThreadMessage: FC = () => {
 const ThreadScrollToBottom: FC = () => (
 	<ThreadPrimitive.ScrollToBottom asChild>
 		<TooltipIconButton
-			className="aui-thread-scroll-to-bottom absolute -top-12 z-10 self-center rounded-full p-4 disabled:invisible dark:border-border dark:bg-background dark:hover:bg-accent"
+			className="aui-thread-scroll-to-bottom absolute -top-12 z-10 self-center rounded-sm p-4 disabled:invisible dark:border-border dark:bg-background dark:hover:bg-accent"
 			tooltip="Scroll to bottom"
 			variant="outline"
 		>
@@ -369,7 +368,7 @@ const Composer: FC = () => (
 	<ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
 		<ComposerPrimitive.AttachmentDropzone asChild>
 			<div
-				className="flex w-full flex-col gap-2 rounded-(--composer-radius) border border-border/60 bg-(--composer-bg) p-(--composer-padding) shadow-[0_4px_16px_-8px_rgba(0,0,0,0.08),0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow] focus-within:border-border focus-within:shadow-[0_6px_24px_-8px_rgba(0,0,0,0.12),0_1px_2px_rgba(0,0,0,0.05)] data-[dragging=true]:border-ring data-[dragging=true]:border-dashed data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] dark:border-muted-foreground/15 dark:shadow-none dark:focus-within:border-muted-foreground/30"
+				className="flex w-full flex-col gap-2 rounded-(--composer-radius) border border-border bg-(--composer-bg) p-(--composer-padding) transition-colors focus-within:border-ring data-[dragging=true]:border-ring data-[dragging=true]:border-dashed data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] dark:border-muted-foreground/15 dark:focus-within:border-muted-foreground/30"
 				data-slot="aui_composer-shell"
 			>
 				<ComposerAttachments />
@@ -575,11 +574,11 @@ const TextWithCitations: FC = () => {
 							return (
 								<div
 									className={cn(
-										"transition-colors duration-150",
+										"relative isolate before:pointer-events-none before:absolute before:-inset-1 before:-z-10 before:rounded-md before:bg-accent/40 before:opacity-0 before:transition-opacity before:duration-150 before:ease-out motion-reduce:before:transition-none",
 										usesFullWidthHighlight
 											? "w-full"
 											: "-mx-0.5 w-fit max-w-full rounded-sm px-0.5",
-										isHighlighted && "bg-accent",
+										isHighlighted && "before:opacity-100",
 									)}
 									data-segment-index={seg.segment_index}
 									key={seg.segment_index}
@@ -602,7 +601,7 @@ const TextWithCitations: FC = () => {
 								<InlineCitationText
 									className={cn(
 										"-mx-0.5 box-decoration-clone rounded-sm px-0.5",
-										isHighlighted && "bg-accent",
+										isHighlighted && "bg-accent/40",
 									)}
 								>
 									{seg.text}
@@ -665,11 +664,11 @@ const SentenceFeedbackPopover: FC = () => {
 			/>
 			<PopoverContent
 				align="start"
-				className="w-[min(22rem,calc(100vw-2rem))] gap-3 rounded-2xl p-3 shadow-xl"
+				className="w-[min(26rem,calc(100vw-2rem))] gap-0 overflow-hidden rounded-lg p-0 shadow-xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] data-open:animate-none data-closed:animate-none data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-95 data-ending-style:opacity-0 motion-reduce:transition-opacity motion-reduce:data-starting-style:scale-100 motion-reduce:data-ending-style:scale-100"
 				side="top"
 				sideOffset={8}
 			>
-				<PopoverHeader className="px-1">
+				<PopoverHeader className="border-b px-4 py-3">
 					<div className="flex items-center justify-between gap-3">
 						<PopoverTitle>Rate evidence</PopoverTitle>
 						<span className="tabular-nums text-muted-foreground text-xs">
@@ -680,10 +679,10 @@ const SentenceFeedbackPopover: FC = () => {
 						Which parts helped answer your question?
 					</PopoverDescription>
 				</PopoverHeader>
-				<div className="max-h-72 space-y-2 overflow-y-auto pe-1">
+				<div className="max-h-80 overflow-y-auto">
 					{rateableSegments.map((segment, index) => (
 						<div
-							className="rounded-xl border border-border/60 bg-background/40 p-3"
+							className="border-b px-4 py-3 last:border-b-0"
 							key={segment.id}
 						>
 							<div className="flex items-start gap-2">
@@ -697,6 +696,7 @@ const SentenceFeedbackPopover: FC = () => {
 							<div className="mt-2 flex items-center justify-end gap-1">
 								<Button
 									aria-label={`Helpful sentence ${index + 1}`}
+									aria-pressed={segment.rating === "up"}
 									className={cn(
 										"h-7 rounded-full px-2.5 text-xs transition-[transform,background-color,color] duration-150 active:scale-[0.96]",
 										segment.rating === "up" &&
@@ -718,6 +718,7 @@ const SentenceFeedbackPopover: FC = () => {
 								</Button>
 								<Button
 									aria-label={`Off target sentence ${index + 1}`}
+									aria-pressed={segment.rating === "down"}
 									className={cn(
 										"h-7 rounded-full px-2.5 text-xs transition-[transform,background-color,color] duration-150 active:scale-[0.96]",
 										segment.rating === "down" &&
@@ -774,17 +775,41 @@ const RetrievalCandidate: FC<{
 }> = ({ candidate }) => (
 	<Collapsible>
 		<CollapsibleTrigger
-			render={
-				<Badge variant="secondary">
-					{`${candidate.document_title} · p.${candidate.page}`}
-				</Badge>
-			}
-		/>
+			className="flex max-w-full items-center gap-1.5 rounded-sm py-1 text-left text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+			title={candidate.document_title}
+		>
+			<span className="min-w-0 truncate">{candidate.document_title}</span>
+			<span className="shrink-0">· p.{candidate.page}</span>
+		</CollapsibleTrigger>
 		<CollapsibleContent className="mt-1 max-w-prose text-muted-foreground text-xs">
 			{candidate.snippet}
 		</CollapsibleContent>
 	</Collapsible>
 );
+
+const RetrievalSources: FC<{ candidates: RetrievalCandidateEntry[] }> = ({
+	candidates,
+}) => {
+	const [open, setOpen] = useState(false);
+
+	if (candidates.length === 0) return null;
+
+	return (
+		<Collapsible onOpenChange={setOpen} open={open}>
+			<CollapsibleTrigger className="rounded-sm py-1 text-muted-foreground text-xs underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring">
+				{open ? "Hide sources" : "Show sources"}
+			</CollapsibleTrigger>
+			<CollapsibleContent className="min-w-0">
+				{candidates.map((candidate) => (
+					<RetrievalCandidate
+						key={candidate.evidence_id}
+						candidate={candidate}
+					/>
+				))}
+			</CollapsibleContent>
+		</Collapsible>
+	);
+};
 
 function getReasoningEntryKey(entry: ReasoningTraceEntry): string {
 	if (entry.type === "step") {
@@ -838,7 +863,7 @@ const AssistantMessage: FC = () => {
 		>
 			<div
 				// [contain-intrinsic-size:auto_24px] fixes issue #4104, don't change without checking for regressions
-				className="wrap-break-word px-2 text-foreground leading-relaxed [contain-intrinsic-size:auto_24px] [content-visibility:auto]"
+				className="wrap-break-word px-2 text-[13px] text-foreground leading-[1.6] [contain-intrinsic-size:auto_24px] [content-visibility:auto]"
 				data-slot="aui_assistant-message-content"
 			>
 				{route ? (
@@ -867,13 +892,12 @@ const AssistantMessage: FC = () => {
 								Process trace
 							</ChainOfThoughtHeader>
 							<ChainOfThoughtContent>
-								{reasoningTrace.map((entry, index) => {
+								{reasoningTrace.map((entry) => {
 									if (entry.type === "step") {
 										return (
 											<ChainOfThoughtStep
 												key={getReasoningEntryKey(entry)}
 												icon={stepIcon(entry.text ?? "")}
-												index={index}
 												label={formatTraceLabel(entry.text ?? "")}
 											/>
 										);
@@ -883,13 +907,14 @@ const AssistantMessage: FC = () => {
 											<ChainOfThoughtStep
 												key={getReasoningEntryKey(entry)}
 												icon={<HugeiconsIcon icon={HugeGitBranchIcon} />}
-												index={index}
 												label={`Step ${entry.hop}`}
 												description={
 													<>
 														<div>{entry.sub_query}</div>
 														{entry.intermediate_answer ? (
-															<div>{entry.intermediate_answer}</div>
+															<MarkdownText
+																content={entry.intermediate_answer}
+															/>
 														) : null}
 													</>
 												}
@@ -900,17 +925,9 @@ const AssistantMessage: FC = () => {
 										<ChainOfThoughtStep
 											key={getReasoningEntryKey(entry)}
 											icon={<HugeiconsIcon icon={Search01Icon} />}
-											index={index}
 											label={entry.label ?? "Retrieval"}
 										>
-											<ChainOfThoughtSearchResults>
-												{(entry.candidates ?? []).map((candidate) => (
-													<RetrievalCandidate
-														key={candidate.evidence_id}
-														candidate={candidate}
-													/>
-												))}
-											</ChainOfThoughtSearchResults>
+											<RetrievalSources candidates={entry.candidates ?? []} />
 										</ChainOfThoughtStep>
 									);
 								})}
@@ -923,14 +940,14 @@ const AssistantMessage: FC = () => {
 				(subQueries.length > 0 || hopProgress.length > 0) ? (
 					<div className="mb-3">
 						<Accordion
-							className="w-full max-w-2xl"
+							className="w-full"
 							defaultValue={["multi-hop-details"]}
 							multiple
 						>
 							<AccordionItem value="multi-hop-details">
-								<AccordionTrigger className="group flex w-fit items-center gap-2 rounded-lg px-1.5 py-1 font-medium text-muted-foreground text-xs transition-colors hover:bg-muted/40 hover:text-foreground">
+								<AccordionTrigger className="group flex w-full items-center gap-2 rounded-sm px-2 py-1 font-medium text-muted-foreground text-xs transition-colors hover:bg-muted hover:text-foreground">
 									<HugeiconsIcon
-										className="size-3.5"
+										className="size-4 shrink-0"
 										icon={HugeGitBranchIcon}
 										strokeWidth={1.8}
 									/>
@@ -1132,7 +1149,7 @@ const UserMessage: FC = () => (
 		<UserMessageAttachments />
 
 		<div className="aui-user-message-content-wrapper relative col-start-2 min-w-0">
-			<div className="aui-user-message-content peer wrap-break-word rounded-xl bg-muted px-4 py-2 text-foreground empty:hidden">
+			<div className="aui-user-message-content peer wrap-break-word rounded-xl bg-secondary px-4 py-2 text-[13px] text-foreground leading-[1.4] empty:hidden">
 				<MessagePrimitive.Parts />
 			</div>
 			<div className="aui-user-action-bar-wrapper absolute inset-s-0 top-1/2 -translate-x-full -translate-y-1/2 pe-2 peer-empty:hidden rtl:translate-x-full">

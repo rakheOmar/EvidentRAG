@@ -13,10 +13,10 @@ import {
 	useState,
 } from "react";
 import {
-	Tooltip,
-	TooltipContent,
-	TooltipTrigger,
-} from "@/components/ui/tooltip";
+	Popover,
+	PopoverContent,
+	PopoverTrigger,
+} from "@/components/ui/popover";
 import type { ContextUsage } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -192,7 +192,7 @@ function ContextDisplayRootBase({
 
 	return (
 		<ContextDisplayContext.Provider value={contextValue}>
-			<Tooltip>{children}</Tooltip>
+			<Popover>{children}</Popover>
 		</ContextDisplayContext.Provider>
 	);
 }
@@ -244,7 +244,8 @@ function ContextDisplayTrigger({
 	...props
 }: React.ComponentProps<"button">) {
 	return (
-		<TooltipTrigger
+		<PopoverTrigger
+			openOnHover
 			render={
 				<button
 					className={cn(
@@ -273,11 +274,13 @@ function ContextDisplayContent({
 		useContextDisplay();
 
 	return (
-		<TooltipContent
+		<PopoverContent
+			align="end"
 			className={cn(
-				"[&_span>svg]:hidden! rounded-lg border bg-popover px-3 py-2 text-popover-foreground shadow-md",
+				"w-auto rounded-lg border bg-popover px-3 py-2 text-popover-foreground shadow-md",
 				className,
 			)}
+			aria-label="Context usage"
 			data-slot="context-display-popover"
 			side={side}
 			sideOffset={8}
@@ -339,12 +342,12 @@ function ContextDisplayContent({
 					</div>
 				</div>
 			</div>
-		</TooltipContent>
+		</PopoverContent>
 	);
 }
 
-const RING_SIZE = 24;
-const RING_STROKE = 3;
+const RING_SIZE = 16;
+const RING_STROKE = 2;
 const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
@@ -398,7 +401,7 @@ function RingTrigger() {
 						? "Context usage"
 						: "Context usage unavailable"
 			}
-			className="p-1"
+			className="size-8 justify-center hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 		>
 			<RingVisual />
 		</ContextDisplayTrigger>

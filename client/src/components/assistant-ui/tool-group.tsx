@@ -2,7 +2,6 @@
 
 import { useScrollLock } from "@assistant-ui/react";
 import { cva, type VariantProps } from "class-variance-authority";
-import { ChevronDownIcon, LoaderIcon } from "lucide-react";
 import {
 	type FC,
 	memo,
@@ -16,6 +15,7 @@ import {
 	CollapsibleContent,
 	CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { ChevronDownIcon, LoaderIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 
 const ANIMATION_DURATION = 200;

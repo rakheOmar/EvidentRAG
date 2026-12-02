@@ -3,7 +3,7 @@
 import { ArrowDown01Icon, Brain02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useControllableState } from "@radix-ui/react-use-controllable-state";
-import type { ComponentProps, CSSProperties, ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { createContext, memo, useContext, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -60,7 +60,7 @@ export const ChainOfThought = memo(
 
 		return (
 			<ChainOfThoughtContext.Provider value={chainOfThoughtContext}>
-				<div className={cn("not-prose w-full space-y-4", className)} {...props}>
+				<div className={cn("not-prose w-full", className)} {...props}>
 					{children}
 				</div>
 			</ChainOfThoughtContext.Provider>
@@ -82,21 +82,19 @@ export const ChainOfThoughtHeader = memo(
 			<Collapsible onOpenChange={setIsOpen} open={isOpen}>
 				<CollapsibleTrigger
 					className={cn(
-						"flex w-full items-center gap-3 rounded-2xl px-2 py-1.5 text-muted-foreground text-sm transition-[background-color,color] duration-150 hover:bg-muted/30 hover:text-foreground",
+						"flex w-full items-center gap-2 rounded-sm px-2 py-1 text-muted-foreground text-xs transition-[background-color,color] duration-150 hover:bg-muted hover:text-foreground",
 						className,
 					)}
 					{...props}
 				>
-					<div className="flex size-8 items-center justify-center rounded-xl bg-muted/30 text-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
-						<HugeiconsIcon
-							className="size-4"
-							icon={Brain02Icon}
-							strokeWidth={1.8}
-						/>
-					</div>
+					<HugeiconsIcon
+						className="size-4 shrink-0"
+						icon={Brain02Icon}
+						strokeWidth={1.8}
+					/>
 					<span
 						className={cn(
-							"flex-1 text-left font-medium text-sm leading-none",
+							"flex-1 text-left font-medium text-xs leading-none",
 							shimmer && "shimmer",
 						)}
 					>
@@ -104,7 +102,7 @@ export const ChainOfThoughtHeader = memo(
 					</span>
 					<HugeiconsIcon
 						className={cn(
-							"size-4 transition-transform duration-200",
+							"size-4 transition-transform duration-200 motion-reduce:transition-none",
 							isOpen ? "rotate-180" : "rotate-0",
 						)}
 						icon={ArrowDown01Icon}
@@ -118,7 +116,6 @@ export const ChainOfThoughtHeader = memo(
 
 export type ChainOfThoughtStepProps = ComponentProps<"div"> & {
 	icon?: ReactNode;
-	index?: number;
 	label: ReactNode;
 	description?: ReactNode;
 	status?: "complete" | "active" | "pending";
@@ -134,28 +131,19 @@ export const ChainOfThoughtStep = memo(
 	({
 		className,
 		icon,
-		index = 0,
 		label,
 		description,
 		status = "complete",
 		children,
-		style,
 		...props
 	}: ChainOfThoughtStepProps) => {
-		const stepStyle: CSSProperties = {
-			animationDelay: `${index * 70}ms`,
-			...style,
-		};
-
 		return (
 			<div
 				className={cn(
 					"flex gap-2 text-xs",
 					stepStatusStyles[status],
-					"fade-in-0 slide-in-from-top-2 animate-in duration-300",
 					className,
 				)}
-				style={stepStyle}
 				{...props}
 			>
 				<div className="relative flex flex-col items-center">
@@ -167,12 +155,12 @@ export const ChainOfThoughtStep = memo(
 							/>
 						)}
 					</div>
-					<div className="absolute inset-y-0 -bottom-3 left-1/2 w-px origin-top bg-border/40 animate-line-grow duration-300 ease-out" />
+					<div className="absolute inset-y-0 -bottom-3 left-1/2 w-px bg-border/40" />
 				</div>
 				<div className="flex-1 space-y-1 overflow-hidden">
 					<div className="text-pretty leading-5">{label}</div>
 					{description && (
-						<div className="text-muted-foreground/75 text-xs leading-5">
+						<div className="text-muted-foreground text-xs leading-5">
 							{description}
 						</div>
 					)}
@@ -220,13 +208,12 @@ export const ChainOfThoughtContent = memo(
 			<Collapsible open={isOpen}>
 				<CollapsibleContent
 					className={cn(
-						"mt-2 space-y-2.5 rounded-[1.4rem] bg-muted/[0.14] p-2.5",
-						"data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-popover-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in duration-200",
+						"h-(--collapsible-panel-height) overflow-hidden rounded-sm bg-muted/[0.14] text-popover-foreground outline-none transition-[height] duration-250 ease-[cubic-bezier(0.77,0,0.175,1)] data-starting-style:h-0 data-ending-style:h-0 motion-reduce:transition-none",
 						className,
 					)}
 					{...props}
 				>
-					{children}
+					<div className="space-y-2.5 p-2.5">{children}</div>
 				</CollapsibleContent>
 			</Collapsible>
 		);

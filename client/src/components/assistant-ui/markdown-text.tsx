@@ -14,11 +14,10 @@ import {
 import { code } from "@streamdown/code";
 import { createMathPlugin } from "@streamdown/math";
 import { mermaid } from "@streamdown/mermaid";
-import { DownloadIcon, FilesIcon } from "lucide-react";
 import { type ComponentProps, type FC, memo } from "react";
 import { CodeBlockCopyButton, CodeBlockDownloadButton } from "streamdown";
-
 import { SyntaxHighlighter } from "@/components/assistant-ui/shiki-highlighter";
+import { DownloadIcon, FilesIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 
 type MarkdownTextProps = {
@@ -72,7 +71,7 @@ const components = {
 	h1: ({ className, ...props }: ComponentProps<"h1">) => (
 		<h1
 			className={cn(
-				"aui-md-h1 mt-5 mb-2 scroll-m-20 font-semibold text-xl first:mt-0 last:mb-0",
+				"aui-md-h1 mt-5 mb-2 scroll-m-20 font-semibold text-base first:mt-0 last:mb-0",
 				className,
 			)}
 			{...props}
@@ -81,7 +80,7 @@ const components = {
 	h2: ({ className, ...props }: ComponentProps<"h2">) => (
 		<h2
 			className={cn(
-				"aui-md-h2 mt-5 mb-2 scroll-m-20 font-semibold text-lg first:mt-0 last:mb-0",
+				"aui-md-h2 mt-5 mb-2 scroll-m-20 font-semibold text-sm first:mt-0 last:mb-0",
 				className,
 			)}
 			{...props}
@@ -90,7 +89,7 @@ const components = {
 	h3: ({ className, ...props }: ComponentProps<"h3">) => (
 		<h3
 			className={cn(
-				"aui-md-h3 mt-4 mb-1.5 scroll-m-20 font-semibold text-base first:mt-0 last:mb-0",
+				"aui-md-h3 mt-4 mb-1.5 scroll-m-20 font-semibold text-sm first:mt-0 last:mb-0",
 				className,
 			)}
 			{...props}
