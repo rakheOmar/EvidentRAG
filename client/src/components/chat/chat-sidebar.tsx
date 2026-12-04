@@ -10,6 +10,7 @@ import {
 	useCallback,
 	useContext,
 	useEffect,
+	useMemo,
 	useState,
 } from "react";
 import { Link, useLocation } from "react-router";
@@ -66,13 +67,14 @@ function getInitialSidebarState(): boolean {
 
 const SidebarStateProvider: FC<{ children: ReactNode }> = ({ children }) => {
 	const [collapsed, setCollapsed] = useState(getInitialSidebarState);
+	const value = useMemo(() => ({ collapsed, setCollapsed }), [collapsed]);
 
 	useEffect(() => {
 		window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(collapsed));
 	}, [collapsed]);
 
 	return (
-		<SidebarStateContext.Provider value={{ collapsed, setCollapsed }}>
+		<SidebarStateContext.Provider value={value}>
 			{children}
 		</SidebarStateContext.Provider>
 	);
@@ -264,17 +266,33 @@ const DocumentsNavigation: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
 const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => (
 	<aside
 		className={cn(
-			"flex h-full flex-col overflow-hidden rounded-lg bg-muted/30 transition-[width] duration-200",
+			"flex h-full flex-col overflow-hidden rounded-lg bg-sidebar transition-[width] duration-200",
 			collapsed ? "w-12" : "w-65",
 		)}
 	>
 		<div
-			className={cn(
-				"mt-2 flex h-12 shrink-0 items-center justify-center transition-[padding] duration-200",
-				collapsed ? "px-0" : "px-6",
-			)}
+			className="relative mt-2 flex h-12 shrink-0 items-center justify-center"
+			aria-label="EvidentRAG"
+			role="img"
 		>
-			{collapsed ? <BrandIcon /> : <BrandLogo />}
+			<span
+				aria-hidden="true"
+				className={cn(
+					"absolute flex items-center justify-center transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:duration-100",
+					collapsed ? "opacity-0" : "opacity-100",
+				)}
+			>
+				<BrandLogo />
+			</span>
+			<span
+				aria-hidden="true"
+				className={cn(
+					"absolute flex items-center justify-center transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:duration-100",
+					collapsed ? "opacity-100" : "opacity-0",
+				)}
+			>
+				<BrandIcon />
+			</span>
 		</div>
 		<ThreadListRoot
 			className={cn(
@@ -349,7 +367,7 @@ const AppShell: FC<{ collapsed?: boolean; children: ReactNode }> = ({
 	const sidebarState = useSidebarState();
 
 	return (
-		<div className="flex h-full w-full bg-muted/30">
+		<div className="flex h-full w-full bg-sidebar">
 			<div className="hidden md:block">
 				<Sidebar collapsed={collapsed ?? sidebarState.collapsed} />
 			</div>

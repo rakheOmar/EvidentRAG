@@ -40,40 +40,6 @@ const getUsagePercent = (
 	return Math.min((totalTokens / modelContextWindow) * 100, 100);
 };
 
-type UsageSeverity = "normal" | "warning" | "critical";
-
-const getUsageSeverity = (percent: number): UsageSeverity => {
-	if (percent > 85) {
-		return "critical";
-	}
-	if (percent >= 65) {
-		return "warning";
-	}
-	return "normal";
-};
-
-const getStrokeColor = (percent: number): string => {
-	const severity = getUsageSeverity(percent);
-	if (severity === "critical") {
-		return "stroke-red-500";
-	}
-	if (severity === "warning") {
-		return "stroke-amber-500";
-	}
-	return "stroke-emerald-500";
-};
-
-const getBarColor = (percent: number): string => {
-	const severity = getUsageSeverity(percent);
-	if (severity === "critical") {
-		return "bg-red-500";
-	}
-	if (severity === "warning") {
-		return "bg-amber-500";
-	}
-	return "bg-emerald-500";
-};
-
 function useServerThreadUsage():
 	| { estimated: boolean; usage: ThreadTokenUsage }
 	| undefined {
@@ -371,10 +337,7 @@ function RingVisual() {
 				strokeWidth={RING_STROKE}
 			/>
 			<circle
-				className={cn(
-					"transition-[stroke-dashoffset,stroke] duration-300",
-					getStrokeColor(percent),
-				)}
+				className="stroke-foreground transition-[stroke-dashoffset] duration-300 dark:stroke-white"
 				cx={RING_SIZE / 2}
 				cy={RING_SIZE / 2}
 				fill="none"
@@ -429,10 +392,7 @@ function BarVisual() {
 		<div className="flex items-center gap-2">
 			<div className="h-1.5 w-16 overflow-hidden rounded-full bg-muted">
 				<div
-					className={cn(
-						"h-full rounded-full transition-all duration-300",
-						getBarColor(percent),
-					)}
+					className="h-full rounded-full bg-foreground transition-[width] duration-300 dark:bg-white"
 					style={{ width: `${percent}%` }}
 				/>
 			</div>

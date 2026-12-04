@@ -1,81 +1,73 @@
 import {
-	Add01Icon,
-	Alert02Icon,
-	AlertCircleIcon as AlertCircle,
-	Archive01Icon,
-	ArrowDown01Icon,
-	ArrowDown02Icon,
-	ArrowLeft01Icon,
-	ArrowLeft02Icon,
-	ArrowRight01Icon,
-	ArrowRight02Icon,
-	ArrowUp01Icon,
-	ArrowUp02Icon,
-	Cancel01Icon,
-	CancelCircleIcon,
-	CheckmarkCircle02Icon,
-	Copy01Icon,
-	Delete02Icon,
-	Download01Icon,
-	Edit02Icon,
-	FileTextIcon as FileTextGraphic,
-	FileUploadIcon,
-	InformationCircleIcon,
-	ListViewIcon,
-	Loading03Icon,
-	Menu01Icon,
-	Mic01Icon,
-	MoreHorizontalIcon as MoreHorizontal,
-	Refresh01Icon,
-	Search01Icon,
-	Share01Icon,
-	SidebarLeftIcon,
-	Square01Icon,
-	Tick02Icon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon, type HugeiconsIconProps } from "@hugeicons/react";
+	RiAddLine,
+	RiArchiveLine,
+	RiArrowDownLine,
+	RiArrowDownSLine,
+	RiArrowLeftLine,
+	RiArrowLeftSLine,
+	RiArrowRightLine,
+	RiArrowRightSLine,
+	RiArrowUpLine,
+	RiArrowUpSLine,
+	RiCheckboxBlankLine,
+	RiCheckboxCircleLine,
+	RiCheckLine,
+	RiCloseCircleLine,
+	RiCloseLine,
+	RiDeleteBinLine,
+	RiDownloadLine,
+	RiErrorWarningLine,
+	RiFileCopyLine,
+	RiFileTextLine,
+	RiFileUploadLine,
+	RiInformationLine,
+	RiListUnordered,
+	RiLoader4Line,
+	RiMenuLine,
+	RiMicLine,
+	RiMoreLine,
+	RiPencilLine,
+	RiRefreshLine,
+	RiSearchLine,
+	RiShareLine,
+	RiSideBarLine,
+} from "@remixicon/react";
 
-function createIcon(icon: HugeiconsIconProps["icon"]) {
-	return function Icon(props: Omit<HugeiconsIconProps, "icon">) {
-		return <HugeiconsIcon icon={icon} {...props} />;
-	};
-}
-
-export const AlertCircleIcon = createIcon(AlertCircle);
-export const ArchiveIcon = createIcon(Archive01Icon);
-export const ArrowDownIcon = createIcon(ArrowDown02Icon);
-export const ArrowLeftIcon = createIcon(ArrowLeft02Icon);
-export const ArrowRightIcon = createIcon(ArrowRight02Icon);
-export const ArrowUpIcon = createIcon(ArrowUp02Icon);
-export const CheckIcon = createIcon(Tick02Icon);
-export const ChevronDownIcon = createIcon(ArrowDown01Icon);
-export const ChevronLeftIcon = createIcon(ArrowLeft01Icon);
-export const ChevronRightIcon = createIcon(ArrowRight01Icon);
-export const ChevronUpIcon = createIcon(ArrowUp01Icon);
-export const CircleCheckIcon = createIcon(CheckmarkCircle02Icon);
-export const DownloadIcon = createIcon(Download01Icon);
-export const FilesIcon = createIcon(Copy01Icon);
-export const FileTextIcon = createIcon(FileTextGraphic);
+export const AlertCircleIcon = RiErrorWarningLine;
+export const ArchiveIcon = RiArchiveLine;
+export const ArrowDownIcon = RiArrowDownLine;
+export const ArrowLeftIcon = RiArrowLeftLine;
+export const ArrowRightIcon = RiArrowRightLine;
+export const ArrowUpIcon = RiArrowUpLine;
+export const CheckIcon = RiCheckLine;
+export const ChevronDownIcon = RiArrowDownSLine;
+export const ChevronLeftIcon = RiArrowLeftSLine;
+export const ChevronRightIcon = RiArrowRightSLine;
+export const ChevronUpIcon = RiArrowUpSLine;
+export const CircleCheckIcon = RiCheckboxCircleLine;
+export const DownloadIcon = RiDownloadLine;
+export const FilesIcon = RiFileCopyLine;
+export const FileTextIcon = RiFileTextLine;
+export const FileUpIcon = RiFileUploadLine;
+export const InfoIcon = RiInformationLine;
+export const ListIcon = RiListUnordered;
+export const LoaderIcon = RiLoader4Line;
+export const MenuIcon = RiMenuLine;
+export const MicIcon = RiMicLine;
+export const MoreHorizontalIcon = RiMoreLine;
+export const OctagonXIcon = RiCloseCircleLine;
+export const PanelLeftIcon = RiSideBarLine;
+export const PencilIcon = RiPencilLine;
+export const PlusIcon = RiAddLine;
+export const RefreshCwIcon = RiRefreshLine;
+export const SearchIcon = RiSearchLine;
+export const ShareIcon = RiShareLine;
+export const SquareIcon = RiCheckboxBlankLine;
+export const TrashIcon = RiDeleteBinLine;
+export const TriangleAlertIcon = RiErrorWarningLine;
+export const XCircleIcon = RiCloseCircleLine;
+export const XIcon = RiCloseLine;
 export const FileText = FileTextIcon;
-export const FileUpIcon = createIcon(FileUploadIcon);
-export const InfoIcon = createIcon(InformationCircleIcon);
-export const ListIcon = createIcon(ListViewIcon);
-export const LoaderIcon = createIcon(Loading03Icon);
 export const Loader2Icon = LoaderIcon;
 export const LoaderCircleIcon = LoaderIcon;
-export const MenuIcon = createIcon(Menu01Icon);
-export const MicIcon = createIcon(Mic01Icon);
-export const MoreHorizontalIcon = createIcon(MoreHorizontal);
-export const OctagonXIcon = createIcon(CancelCircleIcon);
-export const PanelLeftIcon = createIcon(SidebarLeftIcon);
-export const PencilIcon = createIcon(Edit02Icon);
-export const PlusIcon = createIcon(Add01Icon);
-export const RefreshCwIcon = createIcon(Refresh01Icon);
-export const SearchIcon = createIcon(Search01Icon);
-export const ShareIcon = createIcon(Share01Icon);
-export const SquareIcon = createIcon(Square01Icon);
-export const TrashIcon = createIcon(Delete02Icon);
 export const Trash2Icon = TrashIcon;
-export const TriangleAlertIcon = createIcon(Alert02Icon);
-export const XCircleIcon = createIcon(CancelCircleIcon);
-export const XIcon = createIcon(Cancel01Icon);

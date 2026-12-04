@@ -175,22 +175,8 @@ export function ThemeProvider({
 				return;
 			}
 
-			setThemeState((currentTheme) => {
-				let nextTheme: ResolvedTheme;
-
-				if (currentTheme === "dark") {
-					nextTheme = "light";
-				} else if (currentTheme === "light") {
-					nextTheme = "dark";
-				} else if (getSystemTheme() === "dark") {
-					nextTheme = "light";
-				} else {
-					nextTheme = "dark";
-				}
-
-				localStorage.setItem(storageKey, nextTheme);
-				return nextTheme;
-			});
+			const resolvedTheme = theme === "system" ? getSystemTheme() : theme;
+			setTheme(resolvedTheme === "dark" ? "light" : "dark");
 		};
 
 		window.addEventListener("keydown", handleKeyDown);
@@ -198,7 +184,7 @@ export function ThemeProvider({
 		return () => {
 			window.removeEventListener("keydown", handleKeyDown);
 		};
-	}, [storageKey]);
+	}, [setTheme, theme]);
 
 	useEffect(() => {
 		const handleStorageChange = (event: StorageEvent) => {

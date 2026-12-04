@@ -1,6 +1,6 @@
 "use client";
 
-import { type FC, useCallback, useMemo } from "react";
+import { type FC, useCallback, useEffect, useMemo, useRef } from "react";
 import { useEvidencePanel } from "@/components/chat/evidence-context";
 import {
 	Accordion,
@@ -106,6 +106,11 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 	onClose,
 }) => {
 	const isMobile = useIsMobile();
+	const lastEvidence = useRef(evidence);
+	useEffect(() => {
+		if (evidence) lastEvidence.current = evidence;
+	}, [evidence]);
+	const visibleEvidence = evidence ?? lastEvidence.current;
 	const { clearEvidence, selectedMessageId, selectEvidence } =
 		useEvidencePanel();
 
@@ -164,12 +169,12 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 				onValueChange={handleValueChange}
 				value={accordionValue}
 			>
-				{evidence?.map((item, index) => (
+				{visibleEvidence?.map((item, index) => (
 					<EvidenceAccordionItem index={index} item={item} key={item.id} />
 				))}
 			</Accordion>
 		),
-		[accordionValue, evidence, handleValueChange],
+		[accordionValue, visibleEvidence, handleValueChange],
 	);
 
 	if (isMobile) {
@@ -191,11 +196,12 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 		<section
 			aria-hidden={!open}
 			aria-label="Evidence details"
+			inert={!open}
 			className={cn(
-				"flex w-full flex-col overflow-hidden rounded-sm border border-sidebar-border bg-sidebar text-sidebar-foreground transition-[transform,opacity] duration-300 ease-in-out",
+				"mr-2 flex w-[23.5rem] shrink-0 flex-col overflow-hidden rounded-sm border border-sidebar-border bg-sidebar text-sidebar-foreground transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transform-none motion-reduce:duration-100",
 				open
 					? "translate-x-0 opacity-100"
-					: "pointer-events-none translate-x-8 opacity-0",
+					: "pointer-events-none translate-x-4 opacity-0",
 			)}
 			onKeyDown={handleKeyDown}
 		>
@@ -203,7 +209,7 @@ const EvidenceSidepanel: FC<EvidenceSidepanelProps> = ({
 				<div>
 					<h2 className="font-semibold text-sm">Evidence</h2>
 					<p className="mt-0.5 text-muted-foreground text-xs">
-						{evidence?.length ?? 0} cited passages
+						{visibleEvidence?.length ?? 0} cited passages
 					</p>
 				</div>
 				<Button

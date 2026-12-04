@@ -46,29 +46,19 @@ const ChatLayout = () => {
 
 	return (
 		<AppShell collapsed={sidebarCollapsed}>
-			<div className="flex flex-1 flex-col overflow-hidden rounded-lg bg-background">
+			<div className="chat-surface flex flex-1 flex-col overflow-hidden rounded-lg">
 				<Header
 					onToggleSidebar={handleToggleSidebar}
 					sidebarCollapsed={sidebarCollapsed}
 				/>
-				<div
-					className={cn(
-						"flex flex-1 overflow-hidden",
-						!showPanel && "justify-center",
-					)}
-				>
-					<main
-						className={cn(
-							"overflow-hidden",
-							showPanel ? "flex-1" : "w-full max-w-4xl",
-						)}
-					>
+				<div className="flex flex-1 overflow-hidden">
+					<main className="min-w-0 flex-1 overflow-hidden">
 						<Thread key={threadId ?? "no-thread"} />
 					</main>
 					<aside
 						className={cn(
-							"hidden min-w-0 items-stretch overflow-hidden py-2 pr-2 transition-[width] duration-300 ease-in-out md:flex",
-							showPanel ? "w-96 shrink-0" : "w-0",
+							"hidden min-w-0 shrink-0 items-stretch overflow-hidden py-2 transition-[width] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none md:flex",
+							showPanel ? "w-96" : "w-0",
 						)}
 					>
 						<EvidenceSidepanel

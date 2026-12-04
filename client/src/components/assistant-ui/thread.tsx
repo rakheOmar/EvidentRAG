@@ -15,27 +15,27 @@ import {
 	useAuiState,
 } from "@assistant-ui/react";
 import {
-	Copy01Icon,
-	CopyCheckIcon,
-	Download01Icon,
-	Flowchart02Icon,
-	GitCompareIcon,
-	GitBranchIcon as HugeGitBranchIcon,
-	MoreHorizontalIcon as HugeMoreHorizontalIcon,
-	SparklesIcon as HugeSparklesIcon,
-	ThumbsDownIcon as HugeThumbsDownIcon,
-	ThumbsUpIcon as HugeThumbsUpIcon,
-	Layers01Icon,
-	Message02Icon,
-	Refresh01Icon,
-	Route01Icon,
-	Search01Icon,
-	Sorting01Icon,
-} from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+	RiChat1Line,
+	RiCheckDoubleLine,
+	RiDownloadLine,
+	RiFileCopyLine,
+	RiFlowChart,
+	RiGitBranchLine,
+	RiGitMergeLine,
+	RiMoreLine,
+	RiRefreshLine,
+	RiRouteLine,
+	RiSearchLine,
+	RiSortDesc,
+	RiSparklingLine,
+	RiStackLine,
+	RiThumbDownLine,
+	RiThumbUpLine,
+} from "@remixicon/react";
 import {
 	type ComponentType,
 	createContext,
+	createElement,
 	type FC,
 	type PropsWithChildren,
 	useCallback,
@@ -190,15 +190,15 @@ function routeBadgeClassName(route: QueryRoute): string {
 function routeIcon(route: QueryRoute) {
 	switch (route) {
 		case "multi_hop":
-			return GitCompareIcon;
+			return RiGitMergeLine;
 		case "comparison":
-			return GitCompareIcon;
+			return RiGitMergeLine;
 		case "aggregation":
-			return Layers01Icon;
+			return RiStackLine;
 		case "conversation":
-			return Message02Icon;
+			return RiChat1Line;
 		default:
-			return Route01Icon;
+			return RiRouteLine;
 	}
 }
 
@@ -288,14 +288,14 @@ const ThreadRoot: FC<{ isEmpty: boolean }> = ({ isEmpty }) => {
 
 					<ThreadPrimitive.ViewportFooter
 						className={cn(
-							"aui-thread-viewport-footer flex flex-col gap-4 overflow-visible bg-background pb-4 md:pb-6",
+							"aui-thread-viewport-footer flex flex-col gap-4 overflow-visible bg-background pb-2 md:pb-3",
 							!isEmpty &&
 								"sticky bottom-0 mt-auto rounded-t-(--composer-radius) before:pointer-events-none before:absolute before:-top-16 before:left-1/2 before:h-16 before:w-[100cqw] before:-translate-x-1/2 before:bg-linear-to-t before:from-background/70 before:to-transparent before:backdrop-blur-[6px] before:[mask-image:linear-gradient(to_top,black,transparent)]",
 						)}
 					>
 						<ThreadScrollToBottom />
 						<Composer />
-						<div className={cn(isEmpty && "min-h-10")}>
+						<div className={cn("empty:hidden", isEmpty && "min-h-10")}>
 							<AuiIf condition={(s) => isNewChatView(s) && s.composer.isEmpty}>
 								<ThreadSuggestions />
 							</AuiIf>
@@ -325,7 +325,7 @@ const ThreadMessage: FC = () => {
 const ThreadScrollToBottom: FC = () => (
 	<ThreadPrimitive.ScrollToBottom asChild>
 		<TooltipIconButton
-			className="aui-thread-scroll-to-bottom absolute -top-12 z-10 self-center rounded-sm p-4 disabled:invisible dark:border-border dark:bg-background dark:hover:bg-accent"
+			className="aui-thread-scroll-to-bottom composer-surface scroll-bottom-surface absolute -top-12 z-10 self-center rounded-sm p-4 disabled:invisible"
 			tooltip="Scroll to bottom"
 			variant="outline"
 		>
@@ -368,7 +368,7 @@ const Composer: FC = () => (
 	<ComposerPrimitive.Root className="aui-composer-root relative flex w-full flex-col">
 		<ComposerPrimitive.AttachmentDropzone asChild>
 			<div
-				className="flex w-full flex-col gap-2 rounded-(--composer-radius) border border-border bg-(--composer-bg) p-(--composer-padding) transition-colors focus-within:border-ring data-[dragging=true]:border-ring data-[dragging=true]:border-dashed data-[dragging=true]:bg-[color-mix(in_oklab,var(--color-accent)_50%,var(--color-background))] dark:border-muted-foreground/15 dark:focus-within:border-muted-foreground/30"
+				className="composer-surface flex w-full flex-col gap-2 rounded-(--composer-radius) p-(--composer-padding)"
 				data-slot="aui_composer-shell"
 			>
 				<ComposerAttachments />
@@ -425,7 +425,7 @@ const ComposerAction: FC = () => (
 				<ComposerPrimitive.Send asChild>
 					<TooltipIconButton
 						aria-label="Send message"
-						className="aui-composer-send size-7 rounded-full"
+						className="aui-composer-send size-7 rounded-md bg-[#eaeaea] text-[#161616] hover:bg-[#d8d8d8]"
 						side="bottom"
 						size="icon"
 						tooltip="Send message"
@@ -658,7 +658,7 @@ const SentenceFeedbackPopover: FC = () => {
 						className="data-[state=open]:bg-accent"
 						tooltip="Rate evidence"
 					>
-						<HugeiconsIcon icon={HugeThumbsUpIcon} strokeWidth={1.8} />
+						<RiThumbUpLine />
 					</TooltipIconButton>
 				}
 			/>
@@ -709,11 +709,7 @@ const SentenceFeedbackPopover: FC = () => {
 									type="button"
 									variant={segment.rating === "up" ? "secondary" : "ghost"}
 								>
-									<HugeiconsIcon
-										icon={HugeThumbsUpIcon}
-										className="size-3.5"
-										strokeWidth={1.8}
-									/>
+									<RiThumbUpLine className="size-3.5" />
 									Helpful
 								</Button>
 								<Button
@@ -731,11 +727,7 @@ const SentenceFeedbackPopover: FC = () => {
 									type="button"
 									variant={segment.rating === "down" ? "secondary" : "ghost"}
 								>
-									<HugeiconsIcon
-										icon={HugeThumbsDownIcon}
-										className="size-3.5"
-										strokeWidth={1.8}
-									/>
+									<RiThumbDownLine className="size-3.5" />
 									Off target
 								</Button>
 							</div>
@@ -749,20 +741,20 @@ const SentenceFeedbackPopover: FC = () => {
 
 const stepIcon = (text: string) => {
 	const lower = text.toLowerCase();
-	if (lower.includes("routing")) return <HugeiconsIcon icon={Route01Icon} />;
+	if (lower.includes("routing")) return <RiRouteLine />;
 	if (lower.includes("retriev") || lower.includes("search")) {
-		return <HugeiconsIcon icon={Search01Icon} />;
+		return <RiSearchLine />;
 	}
 	if (lower.includes("rerank")) {
-		return <HugeiconsIcon icon={Sorting01Icon} />;
+		return <RiSortDesc />;
 	}
 	if (lower.includes("fus") || lower.includes("filter")) {
-		return <HugeiconsIcon icon={Layers01Icon} />;
+		return <RiStackLine />;
 	}
 	if (lower.includes("generat")) {
-		return <HugeiconsIcon icon={HugeSparklesIcon} />;
+		return <RiSparklingLine />;
 	}
-	return <HugeiconsIcon icon={Flowchart02Icon} />;
+	return <RiFlowChart />;
 };
 
 const RetrievalCandidate: FC<{
@@ -875,11 +867,7 @@ const AssistantMessage: FC = () => {
 							)}
 							variant="secondary"
 						>
-							<HugeiconsIcon
-								icon={routeIcon(route)}
-								size={14}
-								strokeWidth={1.8}
-							/>
+							{createElement(routeIcon(route), { size: 14 })}
 							{formatRouteLabel(route)}
 						</Badge>
 					</div>
@@ -906,7 +894,7 @@ const AssistantMessage: FC = () => {
 										return (
 											<ChainOfThoughtStep
 												key={getReasoningEntryKey(entry)}
-												icon={<HugeiconsIcon icon={HugeGitBranchIcon} />}
+												icon={<RiGitBranchLine />}
 												label={`Step ${entry.hop}`}
 												description={
 													<>
@@ -924,7 +912,7 @@ const AssistantMessage: FC = () => {
 									return (
 										<ChainOfThoughtStep
 											key={getReasoningEntryKey(entry)}
-											icon={<HugeiconsIcon icon={Search01Icon} />}
+											icon={<RiSearchLine />}
 											label={entry.label ?? "Retrieval"}
 										>
 											<RetrievalSources candidates={entry.candidates ?? []} />
@@ -946,11 +934,7 @@ const AssistantMessage: FC = () => {
 						>
 							<AccordionItem value="multi-hop-details">
 								<AccordionTrigger className="group flex w-full items-center gap-2 rounded-sm px-2 py-1 font-medium text-muted-foreground text-xs transition-colors hover:bg-muted hover:text-foreground">
-									<HugeiconsIcon
-										className="size-4 shrink-0"
-										icon={HugeGitBranchIcon}
-										strokeWidth={1.8}
-									/>
+									<RiGitBranchLine className="size-4 shrink-0" />
 									<span>Multi-hop path</span>
 									<span className="rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums">
 										{Math.max(subQueries.length, hopProgress.length)} steps
@@ -1095,23 +1079,17 @@ const AssistantActionBar: FC = () => (
 		<ActionBarPrimitive.Copy asChild>
 			<TooltipIconButton tooltip="Copy">
 				<AuiIf condition={(s) => s.message.isCopied}>
-					<HugeiconsIcon
-						className="zoom-in-50 fade-in animate-in duration-200 ease-out"
-						icon={CopyCheckIcon}
-					/>
+					<RiCheckDoubleLine className="zoom-in-50 fade-in animate-in duration-200 ease-out" />
 				</AuiIf>
 				<AuiIf condition={(s) => !s.message.isCopied}>
-					<HugeiconsIcon
-						className="zoom-in-75 fade-in animate-in duration-150"
-						icon={Copy01Icon}
-					/>
+					<RiFileCopyLine className="zoom-in-75 fade-in animate-in duration-150" />
 				</AuiIf>
 			</TooltipIconButton>
 		</ActionBarPrimitive.Copy>
 		<SentenceFeedbackPopover />
 		<ActionBarPrimitive.Reload asChild>
 			<TooltipIconButton tooltip="Regenerate">
-				<HugeiconsIcon icon={Refresh01Icon} />
+				<RiRefreshLine />
 			</TooltipIconButton>
 		</ActionBarPrimitive.Reload>
 		<ActionBarMorePrimitive.Root>
@@ -1120,7 +1098,7 @@ const AssistantActionBar: FC = () => (
 					className="data-[state=open]:bg-accent"
 					tooltip="More"
 				>
-					<HugeiconsIcon icon={HugeMoreHorizontalIcon} />
+					<RiMoreLine />
 				</TooltipIconButton>
 			</ActionBarMorePrimitive.Trigger>
 			<ActionBarMorePrimitive.Content
@@ -1131,7 +1109,7 @@ const AssistantActionBar: FC = () => (
 			>
 				<ActionBarPrimitive.ExportMarkdown asChild>
 					<ActionBarMorePrimitive.Item className="aui-action-bar-more-item flex cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm outline-none hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground">
-						<HugeiconsIcon className="size-4" icon={Download01Icon} />
+						<RiDownloadLine className="size-4" />
 						Export as Markdown
 					</ActionBarMorePrimitive.Item>
 				</ActionBarPrimitive.ExportMarkdown>
