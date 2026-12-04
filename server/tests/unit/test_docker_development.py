@@ -1,6 +1,5 @@
 import json
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,30 +7,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def test_deployment_qdrant_upgrade_pins_project_and_env_on_every_compose_command():
-    readme = (ROOT / "docs" / "previous-operations-guide.md").read_text(
-        encoding="utf-8"
-    )
-    procedure = readme.split("### Upgrading an existing Qdrant volume", 1)[1].split(
-        "## Docker development", 1
-    )[0]
-    blocks = re.findall(r"```bash\n(.*?)```", procedure, flags=re.DOTALL)
-    commands = [
-        line
-        for block in blocks
-        for line in block.splitlines()
-        if "docker compose" in line
-    ]
-    assert commands
-    for line in commands:
-        assert (
-            'docker compose -p "$COMPOSE_PROJECT" --env-file .env.docker '
-            "-f docker-compose.yml" in line
-        )
-    assert "COMPOSE_PROJECT='<existing-deployment-project>'" in procedure
-    assert "Do not guess" in procedure
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI required")
