@@ -1,6 +1,5 @@
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
-import { Tick02Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { RiCheckLine } from "@remixicon/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	type ColumnDef,
@@ -74,6 +73,12 @@ import type { DocumentRecord } from "@/lib/types";
 
 const ACCEPTED_FILE_TYPES = ".pdf,application/pdf";
 const MAX_UPLOAD_SIZE = 25 * 1024 * 1024;
+const EMPTY_DOCUMENTS: DocumentRecord[] = [];
+const DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+	day: "numeric",
+	month: "short",
+	year: "numeric",
+});
 
 const DOCUMENT_HEADER_CLASSES: Record<string, string> = {
 	actions: "h-9 w-10 px-0 text-right",
@@ -153,11 +158,7 @@ function formatBytes(bytes: number | null): string {
 }
 
 function formatDate(value: string): string {
-	return new Intl.DateTimeFormat(undefined, {
-		day: "numeric",
-		month: "short",
-		year: "numeric",
-	}).format(new Date(value));
+	return DATE_FORMATTER.format(new Date(value));
 }
 
 function statusDetails(status: string): {
@@ -259,12 +260,14 @@ function DocumentNameCell({ document }: { document: DocumentRecord }) {
 					<FileTextIcon className="size-4" />
 				</div>
 				<div className="min-w-0 flex-1">
-					<div className="flex min-w-0 items-center gap-2">
+					<div className="min-w-0">
 						<p className="min-w-0 wrap-anywhere font-medium text-sm">
 							{document.original_filename ?? document.title}
 						</p>
 						{document.is_current ? (
-							<Badge variant="secondary">Current</Badge>
+							<span className="mt-1 block text-muted-foreground text-xs">
+								Current version
+							</span>
 						) : null}
 					</div>
 					<p className="mt-0.5 truncate text-muted-foreground text-xs sm:hidden">
@@ -316,11 +319,9 @@ function DocumentTable({
 					}
 					return (
 						<div className="flex justify-center" title="Ingestion complete">
-							<HugeiconsIcon
+							<RiCheckLine
 								aria-label="Ingestion complete"
 								className="size-4 text-emerald-600"
-								icon={Tick02Icon}
-								strokeWidth={2}
 							/>
 						</div>
 					);
@@ -381,7 +382,7 @@ function DocumentTable({
 	return (
 		<Table
 			aria-label="Documents"
-			className="table-fixed sm:min-w-[720px]"
+			className="table-fixed sm:min-w-[680px]"
 			containerClassName="overflow-x-auto"
 		>
 			<TableHeader className="[&_tr]:border-b-0">
@@ -445,7 +446,7 @@ function DocumentsScreen() {
 		onSuccess: () =>
 			queryClient.invalidateQueries({ queryKey: queryKeys.documents }),
 	});
-	const documents = documentsQuery.data?.items ?? [];
+	const documents = documentsQuery.data?.items ?? EMPTY_DOCUMENTS;
 	const visibleDocuments = useMemo(() => {
 		const normalizedQuery = searchTerm.trim().toLowerCase();
 		return documents.filter((document) => {
@@ -604,7 +605,13 @@ function DocumentsScreen() {
 				</TooltipIconButton>
 				<span className="min-w-0 truncate font-medium text-sm">Documents</span>
 			</header>
-			<div className="mx-auto flex w-full max-w-[920px] flex-col px-4 pt-5 pb-8 md:px-6 md:pt-10 md:pb-12">
+			<div className="mx-auto flex w-full max-w-[1080px] flex-col px-4 pt-6 pb-8 md:px-8 md:pt-10 md:pb-12">
+				<div className="mb-7">
+					<h1 className="font-semibold text-2xl tracking-tight">Documents</h1>
+					<p className="mt-1 text-muted-foreground text-sm">
+						Manage the documents available for your conversations.
+					</p>
+				</div>
 				<div className="flex min-h-12 flex-wrap items-center gap-3 md:gap-4">
 					<div className="relative min-w-52 flex-1 sm:max-w-60 md:flex-none">
 						<SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -618,7 +625,7 @@ function DocumentsScreen() {
 						/>
 					</div>
 					<Button
-						className="active:scale-[0.96]"
+						className="ml-auto active:scale-[0.96]"
 						disabled={uploadMutation.isPending}
 						onClick={() => setUploadOpen(true)}
 						size="lg"
@@ -632,6 +639,7 @@ function DocumentsScreen() {
 					</Button>
 					<input
 						accept={ACCEPTED_FILE_TYPES}
+						aria-label="Choose PDF documents to upload"
 						className="sr-only"
 						disabled={uploadMutation.isPending}
 						id="document-upload-input"
@@ -642,7 +650,7 @@ function DocumentsScreen() {
 					/>
 				</div>
 
-				<section className="sticky top-0 z-10 mt-6 border-y bg-background py-2">
+				<section className="sticky top-0 z-10 mt-4 border-b bg-background py-2">
 					<div className="flex min-h-10 items-center gap-1 overflow-x-auto">
 						{documentFilters.map((option) => (
 							<Button

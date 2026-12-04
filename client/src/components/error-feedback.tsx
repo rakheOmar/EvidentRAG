@@ -3,6 +3,7 @@ import {
 	type ReactNode,
 	useCallback,
 	useContext,
+	useMemo,
 	useState,
 } from "react";
 import { toast } from "sonner";
@@ -40,9 +41,10 @@ export function ErrorFeedbackProvider({ children }: { children: ReactNode }) {
 		}
 		return error;
 	}, []);
+	const value = useMemo(() => ({ notify }), [notify]);
 
 	return (
-		<ErrorFeedbackContext.Provider value={{ notify }}>
+		<ErrorFeedbackContext.Provider value={value}>
 			{children}
 			<AlertDialog
 				onOpenChange={(open) => {

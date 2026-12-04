@@ -141,13 +141,21 @@ export function useEvidentRuntime() {
 	const [isRunning, setIsRunning] = useState(false);
 	const [messages, setMessages] = useState<EvidentChatMessage[]>([]);
 	const eventSourceRef = useRef<EventSource | null>(null);
+	const mountedRef = useRef(false);
 	const loadedThreadIdRef = useRef<string | undefined>(undefined);
 	const queryClient = useQueryClient();
 	const { notify } = useErrorFeedback();
 	const historyQuery = useThreadHistory();
 	const lastHistoryErrorRef = useRef<unknown>(null);
-	const historyDataRef = useRef(historyQuery.data);
-	historyDataRef.current = historyQuery.data;
+
+	useEffect(() => {
+		mountedRef.current = true;
+		return () => {
+			mountedRef.current = false;
+			eventSourceRef.current?.close();
+			eventSourceRef.current = null;
+		};
+	}, []);
 
 	useEffect(() => {
 		if (
@@ -263,6 +271,9 @@ export function useEvidentRuntime() {
 					? await appendThreadMessage(currentThreadId, queryText)
 					: await createThread(queryText);
 			} catch (error: unknown) {
+				if (!mountedRef.current) {
+					return;
+				}
 				const appError = notify(error);
 				if (appError.presentation === "inline") {
 					setMessages((current) =>
@@ -278,6 +289,9 @@ export function useEvidentRuntime() {
 					);
 				}
 				setIsRunning(false);
+				return;
+			}
+			if (!mountedRef.current) {
 				return;
 			}
 

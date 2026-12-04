@@ -205,6 +205,42 @@ describe("useEvidentRuntime", () => {
 		vi.unstubAllGlobals();
 	});
 
+	it("closes an active stream when the runtime unmounts", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		const { result, unmount } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Explain BERT"));
+		});
+		const eventSource = getFirstEventSource();
+		unmount();
+		expect(eventSource.close).toHaveBeenCalled();
+	});
+
+	it("does not open a stream if the query resolves after unmount", async () => {
+		let resolveQuery: (response: ThreadTurnResponse) => void = () => {};
+		createThreadMock.mockReturnValue(
+			new Promise<ThreadTurnResponse>((resolve) => {
+				resolveQuery = resolve;
+			}),
+		);
+		const { result, unmount } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		let pending: Promise<void> | undefined;
+		act(() => {
+			pending = result.current.adapter.onNew(makeAppendMessage("Explain BERT"));
+		});
+		unmount();
+		await act(async () => {
+			resolveQuery(makeTurnResponse());
+			await pending;
+		});
+		expect(FakeEventSource.instances).toHaveLength(0);
+		expect(navigateMock).not.toHaveBeenCalled();
+	});
+
 	it("creates a thread and streams assistant completion", async () => {
 		createThreadMock.mockResolvedValue(makeTurnResponse());
 

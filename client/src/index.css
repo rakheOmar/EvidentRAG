@@ -3,6 +3,8 @@
 @import "tw-shimmer";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/inter";
+@import "@fontsource/ibm-plex-mono/400.css";
+@import "@fontsource/ibm-plex-mono/500.css";
 
 @keyframes line-grow {
 	from {
@@ -13,6 +15,10 @@
 @custom-variant dark (&:is(.dark *));
 
 @layer base {
+	::selection {
+		background-color: rgb(137 203 166 / 0.25);
+	}
+
 	* {
 		scrollbar-color: var(--border) var(--background);
 		scrollbar-width: thin;
@@ -36,41 +42,41 @@
 }
 
 :root {
-	--background: oklch(1 0 0);
+	--background: #ffffff;
 	--foreground: #161616;
-	--card: oklch(1 0 0);
-	--card-foreground: oklch(0 0 0);
-	--popover: oklch(0.99 0 0);
-	--popover-foreground: oklch(0 0 0);
-	--primary: oklch(0 0 0);
-	--primary-foreground: oklch(1 0 0);
+	--card: #fafafa;
+	--card-foreground: #161616;
+	--popover: #ffffff;
+	--popover-foreground: #161616;
+	--primary: #3b5cf6;
+	--primary-foreground: #ffffff;
 	--secondary: #f2f2f2;
-	--secondary-foreground: oklch(0 0 0);
+	--secondary-foreground: #161616;
 	--muted: #fafafa;
 	--muted-foreground: #5c5c5c;
-	--accent: oklch(0.94 0 0);
-	--accent-foreground: oklch(0 0 0);
-	--destructive: oklch(0.63 0.19 23.03);
-	--destructive-foreground: oklch(1 0 0);
-	--border: oklch(0.92 0 0);
-	--input: oklch(0.94 0 0);
+	--accent: #eeeeee;
+	--accent-foreground: #161616;
+	--destructive: #b82d35;
+	--destructive-foreground: #ffffff;
+	--border: #0000001a;
+	--input: #0000001a;
 	--ring: #7698fd;
 	--chart-1: oklch(0.81 0.17 75.35);
 	--chart-2: oklch(0.55 0.22 264.53);
 	--chart-3: oklch(0.72 0 0);
 	--chart-4: oklch(0.92 0 0);
 	--chart-5: oklch(0.56 0 0);
-	--sidebar: oklch(0.97 0 0);
-	--sidebar-foreground: oklch(0 0 0);
-	--sidebar-primary: oklch(0 0 0);
-	--sidebar-primary-foreground: oklch(1 0 0);
-	--sidebar-accent: oklch(0.94 0 0);
-	--sidebar-accent-foreground: oklch(0 0 0);
-	--sidebar-border: oklch(0.94 0 0);
-	--sidebar-ring: oklch(0 0 0);
+	--sidebar: #fafafa;
+	--sidebar-foreground: #161616;
+	--sidebar-primary: #3b5cf6;
+	--sidebar-primary-foreground: #ffffff;
+	--sidebar-accent: #eeeeee;
+	--sidebar-accent-foreground: #161616;
+	--sidebar-border: #0000001a;
+	--sidebar-ring: #7698fd;
 	--font-sans: "Inter Variable", sans-serif;
 	--font-serif: Georgia, serif;
-	--font-mono: Geist Mono, monospace;
+	--font-mono: "IBM Plex Mono", monospace;
 	--radius: 0.5rem;
 	--shadow-x: 0px;
 	--shadow-y: 1px;
@@ -96,41 +102,41 @@
 }
 
 .dark {
-	--background: oklch(0 0 0);
-	--foreground: oklch(1 0 0);
-	--card: oklch(0.14 0 0);
-	--card-foreground: oklch(1 0 0);
-	--popover: oklch(0.18 0 0);
-	--popover-foreground: oklch(1 0 0);
-	--primary: oklch(1 0 0);
-	--primary-foreground: oklch(0 0 0);
-	--secondary: oklch(0.25 0 0);
-	--secondary-foreground: oklch(1 0 0);
-	--muted: oklch(0.23 0 0);
-	--muted-foreground: oklch(0.72 0 0);
-	--accent: oklch(0.32 0 0);
-	--accent-foreground: oklch(1 0 0);
-	--destructive: oklch(0.69 0.2 23.91);
-	--destructive-foreground: oklch(0 0 0);
-	--border: oklch(0.26 0 0);
-	--input: oklch(0.32 0 0);
-	--ring: oklch(0.72 0 0);
+	--background: #161616;
+	--foreground: #fafafa;
+	--card: #242424;
+	--card-foreground: #fafafa;
+	--popover: #242424;
+	--popover-foreground: #fafafa;
+	--primary: #3b5cf6;
+	--primary-foreground: #ffffff;
+	--secondary: #2e2e2e;
+	--secondary-foreground: #fafafa;
+	--muted: #242424;
+	--muted-foreground: #aeaeae;
+	--accent: #3a3a3a;
+	--accent-foreground: #fafafa;
+	--destructive: #f17471;
+	--destructive-foreground: #161616;
+	--border: #ffffff1a;
+	--input: #ffffff1a;
+	--ring: #a2bcff;
 	--chart-1: oklch(0.81 0.17 75.35);
 	--chart-2: oklch(0.58 0.21 260.84);
 	--chart-3: oklch(0.56 0 0);
 	--chart-4: oklch(0.44 0 0);
 	--chart-5: oklch(0.92 0 0);
-	--sidebar: oklch(0.18 0 0);
-	--sidebar-foreground: oklch(1 0 0);
-	--sidebar-primary: oklch(1 0 0);
-	--sidebar-primary-foreground: oklch(0 0 0);
-	--sidebar-accent: oklch(0.32 0 0);
-	--sidebar-accent-foreground: oklch(1 0 0);
-	--sidebar-border: oklch(0.32 0 0);
-	--sidebar-ring: oklch(0.72 0 0);
+	--sidebar: #080808;
+	--sidebar-foreground: #fafafa;
+	--sidebar-primary: #3b5cf6;
+	--sidebar-primary-foreground: #ffffff;
+	--sidebar-accent: #3a3a3a;
+	--sidebar-accent-foreground: #fafafa;
+	--sidebar-border: #ffffff1a;
+	--sidebar-ring: #a2bcff;
 	--font-sans: "Inter Variable", sans-serif;
 	--font-serif: Georgia, serif;
-	--font-mono: Geist Mono, monospace;
+	--font-mono: "IBM Plex Mono", monospace;
 	--radius: 0.5rem;
 	--shadow-x: 0px;
 	--shadow-y: 1px;
@@ -151,6 +157,55 @@
 	--shadow-xl:
 		0px 1px 2px 0px hsl(0 0% 0% / 0.18), 0px 8px 10px -1px hsl(0 0% 0% / 0.18);
 	--shadow-2xl: 0px 1px 2px 0px hsl(0 0% 0% / 0.45);
+}
+
+.chat-surface {
+	border: 1px solid transparent;
+	background:
+		linear-gradient(var(--background), var(--background)) padding-box,
+		linear-gradient(to bottom, #e4e4e4, #cecece 12%, #c4c4c4) border-box;
+	box-shadow: 0 2px 6px rgb(0 0 0 / 0.06), 0 6px 16px rgb(0 0 0 / 0.04);
+}
+
+.dark .chat-surface {
+	background:
+		linear-gradient(var(--background), var(--background)) padding-box,
+		linear-gradient(to bottom, #505050, #303030 12%, #242424) border-box;
+	box-shadow: 0 2px 6px rgb(0 0 0 / 0.2), 0 6px 16px rgb(0 0 0 / 0.12);
+}
+
+.composer-surface {
+	--composer-surface-bg: var(--composer-bg);
+	--composer-surface-edge: linear-gradient(to bottom, #e4e4e4, #cecece 12%, #c4c4c4);
+	border: 1px solid transparent;
+	background:
+		linear-gradient(var(--composer-surface-bg), var(--composer-surface-bg)) padding-box,
+		var(--composer-surface-edge) border-box;
+	box-shadow: 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -8px rgb(0 0 0 / 0.12);
+}
+
+.dark .composer-surface {
+	--composer-surface-bg: #242424;
+	--composer-surface-edge: linear-gradient(to bottom, #505050, #303030 12%, #242424);
+	box-shadow: 0 1px 2px rgb(0 0 0 / 0.25), 0 8px 24px -8px rgb(0 0 0 / 0.5);
+}
+
+.composer-surface:focus-within,
+.composer-surface[data-dragging="true"] {
+	--composer-surface-edge: linear-gradient(var(--ring), var(--ring));
+}
+
+.composer-surface[data-dragging="true"] {
+	--composer-surface-bg: color-mix(in oklab, var(--color-accent) 50%, var(--color-background));
+	border-style: dashed;
+}
+
+.scroll-bottom-surface:hover {
+	--composer-surface-bg: var(--accent);
+}
+
+.dark .scroll-bottom-surface:hover {
+	--composer-surface-bg: var(--accent);
 }
 
 @theme inline {
@@ -191,10 +246,11 @@
   --font-mono: var(--font-mono);
   --font-serif: var(--font-serif);
 
+  --radius-xs: calc(var(--radius) - 6px);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-xl: calc(var(--radius) + 2px);
 
   --shadow-2xs: var(--shadow-2xs);
   --shadow-xs: var(--shadow-xs);

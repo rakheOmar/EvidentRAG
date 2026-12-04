@@ -1,8 +1,7 @@
 "use client";
 
-import { ArrowDown01Icon, Brain02Icon } from "@hugeicons/core-free-icons";
-import { HugeiconsIcon } from "@hugeicons/react";
 import { useControllableState } from "@radix-ui/react-use-controllable-state";
+import { RiArrowDownSLine, RiBrain2Line } from "@remixicon/react";
 import type { ComponentProps, ReactNode } from "react";
 import { createContext, memo, useContext, useMemo } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -87,11 +86,7 @@ export const ChainOfThoughtHeader = memo(
 					)}
 					{...props}
 				>
-					<HugeiconsIcon
-						className="size-4 shrink-0"
-						icon={Brain02Icon}
-						strokeWidth={1.8}
-					/>
+					<RiBrain2Line className="size-4 shrink-0" />
 					<span
 						className={cn(
 							"flex-1 text-left font-medium text-xs leading-none",
@@ -100,13 +95,11 @@ export const ChainOfThoughtHeader = memo(
 					>
 						{children ?? "Chain of Thought"}
 					</span>
-					<HugeiconsIcon
+					<RiArrowDownSLine
 						className={cn(
 							"size-4 transition-transform duration-200 motion-reduce:transition-none",
 							isOpen ? "rotate-180" : "rotate-0",
 						)}
-						icon={ArrowDown01Icon}
-						strokeWidth={1.8}
 					/>
 				</CollapsibleTrigger>
 			</Collapsible>
