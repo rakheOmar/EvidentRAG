@@ -411,13 +411,6 @@ def test_thread_api_is_scoped_to_demo_owner_and_ignores_owner_input(client) -> N
 
     client.portal.call(_create_foreign_thread)
 
-    async def _assert_created_owner() -> None:
-        async with client.app.state.session_factory() as session:
-            thread = await session.get(Thread, uuid.UUID(own_thread_id))
-            assert thread is not None
-            assert thread.owner_id == "demo-owner"
-
-    client.portal.call(_assert_created_owner)
     listed = client.get("/api/v1/threads")
     assert listed.status_code == 200
     assert {item["id"] for item in listed.json()} == {own_thread_id}

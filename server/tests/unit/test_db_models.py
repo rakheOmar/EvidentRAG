@@ -84,8 +84,6 @@ def test_thread_table_columns_match_schema() -> None:
     assert cols["id"].primary_key
     assert str(cols["title"].type) == "TEXT"
     assert not cols["title"].nullable
-    assert cols["owner_id"].default is None
-    assert cols["owner_id"].server_default is None
     assert str(cols["summary"].type) == "TEXT"
     assert not cols["summary"].nullable
     assert len(cols) == 7

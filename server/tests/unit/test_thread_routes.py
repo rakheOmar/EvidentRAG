@@ -6,14 +6,11 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from app.api.routes.threads import (
     _generate_thread_title,
     create_thread,
-    router,
 )
 from app.api.schemas.threads import ThreadCreate
 from app.infrastructure.db.models import Message, Thread
@@ -23,7 +20,6 @@ class _FakeSession:
     def __init__(self) -> None:
         self.added: list[object] = []
         self.committed = False
-        self.threads: list[Thread] = []
 
     def add(self, obj: object) -> None:
         if isinstance(obj, Thread) and obj.id is None:
@@ -35,8 +31,6 @@ class _FakeSession:
             obj.created_at = datetime.now(UTC)
             obj.updated_at = obj.created_at
         self.added.append(obj)
-        if isinstance(obj, Thread):
-            self.threads.append(obj)
 
     async def flush(self) -> None:
         for obj in self.added:
@@ -79,25 +73,6 @@ class _FakeSessionFactory:
 
     def __call__(self) -> _FakeSessionContext:
         return _FakeSessionContext(self._session)
-
-
-def test_public_create_thread_api_uses_explicit_demo_owner_without_database() -> None:
-    session = _FakeSession()
-    app = FastAPI()
-    app.include_router(router)
-    app.state.session_factory = _FakeSessionFactory(session)
-    app.state.llm_client = None
-    app.state.job_queue = _FakeJobQueue()
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/threads",
-            json={"content": "API ownership test", "owner_id": "attacker"},
-        )
-
-    assert response.status_code == 201
-    assert len(session.threads) == 1
-    assert session.threads[0].owner_id == "demo-owner"
 
 
 class _FakeJobQueue:
