@@ -317,6 +317,7 @@ async def test_seed_demo_data_loads_demo_document(tmp_path: Path) -> None:
         "chunk_index": 0,
         "context_header": "Passage from Attention Is All You Need, page 1.",
         "source_id": str(document.source_id),
+        "owner_id": "demo-owner",
         "eligible": True,
     }
 

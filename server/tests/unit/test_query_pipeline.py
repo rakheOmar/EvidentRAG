@@ -5,6 +5,7 @@ import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import ClassVar, Protocol, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -237,7 +238,7 @@ class _FragileAssistantMessage:
 
 
 def _make_thread_messages() -> tuple[Thread, Message, Message]:
-    thread = Thread(title="What is BERT", summary="")
+    thread = Thread(owner_id="demo-owner", title="What is BERT", summary="")
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -407,6 +408,7 @@ async def test_parallel_routes_isolate_database_sessions(route: str) -> None:
         "Compare BERT and transformers",
         None,
         ["BERT", "transformers"],
+        owner_id="test-owner",
     )
 
     retriever = cast(RecordingRetriever, pipeline._retriever)
@@ -435,9 +437,48 @@ async def test_retrieval_rejects_qdrant_points_not_current_in_postgres() -> None
         SimpleNamespace(payload={"evidence_id": str(stale_id)}),
     ]
 
-    filtered = await pipeline._retriever.filter_retrievable_points(session, points)
+    filtered = await pipeline._retriever.filter_retrievable_points(
+        session, points, owner_id="demo-owner"
+    )
 
     assert filtered == [points[0]]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_scopes_qdrant_and_postgres_candidates_to_owner() -> None:
+    from app.application.query_pipeline.retrieval import EvidenceRetriever
+
+    owner_id = "owner-123"
+    evidence_id = uuid.uuid4()
+
+    class Embedding:
+        async def embed_texts_async(self, _texts):
+            return [[0.1, 0.2]]
+
+    class Qdrant:
+        query_owner = None
+
+        async def hybrid_search(self, *, owner_id, **_kwargs):
+            self.query_owner = owner_id
+            point = SimpleNamespace(payload={"evidence_id": str(evidence_id)})
+            return {"fused": [point]}
+
+    qdrant = Qdrant()
+    session = SimpleNamespace()
+    statements = []
+
+    async def execute(statement):
+        statements.append(str(statement))
+        return _FakeExecuteResult([evidence_id])
+
+    session.execute = execute
+    session.scalars = AsyncMock(return_value=[])
+    retriever = EvidenceRetriever(embedding_client=Embedding(), qdrant_store=qdrant)
+
+    await retriever.retrieve(session, "query", owner_id=owner_id, rerank=False)
+
+    assert qdrant.query_owner == owner_id
+    assert any("sources.owner_id" in statement for statement in statements)
 
 
 @pytest.mark.asyncio
@@ -491,7 +532,11 @@ async def test_query_pipeline_run_marks_running_then_completed_and_publishes_eve
 async def test_query_pipeline_answers_conversation_route_from_thread_memory() -> None:
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
-    thread = Thread(title="What is BERT", summary="Earlier the user asked about BERT.")
+    thread = Thread(
+        owner_id="demo-owner",
+        title="What is BERT",
+        summary="Earlier the user asked about BERT.",
+    )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -618,7 +663,9 @@ async def test_query_pipeline_routes_on_raw_query_despite_rewrite() -> None:
     )
 
     thread = Thread(
-        title="BERT", summary="User has been asking about BERT pre-training."
+        owner_id="demo-owner",
+        title="BERT",
+        summary="User has been asking about BERT pre-training.",
     )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
@@ -692,7 +739,14 @@ class _FakeQdrantStore:
         self.calls: list[dict[str, object]] = []
 
     async def hybrid_search(
-        self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+        self,
+        *,
+        query_text,
+        owner_id,
+        dense_vector,
+        dense_limit,
+        sparse_limit,
+        fused_limit,
     ):
         self.calls.append(
             {"query_text": query_text, "dense_vector": list(dense_vector)}
@@ -825,7 +879,9 @@ async def test_simple_route_rerank_metadata_and_staged_candidates(monkeypatch) -
     )
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
-    payload = await pipeline._run_simple_route(session, message, "query text")
+    payload = await pipeline._run_simple_route(
+        session, message, "query text", owner_id="test-owner"
+    )
 
     assert payload is not None
     evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
@@ -901,7 +957,9 @@ async def test_simple_route_rerank_fallback_keeps_original_order_without_metadat
     )
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
-    payload = await pipeline._run_simple_route(session, message, "query text")
+    payload = await pipeline._run_simple_route(
+        session, message, "query text", owner_id="test-owner"
+    )
 
     assert payload is not None
     evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
@@ -942,7 +1000,11 @@ async def test_retrieve_evidence_returns_explicit_metadata_after_erm(
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.retrieve(
-        session, "retrieval query", rerank_query="rerank query", top_n=2
+        session,
+        "retrieval query",
+        owner_id="test-owner",
+        rerank_query="rerank query",
+        top_n=2,
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -989,10 +1051,14 @@ async def test_retrieve_evidence_rerank_error_paths(error, expect_raise) -> None
 
     if expect_raise:
         with pytest.raises(httpx.HTTPStatusError):
-            await pipeline._retriever.retrieve(session, "query", top_n=2)
+            await pipeline._retriever.retrieve(
+                session, "query", owner_id="test-owner", top_n=2
+            )
         return
 
-    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    outcome = await pipeline._retriever.retrieve(
+        session, "query", owner_id="test-owner", top_n=2
+    )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
     metadata = outcome["metadata"]
@@ -1086,7 +1152,9 @@ async def test_retrieval_paths_without_rerank_client() -> None:
     )
     session = _RerankSession(evidence)
 
-    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    outcome = await pipeline._retriever.retrieve(
+        session, "query", owner_id="test-owner", top_n=2
+    )
     assert outcome["evidence_ids"] == [evidence[0].id, evidence[1].id]
     assert len(outcome["candidates"]) == 2
     assert outcome["metadata"] == {}
@@ -1123,7 +1191,7 @@ async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
     first_payload = await pipeline._run_simple_route(
-        first_session, message, "query text"
+        first_session, message, "query text", owner_id="test-owner"
     )
     assert first_payload is not None
     first_evidence = cast(list[dict[str, object]], first_payload["evidence"])
@@ -1132,7 +1200,7 @@ async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None
     pipeline._retriever._rerank_client = None
     second_session = _RerankSession(evidence)
     second_payload = await pipeline._run_simple_route(
-        second_session, message, "query text"
+        second_session, message, "query text", owner_id="test-owner"
     )
 
     assert not hasattr(pipeline, "_last_erm_metadata")
@@ -1151,7 +1219,14 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
             self.limits: tuple[int, int, int] | None = None
 
         async def hybrid_search(
-            self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+            self,
+            *,
+            query_text,
+            owner_id,
+            dense_vector,
+            dense_limit,
+            sparse_limit,
+            fused_limit,
         ):
             self.limits = (dense_limit, sparse_limit, fused_limit)
             return []
@@ -1162,7 +1237,7 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
         qdrant_store=store,
     )
 
-    results, vector = await retriever.search("query")
+    results, vector = await retriever.search("query", owner_id="test-owner")
 
     assert results == []
     assert vector == [1.0, 0.0]
@@ -1173,7 +1248,9 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
 async def test_retriever_without_clients_returns_empty_outcome() -> None:
     from app.application.query_pipeline.retrieval import EvidenceRetriever
 
-    outcome = await EvidenceRetriever().retrieve(object(), "query")
+    outcome = await EvidenceRetriever().retrieve(
+        object(), "query", owner_id="test-owner"
+    )
 
     assert outcome == {"evidence_ids": [], "candidates": [], "metadata": {}}
 

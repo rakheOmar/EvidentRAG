@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     Form,
     HTTPException,
@@ -20,6 +21,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import get_owner_id
 from app.api.schemas.documents import DocumentListResponse, DocumentResponse
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
@@ -44,13 +46,25 @@ async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
 
 
 @router.get("/{document_id}/assets/{asset_name}")
-async def get_document_asset(document_id: UUID, asset_name: str, request: Request):
+async def get_document_asset(
+    document_id: UUID,
+    asset_name: str,
+    request: Request,
+    owner_id: str = Depends(get_owner_id),
+):
     if Path(asset_name).name != asset_name or Path(asset_name).suffix.lower() != ".png":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset"
         )
     async with request.app.state.session_factory() as session:
-        document = await session.get(Document, document_id)
+        document = await session.scalar(
+            select(Document)
+            .join(Source)
+            .where(
+                Document.id == document_id,
+                Source.owner_id == owner_id,
+            )
+        )
         if document is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
@@ -96,6 +110,7 @@ async def upload_document(
     request: Request,
     file: UploadFile = File(...),  # noqa: B008 - FastAPI parameter declaration
     source_key: str | None = Form(None),
+    owner_id: str = Depends(get_owner_id),
 ) -> DocumentResponse:
     if request.app.state.job_queue is None:
         raise HTTPException(
@@ -134,7 +149,10 @@ async def upload_document(
         if source_key:
             source = await session.scalar(
                 select(Source)
-                .where(Source.source_key == source_key.strip())
+                .where(
+                    Source.source_key == source_key.strip(),
+                    Source.owner_id == owner_id,
+                )
                 .with_for_update()
             )
             if source is None or source.deleted_at is not None:
@@ -162,7 +180,11 @@ async def upload_document(
                 )
                 return _response(existing)
         else:
-            source = Source(source_key=str(uuid4()), title=Path(filename).stem)
+            source = Source(
+                owner_id=owner_id,
+                source_key=str(uuid4()),
+                title=Path(filename).stem,
+            )
             session.add(source)
             await session.flush()
         version_number = (
@@ -219,12 +241,23 @@ async def list_documents(
     request: Request,
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    owner_id: str = Depends(get_owner_id),
 ) -> DocumentListResponse:
     async with request.app.state.session_factory() as session:
-        total = await session.scalar(select(func.count()).select_from(Document)) or 0
+        owned_documents = (
+            select(Document).join(Source).where(Source.owner_id == owner_id)
+        )
+        total = (
+            await session.scalar(
+                select(func.count()).select_from(owned_documents.subquery())
+            )
+            or 0
+        )
         result = await session.execute(
             select(Document)
             .options(selectinload(Document.source))
+            .join(Source)
+            .where(Source.owner_id == owner_id)
             .order_by(Document.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -245,12 +278,15 @@ async def list_documents(
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
-async def get_document(document_id: UUID, request: Request) -> DocumentResponse:
+async def get_document(
+    document_id: UUID, request: Request, owner_id: str = Depends(get_owner_id)
+) -> DocumentResponse:
     async with request.app.state.session_factory() as session:
         document = await session.scalar(
             select(Document)
             .options(selectinload(Document.source))
-            .where(Document.id == document_id)
+            .join(Source)
+            .where(Document.id == document_id, Source.owner_id == owner_id)
         )
         if document is None:
             raise HTTPException(
@@ -270,7 +306,7 @@ async def get_document(document_id: UUID, request: Request) -> DocumentResponse:
 
 @router.post("/{document_id}/retries", response_model=DocumentResponse)
 async def create_document_retry(
-    document_id: UUID, request: Request
+    document_id: UUID, request: Request, owner_id: str = Depends(get_owner_id)
 ) -> DocumentResponse:
     if request.app.state.job_queue is None:
         raise HTTPException(
@@ -281,7 +317,8 @@ async def create_document_retry(
         document = await session.scalar(
             select(Document)
             .options(selectinload(Document.source))
-            .where(Document.id == document_id)
+            .join(Source)
+            .where(Document.id == document_id, Source.owner_id == owner_id)
         )
         if document is None:
             raise HTTPException(
@@ -312,12 +349,15 @@ async def create_document_retry(
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_document(document_id: UUID, request: Request) -> None:
+async def delete_document(
+    document_id: UUID, request: Request, owner_id: str = Depends(get_owner_id)
+) -> None:
     async with request.app.state.session_factory() as session:
         document = await session.scalar(
             select(Document)
             .options(selectinload(Document.source))
-            .where(Document.id == document_id)
+            .join(Source)
+            .where(Document.id == document_id, Source.owner_id == owner_id)
         )
         if document is None:
             raise HTTPException(

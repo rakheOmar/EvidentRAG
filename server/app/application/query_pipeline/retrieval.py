@@ -172,12 +172,15 @@ class EvidenceRetriever:
     def rerank_client(self):
         return self._rerank_client
 
-    async def search(self, query_text: str) -> tuple[SearchResults, list[float]]:
+    async def search(
+        self, query_text: str, *, owner_id: str
+    ) -> tuple[SearchResults, list[float]]:
         if self._embedding_client is None or self._qdrant_store is None:
             return [], []
         dense_vector = (await self._embedding_client.embed_texts_async([query_text]))[0]
         search_results = await self._qdrant_store.hybrid_search(
             query_text=query_text,
+            owner_id=owner_id,
             dense_vector=dense_vector,
             dense_limit=DENSE_LIMIT,
             sparse_limit=SPARSE_LIMIT,
@@ -185,7 +188,7 @@ class EvidenceRetriever:
         )
         return search_results, dense_vector
 
-    async def filter_retrievable_points(self, session, points):
+    async def filter_retrievable_points(self, session, points, *, owner_id: str):
         point_ids: list[uuid.UUID] = []
         evidence_ids_by_point: dict[int, uuid.UUID] = {}
         for point in points:
@@ -207,6 +210,7 @@ class EvidenceRetriever:
                 Document.is_current.is_(True),
                 Document.status.in_(("ready", "ready_with_warnings")),
                 Source.deleted_at.is_(None),
+                Source.owner_id == owner_id,
             )
         )
         allowed_ids = set(result.scalars())
@@ -221,6 +225,7 @@ class EvidenceRetriever:
         session,
         query_text: str,
         *,
+        owner_id: str,
         rerank_query: str | None = None,
         top_n: int = 5,
         rerank: bool = True,
@@ -229,13 +234,15 @@ class EvidenceRetriever:
         if not self.can_retrieve:
             return empty
 
-        search_results, dense_vector = await self.search(query_text)
+        search_results, dense_vector = await self.search(query_text, owner_id=owner_id)
         fused_points = (
             search_results.get("fused", [])
             if isinstance(search_results, dict)
             else search_results
         )
-        fused_points = await self.filter_retrievable_points(session, fused_points)
+        fused_points = await self.filter_retrievable_points(
+            session, fused_points, owner_id=owner_id
+        )
         if not fused_points:
             return empty
 

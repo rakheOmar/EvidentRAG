@@ -16,7 +16,7 @@ from sqlalchemy import delete, select
 
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import record_degradation
-from app.infrastructure.db.models import Document, Evidence
+from app.infrastructure.db.models import Document, Evidence, Source
 from app.infrastructure.qdrant.client import QdrantStore
 
 if TYPE_CHECKING:
@@ -211,6 +211,11 @@ class DocumentIngestionPipeline:
                 document = await session.get(Document, identifier)
                 if document is None or document.status in {"deleted", "cancelled"}:
                     return
+                source = await session.get(Source, document.source_id)
+                if source is None or not source.owner_id:
+                    raise RuntimeError(
+                        f"Cannot index document {document.id} without a Source owner"
+                    )
                 if document.status in {"ready", "ready_with_warnings"}:
                     await self._reconcile_source_eligibility(document.source_id)
                     wide_event["outcome"] = "already_ready"
@@ -364,6 +369,7 @@ class DocumentIngestionPipeline:
                                 "evidence_id": str(row.id),
                                 "document_id": str(document.id),
                                 "source_id": str(document.source_id),
+                                "owner_id": source.owner_id,
                                 "eligible": False,
                                 "page": row.page,
                                 "locator": row.locator,

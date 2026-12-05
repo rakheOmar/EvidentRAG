@@ -242,6 +242,7 @@ class QueryPipeline:
                         sub_queries,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
                 elif route == "comparison":
                     done_payload = await self._run_comparison_route(
@@ -252,6 +253,7 @@ class QueryPipeline:
                         sub_queries,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
                 elif route == "aggregation":
                     done_payload = await self._run_aggregation_route(
@@ -262,6 +264,7 @@ class QueryPipeline:
                         sub_queries,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
                 elif route == "conversation":
                     done_payload = await self._run_conversation_route(
@@ -281,6 +284,7 @@ class QueryPipeline:
                         context_prefix,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
 
                 if done_payload is None and self._llm_client is not None:
@@ -400,6 +404,7 @@ class QueryPipeline:
         context_prefix: str | None = None,
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        owner_id: str | None = None,
     ) -> dict[str, object] | None:
         await self._publish(
             message.id,
@@ -408,18 +413,22 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, "Routing Query via Simple Route...")
 
-        if not self._retriever.can_retrieve:
+        if not self._retriever.can_retrieve or owner_id is None:
             return None
 
-        search_results, dense_vector = await self._retriever.search(query_text)
+        search_results, dense_vector = await self._retriever.search(
+            query_text, owner_id=owner_id
+        )
         if isinstance(search_results, dict):
             search_results = {
-                stage: await self._retriever.filter_retrievable_points(session, points)
+                stage: await self._retriever.filter_retrievable_points(
+                    session, points, owner_id=owner_id
+                )
                 for stage, points in search_results.items()
             }
         else:
             search_results = await self._retriever.filter_retrievable_points(
-                session, search_results
+                session, search_results, owner_id=owner_id
             )
         await self._publish(
             message.id,
@@ -521,6 +530,7 @@ class QueryPipeline:
         rerank_query: str | None = None,
         top_n: int = 5,
         rerank: bool = True,
+        owner_id: str,
     ) -> tuple[
         list[uuid.UUID], list[dict[str, object]], dict[uuid.UUID, dict[str, object]]
     ]:
@@ -528,6 +538,7 @@ class QueryPipeline:
             outcome = await self._retriever.retrieve(
                 retrieval_session,
                 query_text,
+                owner_id=owner_id,
                 rerank_query=rerank_query,
                 top_n=top_n,
                 rerank=rerank,
@@ -547,6 +558,7 @@ class QueryPipeline:
         sub_queries: list[str],
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        owner_id: str | None = None,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
@@ -568,7 +580,11 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, step_text)
 
-            retrieval = await self._retriever.retrieve(session, sub_query)
+            if owner_id is None:
+                return None
+            retrieval = await self._retriever.retrieve(
+                session, sub_query, owner_id=owner_id
+            )
             evidence_ids = retrieval["evidence_ids"]
             candidates = retrieval["candidates"]
             metadata = retrieval["metadata"]
@@ -665,6 +681,7 @@ class QueryPipeline:
         sub_queries: list[str],
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        owner_id: str | None = None,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
@@ -680,12 +697,15 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, step_text)
 
+        if owner_id is None:
+            return None
         tasks = [
             self._retrieve_evidence_isolated(
                 sq,
                 rerank_query=query_text,
                 top_n=20,
                 rerank=False,
+                owner_id=owner_id,
             )
             for sq in sub_queries
         ]
@@ -750,6 +770,7 @@ class QueryPipeline:
         sub_queries: list[str],
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        owner_id: str | None = None,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
@@ -765,8 +786,12 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, step_text)
 
+        if owner_id is None:
+            return None
         tasks = [
-            self._retrieve_evidence_isolated(sq, top_n=20, rerank=False)
+            self._retrieve_evidence_isolated(
+                sq, top_n=20, rerank=False, owner_id=owner_id
+            )
             for sq in sub_queries
         ]
         results = await asyncio.gather(*tasks)

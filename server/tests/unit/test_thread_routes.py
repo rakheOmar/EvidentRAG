@@ -8,7 +8,10 @@ from typing import cast
 import pytest
 from starlette.requests import Request
 
-from app.api.routes.threads import _generate_thread_title, create_thread
+from app.api.routes.threads import (
+    _generate_thread_title,
+    create_thread,
+)
 from app.api.schemas.threads import ThreadCreate
 from app.infrastructure.db.models import Message, Thread
 

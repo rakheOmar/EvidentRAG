@@ -62,7 +62,9 @@ async def test_retrieval_preserves_candidates_and_missing_fused_reporting(
     retriever.search = AsyncMock(return_value=(points, [1.0]))
     retriever.filter_retrievable_points = AsyncMock(return_value=points)
 
-    outcome = await retriever.retrieve(session, "query", rerank=False, top_n=3)
+    outcome = await retriever.retrieve(
+        session, "query", owner_id="test-owner", rerank=False, top_n=3
+    )
     assert outcome["evidence_ids"] == [second, first, second]
     assert [row["document_title"] for row in outcome["candidates"]] == [
         "Second",

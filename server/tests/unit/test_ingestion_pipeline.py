@@ -26,6 +26,8 @@ class _SessionContext:
         return None
 
     async def get(self, model, document_id):
+        if model.__name__ == "Source":
+            return SimpleNamespace(owner_id="test-owner")
         return self.document
 
     async def scalars(self, statement):
