@@ -29,6 +29,7 @@ dependencies = [
 
 [project.scripts]
 seed-demo-data = "app.seed.seed_demo_data:main"
+backfill-qdrant-owners = "app.infrastructure.qdrant.owner_backfill:main"
 
 [dependency-groups]
 dev = [

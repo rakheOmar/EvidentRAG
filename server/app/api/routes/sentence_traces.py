@@ -2,16 +2,25 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import get_owner_id
 from app.api.schemas.threads import (
     SentenceTraceFeedbackRequest,
     SentenceTraceFeedbackResponse,
 )
 from app.application.query_pipeline.erm import apply_feedback_to_erm
-from app.infrastructure.db.models import Answer, Message, Segment
+from app.infrastructure.db.models import (
+    Answer,
+    Document,
+    Evidence,
+    Message,
+    Segment,
+    Source,
+    Thread,
+)
 
 router = APIRouter(prefix="/api/v1/sentence-traces", tags=["sentence-traces"])
 
@@ -21,6 +30,7 @@ async def put_sentence_trace_rating(
     trace_id: UUID,
     payload: SentenceTraceFeedbackRequest,
     request: Request,
+    owner_id: str = Depends(get_owner_id),
 ) -> SentenceTraceFeedbackResponse:
     embedding_client = getattr(request.app.state, "embedding_client", None)
     if embedding_client is None:
@@ -37,7 +47,11 @@ async def put_sentence_trace_rating(
                 .selectinload(Answer.message)
                 .selectinload(Message.reply_to_message)
             )
+            .join(Segment.answer)
+            .join(Answer.message)
+            .join(Message.thread)
             .where(Segment.id == trace_id)
+            .where(Thread.owner_id == owner_id)
         )
         if trace is None:
             raise HTTPException(
@@ -56,10 +70,27 @@ async def put_sentence_trace_rating(
                     detail={"message": "The trace is not attached to a user message"},
                 )
 
-            evidence_ids = [
-                UUID(evidence_id) if not isinstance(evidence_id, UUID) else evidence_id
-                for evidence_id in trace.evidence_ids
-            ]
+            candidate_evidence_ids: list[UUID] = []
+            for evidence_id in trace.evidence_ids:
+                try:
+                    candidate_evidence_ids.append(
+                        evidence_id
+                        if isinstance(evidence_id, UUID)
+                        else UUID(evidence_id)
+                    )
+                except (TypeError, ValueError):
+                    continue
+            evidence_ids = list(
+                (
+                    await session.scalars(
+                        select(Evidence.id)
+                        .join(Evidence.document)
+                        .join(Document.source)
+                        .where(Evidence.id.in_(candidate_evidence_ids))
+                        .where(Source.owner_id == owner_id)
+                    )
+                ).all()
+            )
             await apply_feedback_to_erm(
                 session,
                 query_text=user_message.content_text,

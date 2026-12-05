@@ -41,7 +41,11 @@ async def test_eligible_evidence_is_retrievable_from_qdrant() -> None:
                             indices=[3256819748, 2299776251], values=[1.0, 1.0]
                         ),
                     },
-                    payload={"eligible": True, "content": "evidence retrieval"},
+                    payload={
+                        "eligible": True,
+                        "owner_id": "test-owner",
+                        "content": "evidence retrieval",
+                    },
                 ),
                 PointStruct(
                     id=2,
@@ -51,12 +55,18 @@ async def test_eligible_evidence_is_retrievable_from_qdrant() -> None:
                             indices=[3256819748, 2299776251], values=[1.0, 1.0]
                         ),
                     },
-                    payload={"eligible": False, "content": "hidden evidence"},
+                    payload={
+                        "eligible": False,
+                        "owner_id": "test-owner",
+                        "content": "hidden evidence",
+                    },
                 ),
             ]
         )
         results = await store.hybrid_search(
-            query_text="evidence retrieval", dense_vector=[1.0, 0.0, 0.0]
+            query_text="evidence retrieval",
+            dense_vector=[1.0, 0.0, 0.0],
+            owner_id="test-owner",
         )
         assert [point.payload["content"] for point in results if point.payload] == [
             "evidence retrieval"

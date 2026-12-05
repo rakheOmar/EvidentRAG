@@ -31,7 +31,8 @@ class Source(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    source_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    owner_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_key: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
@@ -51,6 +52,9 @@ class Source(Base):
     )
 
     documents: Mapped[list[Document]] = relationship(back_populates="source")
+    __table_args__ = (
+        UniqueConstraint("owner_id", "source_key", name="uq_sources_owner_source_key"),
+    )
 
 
 class Document(Base):

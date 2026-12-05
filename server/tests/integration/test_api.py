@@ -4,6 +4,7 @@ import json
 import uuid
 
 import pytest
+from sqlalchemy import select
 
 from app.application.query_pipeline.erm import hash_query_embedding
 from app.infrastructure.db.models import (
@@ -97,7 +98,9 @@ def _create_answer_graph(client, *, thread_id: str, message_id: str) -> dict[str
     async def _persist() -> dict[str, str]:
         async with session_factory() as session:
             source = Source(
-                source_key=f"integration:{slug_suffix}", title="Evidence Doc"
+                owner_id="demo-owner",
+                source_key=f"integration:{slug_suffix}",
+                title="Evidence Doc",
             )
             document = Document(
                 source=source,
@@ -262,6 +265,211 @@ def test_get_message_events_replays_done_for_completed_message(client) -> None:
     assert actual_payload["error"] is False
 
 
+def test_thread_citation_hydration_excludes_foreign_owned_source(client) -> None:
+    create_response = client.post(
+        "/api/v1/threads", json={"content": "What does this document say?"}
+    )
+    thread_id = create_response.json()["thread"]["id"]
+    message_id = create_response.json()["assistant_message"]["id"]
+    _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
+
+    session_factory = client.app.state.session_factory
+
+    async def _change_owner() -> None:
+        async with session_factory() as session:
+            source = await session.scalar(
+                select(Source).where(
+                    Source.source_key == f"integration:{thread_id[-8:]}"
+                )
+            )
+            assert source is not None
+            source.owner_id = "another-owner"
+            await session.commit()
+
+    client.portal.call(_change_owner)
+
+    history = client.get(f"/api/v1/threads/{thread_id}")
+    assert history.status_code == 200
+    answer = next(
+        message["answer"]
+        for message in history.json()["messages"]
+        if message["role"] == "assistant"
+    )
+    assert answer["evidence"] == []
+
+    with client.stream(
+        "GET",
+        f"/api/v1/threads/{thread_id}/messages/{message_id}/events",
+    ) as replay:
+        replay_body = b"".join(replay.iter_bytes()).decode("utf-8")
+    replay_answer = _parse_sse_done_event(replay_body)
+    assert replay_answer["evidence"] == []
+    replay_segments = replay_answer["segments"]
+    assert isinstance(replay_segments, list) and replay_segments
+    replay_segment = replay_segments[0]
+    assert isinstance(replay_segment, dict)
+    assert replay_segment["evidence_ids"] == []
+
+
+def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -> None:
+    created = client.post("/api/v1/threads", json={"content": "Question"})
+    thread_id = created.json()["thread"]["id"]
+    message_id = created.json()["assistant_message"]["id"]
+    graph = _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
+    foreign_id = uuid.uuid4()
+
+    async def _add_foreign_candidate() -> None:
+        async with client.app.state.session_factory() as session:
+            answer = await session.scalar(
+                select(Answer).where(Answer.message_id == uuid.UUID(message_id))
+            )
+            segment = await session.scalar(
+                select(Segment).where(Segment.answer_id == answer.id)
+            )
+            source = Source(
+                owner_id="another-owner",
+                source_key=f"foreign:{thread_id[-8:]}",
+                title="Foreign secret",
+            )
+            document = Document(
+                source=source,
+                title="Foreign secret",
+                slug=f"foreign-{thread_id[-8:]}",
+                source_path="/foreign/secret.pdf",
+                content_hash="foreign-doc-hash",
+                page_count=1,
+            )
+            evidence = Evidence(
+                id=foreign_id,
+                document=document,
+                locator="foreign-secret",
+                content="Foreign secret evidence",
+                content_hash="foreign-evidence-hash",
+                context_header="Foreign secret context",
+                page=1,
+                chunk_index=0,
+                token_count=4,
+            )
+            segment.evidence_ids = [graph["evidence_id"], str(foreign_id)]
+            answer.reasoning_trace = [
+                {"type": "step", "text": "Safe reasoning step"},
+                {
+                    "type": "retrieval",
+                    "label": "Candidates",
+                    "candidates": [
+                        {
+                            "evidence_id": graph["evidence_id"],
+                            "content": "Owned evidence",
+                        },
+                        {
+                            "evidence_id": str(foreign_id),
+                            "content": "Foreign secret evidence",
+                        },
+                    ],
+                },
+            ]
+            session.add_all([source, document, evidence])
+            await session.commit()
+
+    client.portal.call(_add_foreign_candidate)
+
+    history = client.get(f"/api/v1/threads/{thread_id}")
+    assert history.status_code == 200
+    answer = next(
+        message["answer"]
+        for message in history.json()["messages"]
+        if message["role"] == "assistant"
+    )
+    assert [item["id"] for item in answer["evidence"]] == [graph["evidence_id"]]
+    assert answer["segments"][0]["evidence_ids"] == [graph["evidence_id"]]
+    assert answer["reasoning_trace"] == [
+        {"type": "step", "text": "Safe reasoning step"},
+        {
+            "type": "retrieval",
+            "label": "Candidates",
+            "candidates": [
+                {"evidence_id": graph["evidence_id"], "content": "Owned evidence"}
+            ],
+        },
+    ]
+
+    with client.stream(
+        "GET", f"/api/v1/threads/{thread_id}/messages/{message_id}/events"
+    ) as replay:
+        replay_body = b"".join(replay.iter_bytes()).decode("utf-8")
+    replay_answer = _parse_sse_done_event(replay_body)
+    replay_segments = replay_answer["segments"]
+    assert isinstance(replay_segments, list) and replay_segments
+    replay_segment = replay_segments[0]
+    assert isinstance(replay_segment, dict)
+    assert replay_segment["evidence_ids"] == [graph["evidence_id"]]
+    assert replay_answer["reasoning_trace"] == answer["reasoning_trace"]
+    assert "Foreign secret" not in json.dumps(replay_answer)
+    assert str(foreign_id) not in json.dumps(replay_answer)
+
+
+def test_thread_owner_uses_overridable_trusted_dependency(client) -> None:
+    from app.api.dependencies import get_owner_id
+
+    client.app.dependency_overrides[get_owner_id] = lambda: "trusted-test-owner"
+    try:
+        response = client.post(
+            "/api/v1/threads",
+            json={
+                "content": "Owned by dependency",
+                "owner_id": "untrusted-request-owner",
+            },
+        )
+
+        assert response.status_code == 201
+        thread_id = response.json()["thread"]["id"]
+        assert client.get(f"/api/v1/threads/{thread_id}").status_code == 200
+        assert {row["id"] for row in client.get("/api/v1/threads").json()} == {
+            thread_id
+        }
+    finally:
+        client.app.dependency_overrides.pop(get_owner_id, None)
+
+    async def _assert_owner() -> None:
+        async with client.app.state.session_factory() as session:
+            thread = await session.get(Thread, uuid.UUID(thread_id))
+            assert thread is not None
+            assert thread.owner_id == "trusted-test-owner"
+
+    client.portal.call(_assert_owner)
+
+
+def test_sentence_trace_rating_hides_foreign_thread_trace(client) -> None:
+    class FakeEmbeddingClient:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0]]
+
+    client.app.state.embedding_client = FakeEmbeddingClient()
+    create_response = client.post(
+        "/api/v1/threads", json={"content": "What does this document say?"}
+    )
+    thread_id = create_response.json()["thread"]["id"]
+    message_id = create_response.json()["assistant_message"]["id"]
+    graph = _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
+
+    session_factory = client.app.state.session_factory
+
+    async def _change_owner() -> None:
+        async with session_factory() as session:
+            thread = await session.get(Thread, uuid.UUID(thread_id))
+            assert thread is not None
+            thread.owner_id = "another-owner"
+            await session.commit()
+
+    client.portal.call(_change_owner)
+
+    response = client.put(
+        f"/api/v1/sentence-traces/{graph['segment_id']}/rating",
+        json={"rating": "up"},
+    )
+    assert response.status_code == 404
+
+
 def test_put_sentence_trace_feedback_sets_rating_and_updates_erm(client) -> None:
     class FakeEmbeddingClient:
         async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
@@ -311,6 +519,145 @@ def test_put_sentence_trace_feedback_sets_rating_and_updates_erm(client) -> None
             assert score.penalty_score == 0.0
 
     client.portal.call(_assert_persisted)
+
+
+def test_sentence_trace_rating_updates_only_owned_existing_evidence(client) -> None:
+    class FakeEmbeddingClient:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            assert texts == ["Rate this answer"]
+            return [[1.0, 0.0]]
+
+    client.app.state.embedding_client = FakeEmbeddingClient()
+    created = client.post("/api/v1/threads", json={"content": "Rate this answer"})
+    thread_id = created.json()["thread"]["id"]
+    message_id = created.json()["assistant_message"]["id"]
+    graph = _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
+    foreign_id = uuid.uuid4()
+    missing_id = uuid.uuid4()
+    query_hash = hash_query_embedding([1.0, 0.0])
+
+    async def _seed_mixed_evidence_ids() -> None:
+        async with client.app.state.session_factory() as session:
+            segment = await session.get(Segment, uuid.UUID(graph["segment_id"]))
+            assert segment is not None
+            segment.evidence_ids = [
+                graph["evidence_id"],
+                str(foreign_id),
+            ]
+            source = Source(
+                owner_id="another-owner",
+                source_key=f"foreign-rating:{thread_id[-8:]}",
+                title="Foreign rating evidence",
+            )
+            document = Document(
+                source=source,
+                title="Foreign rating evidence",
+                slug=f"foreign-rating-{thread_id[-8:]}",
+                source_path=f"/foreign/rating-{thread_id[-8:]}.pdf",
+                content_hash=f"foreign-rating-doc-{thread_id[-8:]}",
+                page_count=1,
+            )
+            foreign_evidence = Evidence(
+                id=foreign_id,
+                document=document,
+                locator="foreign-rating-evidence",
+                content="Foreign rating evidence",
+                content_hash=f"foreign-rating-evidence-{thread_id[-8:]}",
+                context_header="Foreign rating context",
+                page=1,
+                chunk_index=0,
+                token_count=4,
+            )
+            embedding = ErmQueryEmbedding(
+                query_embedding_hash=query_hash,
+                embedding=[1.0, 0.0],
+            )
+            foreign_score = ErmScore(
+                query_embedding_hash=query_hash,
+                evidence_id=foreign_id,
+                boost_score=0.4,
+                penalty_score=0.2,
+            )
+            session.add_all(
+                [source, document, foreign_evidence, embedding, foreign_score]
+            )
+            await session.commit()
+
+    client.portal.call(_seed_mixed_evidence_ids)
+
+    response = client.put(
+        f"/api/v1/sentence-traces/{graph['segment_id']}/rating",
+        json={"rating": "up"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"trace_id": graph["segment_id"], "rating": "up"}
+
+    async def _assert_scores() -> None:
+        async with client.app.state.session_factory() as session:
+            owned_score = await session.get(
+                ErmScore,
+                {
+                    "query_embedding_hash": query_hash,
+                    "evidence_id": uuid.UUID(graph["evidence_id"]),
+                },
+            )
+            assert owned_score is not None
+            assert owned_score.boost_score == 1.0
+            assert owned_score.penalty_score == 0.0
+
+            foreign_score = await session.get(
+                ErmScore,
+                {"query_embedding_hash": query_hash, "evidence_id": foreign_id},
+            )
+            assert foreign_score is not None
+            assert foreign_score.boost_score == 0.4
+            assert foreign_score.penalty_score == 0.2
+
+    client.portal.call(_assert_scores)
+
+    async def _add_missing_evidence_id() -> None:
+        async with client.app.state.session_factory() as session:
+            segment = await session.get(Segment, uuid.UUID(graph["segment_id"]))
+            assert segment is not None
+            segment.evidence_ids.append(str(missing_id))
+            await session.commit()
+
+    client.portal.call(_add_missing_evidence_id)
+
+    missing_response = client.put(
+        f"/api/v1/sentence-traces/{graph['segment_id']}/rating",
+        json={"rating": "down"},
+    )
+    assert missing_response.status_code == 200
+
+    async def _assert_missing_evidence_is_ignored() -> None:
+        async with client.app.state.session_factory() as session:
+            owned_score = await session.get(
+                ErmScore,
+                {
+                    "query_embedding_hash": query_hash,
+                    "evidence_id": uuid.UUID(graph["evidence_id"]),
+                },
+            )
+            assert owned_score is not None
+            assert owned_score.boost_score == 0.0
+            assert owned_score.penalty_score == 1.0
+            assert (
+                await session.get(
+                    ErmScore,
+                    {"query_embedding_hash": query_hash, "evidence_id": missing_id},
+                )
+                is None
+            )
+            foreign_score = await session.get(
+                ErmScore,
+                {"query_embedding_hash": query_hash, "evidence_id": foreign_id},
+            )
+            assert foreign_score is not None
+            assert foreign_score.boost_score == 0.4
+            assert foreign_score.penalty_score == 0.2
+
+    client.portal.call(_assert_missing_evidence_is_ignored)
 
 
 def test_put_sentence_trace_feedback_overwrites_previous_rating(client) -> None:

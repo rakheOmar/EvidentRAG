@@ -157,9 +157,8 @@ async def test_build_answer_response_assembles_segments_evidence_and_erm_metadat
     assert result.reasoning_trace == [{"content": "step 1"}]
     assert len(result.segments) == 2
 
-    # A referenced evidence id with no matching row is kept in the segment's
-    # resolved list but never fetched into the evidence payload.
-    assert len(result.segments[0].evidence_ids) == 3
+    # Evidence references without an owned, hydrated row are not exposed.
+    assert result.segments[0].evidence_ids == [ev_one, ev_two]
     assert len(result.evidence) == 2
     evidence_ids_in_response = {str(ev.id) for ev in result.evidence}
     assert str(ev_one) in evidence_ids_in_response

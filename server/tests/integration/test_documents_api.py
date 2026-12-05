@@ -140,6 +140,64 @@ def test_document_upload_list_and_detail(client) -> None:
     assert detail.json()["id"] == document_id
 
 
+def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:
+    _configure_document_dependencies(client)
+
+    uploaded = _upload(client)
+    source_id = uploaded["source_id"]
+    foreign_document_id = UUID("00000000-0000-0000-0000-000000000001")
+
+    async def _create_foreign_document() -> str:
+        async with client.app.state.session_factory() as session:
+            source = await session.get(Source, UUID(str(source_id)))
+            assert source is not None
+            assert source.owner_id == "demo-owner"
+            foreign_source = Source(
+                owner_id="somebody-else",
+                source_key="foreign-source",
+                title="Foreign",
+            )
+            session.add(foreign_source)
+            session.add(
+                Document(
+                    id=foreign_document_id,
+                    source=foreign_source,
+                    title="Foreign",
+                    slug="foreign-document",
+                    source_path="foreign.pdf",
+                    content_hash="foreign-hash",
+                    page_count=0,
+                    status="failed",
+                )
+            )
+            await session.commit()
+            return foreign_source.source_key
+
+    foreign_source_key = client.portal.call(_create_foreign_document)
+
+    # Ownership is server-selected, never caller supplied.
+    listing = client.get("/api/v1/documents?owner_id=somebody-else")
+    assert listing.status_code == 200
+    assert listing.json()["total"] == 1
+    assert listing.json()["items"][0]["id"] == uploaded["id"]
+    assert client.get(f"/api/v1/documents/{foreign_document_id}").status_code == 404
+    assert (
+        client.post(f"/api/v1/documents/{foreign_document_id}/retries").status_code
+        == 404
+    )
+    assert client.delete(f"/api/v1/documents/{foreign_document_id}").status_code == 404
+    assert (
+        client.get(f"/api/v1/documents/{foreign_document_id}/assets/0.png").status_code
+        == 404
+    )
+    upload = client.post(
+        "/api/v1/documents",
+        data={"source_key": foreign_source_key},
+        files={"file": ("handbook.pdf", b"%PDF-1.7\ncontent", "application/pdf")},
+    )
+    assert upload.status_code == 404
+
+
 def test_document_retry_and_delete_tombstones_source(client) -> None:
     queue, _, qdrant_store = _configure_document_dependencies(client)
     uploaded = _upload(client)

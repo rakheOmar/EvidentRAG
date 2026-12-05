@@ -60,8 +60,14 @@ def test_source_and_document_version_lifecycle_schema() -> None:
     document_cols = {c.name: c for c in _table(Document).c}
 
     assert Source.__tablename__ == "sources"
-    assert source_cols["source_key"].unique
+    assert not source_cols["owner_id"].nullable
     assert not source_cols["source_key"].nullable
+    assert any(
+        isinstance(constraint, UniqueConstraint)
+        and constraint.name == "uq_sources_owner_source_key"
+        and {column.name for column in constraint.columns} == {"owner_id", "source_key"}
+        for constraint in _table(Source).constraints
+    )
     assert "deleted_at" in source_cols
     assert "canonical_document_id" in document_cols
     assert "warnings" in document_cols

@@ -5,11 +5,12 @@ from collections.abc import AsyncIterator
 from typing import Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import get_owner_id
 from app.api.schemas.threads import (
     AnswerResponse,
     EvidenceResponse,
@@ -27,18 +28,19 @@ from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
 from app.infrastructure.db.models import (
     Answer,
+    Document,
     Evidence,
     Message,
+    Source,
     Thread,
 )
 
 router = APIRouter(prefix="/api/v1/threads", tags=["threads"])
-_DEMO_OWNER_ID = "demo-owner"
 
 
-async def _owned_thread(session, thread_id: UUID) -> Thread:
+async def _owned_thread(session, thread_id: UUID, owner_id: str) -> Thread:
     thread = await session.scalar(
-        select(Thread).where(Thread.id == thread_id, Thread.owner_id == _DEMO_OWNER_ID)
+        select(Thread).where(Thread.id == thread_id, Thread.owner_id == owner_id)
     )
     if thread is None:
         raise HTTPException(
@@ -149,10 +151,16 @@ async def _build_answer_response(
             continue
 
     if referenced_ids:
+        thread_owner_id = await session.scalar(
+            select(Thread.owner_id).where(Thread.id == message.thread_id)
+        )
         evidence_rows = await session.scalars(
             select(Evidence)
             .options(selectinload(Evidence.document))
+            .join(Evidence.document)
+            .join(Document.source)
             .where(Evidence.id.in_(referenced_ids))
+            .where(Source.owner_id == thread_owner_id)
         )
         for evidence in evidence_rows:
             asset_key = (evidence.extra or {}).get("asset_key")
@@ -185,7 +193,11 @@ async def _build_answer_response(
             id=seg.id,
             segment_index=seg.segment_index,
             text=seg.text,
-            evidence_ids=segment_evidence_ids[seg.id],
+            evidence_ids=[
+                evidence_id
+                for evidence_id in segment_evidence_ids[seg.id]
+                if evidence_id in evidence_by_id
+            ],
             rating=cast(Literal["up", "down"] | None, seg.rating),
         )
         for seg in ordered_segments
@@ -205,12 +217,33 @@ async def _build_answer_response(
         }
         for ev in evidence_by_id.values()
     ]
+    reasoning_trace: list[dict[str, object]] = []
+    for item in answer.reasoning_trace or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "retrieval":
+            reasoning_trace.append(item)
+            continue
+        candidates = item.get("candidates")
+        if not isinstance(candidates, list):
+            continue
+        safe_candidates = []
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            try:
+                candidate_id = UUID(str(candidate["evidence_id"]))
+            except (KeyError, ValueError, TypeError):
+                continue
+            if candidate_id in evidence_by_id:
+                safe_candidates.append(candidate)
+        reasoning_trace.append({**item, "candidates": safe_candidates})
 
     return AnswerResponse(
         id=answer.id,
         message_id=answer.message_id,
         full_text=answer.full_text,
-        reasoning_trace=answer.reasoning_trace or [],
+        reasoning_trace=reasoning_trace,
         segments=segments,
         evidence=list(evidence_by_id.values()),
         content_parts=answer_content_parts(answer.full_text, evidence_dicts),
@@ -374,10 +407,12 @@ async def _create_turn(
 
 
 @router.post("", response_model=ThreadTurnResponse, status_code=status.HTTP_201_CREATED)
-async def create_thread(payload: ThreadCreate, request: Request) -> ThreadTurnResponse:
+async def create_thread(
+    payload: ThreadCreate, request: Request, owner_id: str = Depends(get_owner_id)
+) -> ThreadTurnResponse:
     async with request.app.state.session_factory() as session:
         thread = Thread(
-            owner_id=_DEMO_OWNER_ID,
+            owner_id=owner_id,
             title=await _generate_thread_title(request, payload.content),
             summary="",
         )
@@ -423,7 +458,10 @@ async def create_thread(payload: ThreadCreate, request: Request) -> ThreadTurnRe
 
 @router.get("", response_model=list[ThreadSummaryResponse])
 async def list_threads(
-    request: Request, limit: int = 100, offset: int = 0
+    request: Request,
+    limit: int = 100,
+    offset: int = 0,
+    owner_id: str = Depends(get_owner_id),
 ) -> list[ThreadSummaryResponse]:
     if not 1 <= limit <= 100 or offset < 0:
         raise HTTPException(
@@ -433,7 +471,7 @@ async def list_threads(
     async with request.app.state.session_factory() as session:
         result = await session.execute(
             select(Thread)
-            .where(Thread.owner_id == _DEMO_OWNER_ID)
+            .where(Thread.owner_id == owner_id)
             .order_by(Thread.updated_at.desc(), Thread.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -448,12 +486,14 @@ async def list_threads(
 
 
 @router.get("/{thread_id}", response_model=ThreadDetailResponse)
-async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
+async def get_thread(
+    thread_id: UUID, request: Request, owner_id: str = Depends(get_owner_id)
+) -> ThreadDetailResponse:
     async with request.app.state.session_factory() as session:
         thread = await session.scalar(
             select(Thread)
             .options(selectinload(Thread.messages))
-            .where(Thread.id == thread_id, Thread.owner_id == _DEMO_OWNER_ID)
+            .where(Thread.id == thread_id, Thread.owner_id == owner_id)
         )
         if thread is None:
             raise HTTPException(
@@ -495,10 +535,13 @@ async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
     status_code=status.HTTP_201_CREATED,
 )
 async def append_message(
-    thread_id: UUID, payload: MessageCreate, request: Request
+    thread_id: UUID,
+    payload: MessageCreate,
+    request: Request,
+    owner_id: str = Depends(get_owner_id),
 ) -> ThreadTurnResponse:
     async with request.app.state.session_factory() as session:
-        thread = await _owned_thread(session, thread_id)
+        thread = await _owned_thread(session, thread_id, owner_id)
         user_message, assistant_message = await _create_turn(
             session, thread=thread, content=payload.content
         )
@@ -539,10 +582,13 @@ async def append_message(
 
 @router.get("/{thread_id}/messages/{message_id}/events")
 async def get_message_events(
-    thread_id: UUID, message_id: UUID, request: Request
+    thread_id: UUID,
+    message_id: UUID,
+    request: Request,
+    owner_id: str = Depends(get_owner_id),
 ) -> StreamingResponse:
     async with request.app.state.session_factory() as session:
-        await _owned_thread(session, thread_id)
+        await _owned_thread(session, thread_id, owner_id)
         message = await session.scalar(
             select(Message).where(
                 Message.id == message_id, Message.thread_id == thread_id

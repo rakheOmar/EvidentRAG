@@ -159,6 +159,7 @@ async def seed_demo_data(
                     document_id = uuid.uuid4()
                     source = Source(
                         id=uuid.uuid4(),
+                        owner_id="demo-owner",
                         source_key=f"seed:{document_data['slug']}",
                         title=document_data["title"],
                     )
@@ -221,6 +222,7 @@ async def seed_demo_data(
                                 "document_title": document.title,
                                 "document_slug": document.slug,
                                 "source_id": str(document.source_id),
+                                "owner_id": source.owner_id,
                                 "eligible": True,
                                 "locator": evidence.locator,
                                 "page": evidence.page,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from collections.abc import Awaitable, Callable
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.models import (
@@ -10,8 +11,11 @@ from qdrant_client.http.models import (
     Filter,
     Fusion,
     FusionQuery,
+    HasIdCondition,
+    IsEmptyCondition,
     MatchValue,
     Modifier,
+    PayloadField,
     PayloadSchemaType,
     Prefetch,
     SparseVector,
@@ -91,6 +95,7 @@ class QdrantStore:
             ("eligible", PayloadSchemaType.BOOL),
             ("document_id", PayloadSchemaType.KEYWORD),
             ("source_id", PayloadSchemaType.KEYWORD),
+            ("owner_id", PayloadSchemaType.KEYWORD),
         ):
             try:
                 await self._client.create_payload_index(
@@ -118,6 +123,107 @@ class QdrantStore:
             points=points,
             wait=True,
         )
+
+    async def backfill_missing_owners(
+        self,
+        resolve_owners: Callable[[list[str]], Awaitable[dict[str, str]]],
+        *,
+        batch_size: int = 256,
+    ) -> int:
+        """Submit owner updates for legacy points, refusing malformed existing values.
+
+        The collection-wide audit is paginated. Qdrant cannot express a conditional
+        selector for every malformed payload type, so malformed values require manual
+        remediation rather than an unsafe overwrite. The caller must quiesce writers
+        to the collection for the audit and update passes: IsEmpty also selects empty
+        arrays, so a malformed value written after the audit could otherwise be
+        overwritten.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+
+        offset = None
+        malformed: list[str] = []
+        malformed_count = 0
+        while True:
+            points, next_offset = await self._client.scroll(
+                self._collection,
+                limit=batch_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in points:
+                payload = point.payload or {}
+                owner_id = payload.get("owner_id")
+                if (
+                    "owner_id" in payload
+                    and owner_id is not None
+                    and (not isinstance(owner_id, str) or not owner_id.strip())
+                ):
+                    malformed_count += 1
+                    if len(malformed) < 20:
+                        malformed.append(str(point.id))
+            if next_offset is None:
+                break
+            offset = next_offset
+        if malformed:
+            raise RuntimeError(
+                "malformed owner_id payloads require manual remediation; "
+                f"found {malformed_count} point(s), sample IDs: {', '.join(malformed)}"
+            )
+
+        missing_owner = IsEmptyCondition(is_empty=PayloadField(key="owner_id"))
+        offset = None
+        submitted = 0
+        while True:
+            points, next_offset = await self._client.scroll(
+                self._collection,
+                scroll_filter=Filter(must=[missing_owner]),
+                limit=batch_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not points:
+                break
+
+            point_ids = [str(point.id) for point in points]
+            owners = await resolve_owners(point_ids)
+            unresolved = [
+                point_id
+                for point_id in point_ids
+                if point_id not in owners
+                or not isinstance(owners[point_id], str)
+                or not owners[point_id].strip()
+            ]
+            unexpected = [point_id for point_id in owners if point_id not in point_ids]
+            if unresolved or unexpected:
+                failed_ids = unresolved or unexpected
+                raise RuntimeError(
+                    "could not resolve ownership for "
+                    f"{len(failed_ids)} missing-owner Qdrant point(s); "
+                    f"sample IDs: {', '.join(failed_ids[:20])}"
+                )
+
+            # Recheck emptiness when writing so a concurrently written non-empty
+            # owner is preserved. Writers still need to be quiesced: IsEmpty also
+            # selects empty arrays, which could represent a malformed concurrent write.
+            for point_id, owner_id in owners.items():
+                await self._client.set_payload(
+                    self._collection,
+                    payload={"owner_id": owner_id},
+                    points=Filter(
+                        must=[missing_owner, HasIdCondition(has_id=[point_id])],
+                    ),
+                    wait=True,
+                )
+                submitted += 1
+
+            if next_offset is None:
+                break
+            offset = next_offset
+        return submitted
 
     async def set_document_eligibility(self, document_id: str, eligible: bool) -> None:
         await self._client.set_payload(
@@ -160,6 +266,7 @@ class QdrantStore:
     async def hybrid_search(
         self,
         *,
+        owner_id: str,
         query_text: str,
         dense_vector: list[float],
         dense_limit: int = 20,
@@ -174,21 +281,33 @@ class QdrantStore:
         }
 
         with traced_operation("qdrant.hybrid_search", **operation_context) as operation:
+            owner_filter = FieldCondition(
+                key="owner_id", match=MatchValue(value=owner_id)
+            )
             response = await self._client.query_points(
                 self._collection,
                 prefetch=[
-                    Prefetch(query=dense_vector, using="dense", limit=dense_limit),
+                    Prefetch(
+                        query=dense_vector,
+                        using="dense",
+                        limit=dense_limit,
+                        filter=Filter(must=[owner_filter]),
+                    ),
                     Prefetch(
                         query=self._text_to_sparse_vector(query_text),
                         using="sparse",
                         limit=sparse_limit,
+                        filter=Filter(must=[owner_filter]),
                     ),
                 ],
                 query=FusionQuery(fusion=Fusion.RRF),
                 limit=fused_limit,
                 with_payload=True,
                 query_filter=Filter(
-                    must=[FieldCondition(key="eligible", match=MatchValue(value=True))]
+                    must=[
+                        FieldCondition(key="eligible", match=MatchValue(value=True)),
+                        owner_filter,
+                    ]
                 ),
             )
             operation["result_count"] = len(response.points)
