@@ -237,7 +237,7 @@ class _FragileAssistantMessage:
 
 
 def _make_thread_messages() -> tuple[Thread, Message, Message]:
-    thread = Thread(title="What is BERT", summary="")
+    thread = Thread(owner_id="demo-owner", title="What is BERT", summary="")
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -491,7 +491,11 @@ async def test_query_pipeline_run_marks_running_then_completed_and_publishes_eve
 async def test_query_pipeline_answers_conversation_route_from_thread_memory() -> None:
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
-    thread = Thread(title="What is BERT", summary="Earlier the user asked about BERT.")
+    thread = Thread(
+        owner_id="demo-owner",
+        title="What is BERT",
+        summary="Earlier the user asked about BERT.",
+    )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -618,7 +622,9 @@ async def test_query_pipeline_routes_on_raw_query_despite_rewrite() -> None:
     )
 
     thread = Thread(
-        title="BERT", summary="User has been asking about BERT pre-training."
+        owner_id="demo-owner",
+        title="BERT",
+        summary="User has been asking about BERT pre-training.",
     )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)

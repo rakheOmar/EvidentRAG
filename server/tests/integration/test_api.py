@@ -15,6 +15,7 @@ from app.infrastructure.db.models import (
     Message,
     Segment,
     Source,
+    Thread,
 )
 
 pytestmark = pytest.mark.integration
@@ -379,3 +380,64 @@ def test_get_thread_returns_not_found_for_missing_thread(client) -> None:
     response = client.get("/api/v1/threads/00000000-0000-0000-0000-000000000000")
 
     assert response.status_code == 404
+
+
+def test_thread_api_is_scoped_to_demo_owner_and_ignores_owner_input(client) -> None:
+    class FakeJobQueue:
+        async def enqueue_job(self, *args) -> None:
+            return None
+
+    client.app.state.job_queue = FakeJobQueue()
+    created = client.post(
+        "/api/v1/threads",
+        json={"content": "My thread", "owner_id": "attacker"},
+    )
+    assert created.status_code == 201
+    own_thread_id = created.json()["thread"]["id"]
+
+    foreign_id = uuid.uuid4()
+
+    async def _create_foreign_thread() -> None:
+        async with client.app.state.session_factory() as session:
+            session.add(
+                Thread(
+                    id=foreign_id,
+                    owner_id="another-owner",
+                    title="Foreign",
+                    summary="",
+                )
+            )
+            await session.commit()
+
+    client.portal.call(_create_foreign_thread)
+
+    async def _assert_created_owner() -> None:
+        async with client.app.state.session_factory() as session:
+            thread = await session.get(Thread, uuid.UUID(own_thread_id))
+            assert thread is not None
+            assert thread.owner_id == "demo-owner"
+
+    client.portal.call(_assert_created_owner)
+    listed = client.get("/api/v1/threads")
+    assert listed.status_code == 200
+    assert {item["id"] for item in listed.json()} == {own_thread_id}
+    assert client.get(f"/api/v1/threads/{foreign_id}").status_code == 404
+    assert (
+        client.post(
+            f"/api/v1/threads/{foreign_id}/messages",
+            json={"content": "Append"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/v1/threads/{foreign_id}/messages/{uuid.uuid4()}/events"
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/v1/threads/{own_thread_id}/messages/{uuid.uuid4()}/events"
+        ).status_code
+        == 404
+    )

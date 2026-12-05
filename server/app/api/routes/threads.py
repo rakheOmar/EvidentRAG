@@ -33,6 +33,20 @@ from app.infrastructure.db.models import (
 )
 
 router = APIRouter(prefix="/api/v1/threads", tags=["threads"])
+_DEMO_OWNER_ID = "demo-owner"
+
+
+async def _owned_thread(session, thread_id: UUID) -> Thread:
+    thread = await session.scalar(
+        select(Thread).where(Thread.id == thread_id, Thread.owner_id == _DEMO_OWNER_ID)
+    )
+    if thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"message": "Thread not found"},
+        )
+    return thread
+
 
 _MARKDOWN_LINK_PATTERN = re.compile(r"!?\[([^\]]+)\]\([^)]+\)")
 _MARKDOWN_PREFIX_PATTERN = re.compile(
@@ -363,6 +377,7 @@ async def _create_turn(
 async def create_thread(payload: ThreadCreate, request: Request) -> ThreadTurnResponse:
     async with request.app.state.session_factory() as session:
         thread = Thread(
+            owner_id=_DEMO_OWNER_ID,
             title=await _generate_thread_title(request, payload.content),
             summary="",
         )
@@ -418,6 +433,7 @@ async def list_threads(
     async with request.app.state.session_factory() as session:
         result = await session.execute(
             select(Thread)
+            .where(Thread.owner_id == _DEMO_OWNER_ID)
             .order_by(Thread.updated_at.desc(), Thread.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -437,7 +453,7 @@ async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
         thread = await session.scalar(
             select(Thread)
             .options(selectinload(Thread.messages))
-            .where(Thread.id == thread_id)
+            .where(Thread.id == thread_id, Thread.owner_id == _DEMO_OWNER_ID)
         )
         if thread is None:
             raise HTTPException(
@@ -482,12 +498,7 @@ async def append_message(
     thread_id: UUID, payload: MessageCreate, request: Request
 ) -> ThreadTurnResponse:
     async with request.app.state.session_factory() as session:
-        thread = await session.get(Thread, thread_id)
-        if thread is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"message": "Thread not found"},
-            )
+        thread = await _owned_thread(session, thread_id)
         user_message, assistant_message = await _create_turn(
             session, thread=thread, content=payload.content
         )
@@ -530,6 +541,18 @@ async def append_message(
 async def get_message_events(
     thread_id: UUID, message_id: UUID, request: Request
 ) -> StreamingResponse:
+    async with request.app.state.session_factory() as session:
+        await _owned_thread(session, thread_id)
+        message = await session.scalar(
+            select(Message).where(
+                Message.id == message_id, Message.thread_id == thread_id
+            )
+        )
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"message": "Message not found"},
+            )
     enrich_wide_event(
         action="thread.message.events",
         thread={"id": str(thread_id), "message_id": str(message_id)},
