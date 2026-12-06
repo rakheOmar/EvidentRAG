@@ -6,32 +6,25 @@ import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import cast
+from typing import Literal, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
 from app.application.query_pipeline.answer_generation import AnswerGenerator
-from app.application.query_pipeline.content_parts import (
-    answer_content_parts,
-    reasoning_part,
-)
+from app.application.query_pipeline.content_parts import reasoning_part
 from app.application.query_pipeline.conversation_context import ConversationMemory
 from app.application.query_pipeline.errors import (
     AnswerGenerationError,
     NonRetryablePipelineError,
     NoRelevantEvidenceError,
 )
-from app.application.query_pipeline.retrieval import (
-    EvidenceRetriever,
-    FusedRerankOutcome,
-    candidate_rows,
-)
+from app.application.query_pipeline.presentation import build_done_sse_payload
+from app.application.query_pipeline.retrieval import EvidenceRetriever, load_evidence
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import record_degradation
 from app.infrastructure.db.models import (
-    Evidence,
     Message,
     MessageEvidenceCandidate,
     Thread,
@@ -244,26 +237,16 @@ class QueryPipeline:
                         reasoning_trace,
                         owner_id=thread.owner_id,
                     )
-                elif route == "comparison":
-                    done_payload = await self._run_comparison_route(
+                elif route in ("comparison", "aggregation"):
+                    done_payload = await self._run_multi_query_route(
                         session,
                         assistant_message,
                         effective_query_text,
                         context_prefix,
                         sub_queries,
-                        wide_event,
-                        reasoning_trace,
-                        owner_id=thread.owner_id,
-                    )
-                elif route == "aggregation":
-                    done_payload = await self._run_aggregation_route(
-                        session,
-                        assistant_message,
-                        effective_query_text,
-                        context_prefix,
-                        sub_queries,
-                        wide_event,
-                        reasoning_trace,
+                        route=cast(Literal["comparison", "aggregation"], route),
+                        wide_event=wide_event,
+                        reasoning_trace=reasoning_trace,
                         owner_id=thread.owner_id,
                     )
                 elif route == "conversation":
@@ -307,13 +290,12 @@ class QueryPipeline:
                 await self._publish(
                     assistant_message_id,
                     "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": [],
-                        "error": True,
-                        "error_message": CLIENT_ERROR_MESSAGE,
-                    },
+                    build_done_sse_payload(
+                        thread_id=thread_id_str,
+                        message_id=assistant_message_id_str,
+                        error=True,
+                        error_message=CLIENT_ERROR_MESSAGE,
+                    ),
                 )
                 wide_event["outcome"] = "error"
                 wide_event["error_type"] = type(exc).__name__
@@ -331,43 +313,21 @@ class QueryPipeline:
             )
             await session.commit()
 
+            await self._publish(
+                assistant_message_id,
+                "done",
+                build_done_sse_payload(
+                    thread_id=thread_id_str,
+                    message_id=assistant_message_id_str,
+                    answer=done_payload,
+                ),
+            )
             if done_payload:
-                cp = answer_content_parts(
-                    cast(str, done_payload["full_text"]),
-                    cast(list[dict[str, object]], done_payload["evidence"]),
-                )
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": cp,
-                        "reasoning_trace": done_payload["reasoning_trace"],
-                        "segments": done_payload["segments"],
-                        "evidence": done_payload["evidence"],
-                        "context_usage": done_payload["context_usage"],
-                        "full_text": done_payload["full_text"],
-                        "id": done_payload["id"],
-                        "error": False,
-                    },
-                )
                 await self._conversation.update_summary(
                     session,
                     thread,
                     user_message.content_text,
                     cast(str, done_payload["full_text"]),
-                )
-            else:
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": [],
-                        "error": False,
-                    },
                 )
 
     async def _mark_message_failed(
@@ -404,7 +364,8 @@ class QueryPipeline:
         context_prefix: str | None = None,
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
-        owner_id: str | None = None,
+        *,
+        owner_id: str,
     ) -> dict[str, object] | None:
         await self._publish(
             message.id,
@@ -413,81 +374,37 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, "Routing Query via Simple Route...")
 
-        if not self._retriever.can_retrieve or owner_id is None:
+        if not self._retriever.can_retrieve:
             return None
 
-        search_results, dense_vector = await self._retriever.search(
-            query_text, owner_id=owner_id
-        )
-        if isinstance(search_results, dict):
-            search_results = {
-                stage: await self._retriever.filter_retrievable_points(
-                    session, points, owner_id=owner_id
-                )
-                for stage, points in search_results.items()
-            }
-        else:
-            search_results = await self._retriever.filter_retrievable_points(
-                session, search_results, owner_id=owner_id
-            )
         await self._publish(
             message.id,
             "content_parts",
             {"parts": [reasoning_part("Retrieving Evidence from Qdrant...")]},
         )
         self._trace_step(reasoning_trace, "Retrieving Evidence from Qdrant...")
-        await self._stage_candidates(session, message, search_results)
 
-        fused_points = (
-            search_results.get("fused", [])
-            if isinstance(search_results, dict)
-            else search_results
-        )
-        if wide_event is not None:
-            wide_event["retrieval_count"] = len(fused_points)
-
-        trace_evidence_ids: list[uuid.UUID] = []
-        for point in fused_points[:5]:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            trace_evidence_ids.append(uuid.UUID(str(raw_eid)))
-        if trace_evidence_ids and reasoning_trace is not None:
-            trace_rows = (
-                await session.scalars(
-                    select(Evidence)
-                    .where(Evidence.id.in_(trace_evidence_ids))
-                    .options(selectinload(Evidence.document))
+        async def _on_fused(fused_candidates: list[dict[str, object]]) -> None:
+            if fused_candidates and reasoning_trace is not None:
+                self._trace_retrieval(
+                    reasoning_trace,
+                    f"Retrieved {len(fused_candidates)} candidates",
+                    fused_candidates,
                 )
-            ).all()
-            trace_by_id = {row.id: row for row in trace_rows}
-            trace_candidates = [
-                candidate
-                for evidence_id in trace_evidence_ids
-                if evidence_id in trace_by_id
-                for candidate in candidate_rows(trace_by_id, [evidence_id])
-            ]
-            self._trace_retrieval(
-                reasoning_trace,
-                f"Retrieved {len(trace_candidates)} candidates",
-                trace_candidates,
+            await self._publish(
+                message.id,
+                "content_parts",
+                {
+                    "parts": [
+                        reasoning_part("Fusing dense + sparse candidates via RRF...")
+                    ]
+                },
+            )
+            self._trace_step(
+                reasoning_trace, "Fusing dense + sparse candidates via RRF..."
             )
 
-        await self._publish(
-            message.id,
-            "content_parts",
-            {"parts": [reasoning_part("Fusing dense + sparse candidates via RRF...")]},
-        )
-        self._trace_step(reasoning_trace, "Fusing dense + sparse candidates via RRF...")
-
-        selected_evidence_ids: list[uuid.UUID] = []
-        for point in fused_points:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            selected_evidence_ids.append(uuid.UUID(str(raw_eid)))
-        evidence_metadata: dict[uuid.UUID, dict[str, object]] = {}
-        if self._retriever.rerank_client is not None and fused_points:
+        async def _on_rerank() -> None:
             await self._publish(
                 message.id,
                 "content_parts",
@@ -500,13 +417,34 @@ class QueryPipeline:
             self._trace_step(
                 reasoning_trace, "Reranking top-20 candidates via Cohere..."
             )
-            outcome = await self._rerank_fused_candidates(
-                session, message, query_text, dense_vector, fused_points
-            )
-            selected_evidence_ids = outcome["evidence_ids"]
-            evidence_metadata = outcome["metadata"]
 
+        outcome = await self._retriever.retrieve(
+            session,
+            query_text,
+            owner_id=owner_id,
+            include_staging=True,
+            on_fused=_on_fused,
+            on_rerank=_on_rerank,
+        )
+
+        for record in outcome.get("staged_records", []):
+            session.add(
+                MessageEvidenceCandidate(
+                    message_id=message.id,
+                    stage=record["stage"],
+                    evidence_id=record["evidence_id"],
+                    rank=record["rank"],
+                    score=record["score"],
+                    extra=record["extra"],
+                )
+            )
+
+        selected_evidence_ids = outcome["evidence_ids"]
+        evidence_metadata = outcome["metadata"]
         if wide_event is not None:
+            wide_event["retrieval_count"] = outcome.get(
+                "retrieval_count", len(selected_evidence_ids)
+            )
             wide_event["rerank_count"] = len(selected_evidence_ids)
 
         if self._llm_client is not None and selected_evidence_ids:
@@ -558,7 +496,8 @@ class QueryPipeline:
         sub_queries: list[str],
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
-        owner_id: str | None = None,
+        *,
+        owner_id: str,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
@@ -580,8 +519,6 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, step_text)
 
-            if owner_id is None:
-                return None
             retrieval = await self._retriever.retrieve(
                 session, sub_query, owner_id=owner_id
             )
@@ -596,11 +533,14 @@ class QueryPipeline:
 
             intermediate = ""
             if evidence_ids and self._llm_client is not None:
-                evidence_contents: list[str] = []
-                for eid in evidence_ids:
-                    evidence = await session.get(Evidence, eid)
-                    if evidence is not None:
-                        evidence_contents.append(evidence.content)
+                evidence_by_id = await load_evidence(
+                    session, evidence_ids, owner_id=owner_id
+                )
+                evidence_contents = [
+                    evidence_by_id[eid].content
+                    for eid in evidence_ids
+                    if eid in evidence_by_id
+                ]
                 context = context_prefix + "\n\n" if context_prefix else ""
                 if intermediate_answers:
                     context += (
@@ -672,24 +612,38 @@ class QueryPipeline:
 
         return None
 
-    async def _run_comparison_route(
+    async def _run_multi_query_route(
         self,
         session,
         message: Message,
         query_text: str,
         context_prefix: str | None,
         sub_queries: list[str],
+        *,
+        route: Literal["comparison", "aggregation"],
+        owner_id: str,
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
-        owner_id: str | None = None,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
         sub_queries = sub_queries[:MAX_SUB_QUERIES]
 
-        step_text = (
-            f"Comparison: Retrieving evidence for {len(sub_queries)} entities..."
-        )
+        if route == "comparison":
+            step_text = (
+                f"Comparison: Retrieving evidence for {len(sub_queries)} entities..."
+            )
+            wide_event_key = "comparison_entities"
+            system_prompt = COMPARISON_SYSTEM_PROMPT
+            rerank_query: str | None = query_text
+        else:
+            step_text = (
+                f"Aggregation: Retrieving across {len(sub_queries)} reformulations..."
+            )
+            wide_event_key = "aggregation_reformulations"
+            system_prompt = AGGREGATION_SYSTEM_PROMPT
+            rerank_query = None
+
         await self._publish(
             message.id,
             "content_parts",
@@ -697,12 +651,10 @@ class QueryPipeline:
         )
         self._trace_step(reasoning_trace, step_text)
 
-        if owner_id is None:
-            return None
         tasks = [
             self._retrieve_evidence_isolated(
                 sq,
-                rerank_query=query_text,
+                rerank_query=rerank_query,
                 top_n=20,
                 rerank=False,
                 owner_id=owner_id,
@@ -734,7 +686,11 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, "Ranking merged evidence...")
             reranked = await self._retriever.rerank_evidence_ids(
-                session, query_text, all_evidence_ids, top_n=10
+                session,
+                query_text,
+                all_evidence_ids,
+                top_n=10,
+                owner_id=owner_id,
             )
             all_evidence_ids = reranked["evidence_ids"]
             merged_candidates = reranked["candidates"]
@@ -744,7 +700,7 @@ class QueryPipeline:
             )
 
         if wide_event is not None:
-            wide_event["comparison_entities"] = len(sub_queries)
+            wide_event[wide_event_key] = len(sub_queries)
             wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
 
         if self._llm_client is not None and all_evidence_ids:
@@ -753,92 +709,7 @@ class QueryPipeline:
                 message,
                 query_text,
                 all_evidence_ids,
-                COMPARISON_SYSTEM_PROMPT,
-                context_prefix=context_prefix,
-                evidence_metadata=evidence_metadata_by_id,
-                reasoning_trace=reasoning_trace,
-            )
-
-        return None
-
-    async def _run_aggregation_route(
-        self,
-        session,
-        message: Message,
-        query_text: str,
-        context_prefix: str | None,
-        sub_queries: list[str],
-        wide_event: dict[str, object] | None = None,
-        reasoning_trace: list[dict[str, object]] | None = None,
-        owner_id: str | None = None,
-    ) -> dict[str, object] | None:
-        if not sub_queries:
-            sub_queries = [query_text]
-        sub_queries = sub_queries[:MAX_SUB_QUERIES]
-
-        step_text = (
-            f"Aggregation: Retrieving across {len(sub_queries)} reformulations..."
-        )
-        await self._publish(
-            message.id,
-            "content_parts",
-            {"parts": [reasoning_part(step_text)]},
-        )
-        self._trace_step(reasoning_trace, step_text)
-
-        if owner_id is None:
-            return None
-        tasks = [
-            self._retrieve_evidence_isolated(
-                sq, top_n=20, rerank=False, owner_id=owner_id
-            )
-            for sq in sub_queries
-        ]
-        results = await asyncio.gather(*tasks)
-
-        seen: set[uuid.UUID] = set()
-        all_evidence_ids: list[uuid.UUID] = []
-        evidence_metadata_by_id: dict[uuid.UUID, dict[str, object]] = {}
-        for sq, (ev_ids, cands, metadata) in zip(sub_queries, results, strict=True):
-            self._trace_retrieval(
-                reasoning_trace,
-                f"Retrieved candidates for '{sq}'",
-                cands,
-            )
-            evidence_metadata_by_id.update(metadata)
-            for eid in ev_ids:
-                if eid not in seen:
-                    seen.add(eid)
-                    all_evidence_ids.append(eid)
-
-        if self._retriever.rerank_client is not None and all_evidence_ids:
-            await self._publish(
-                message.id,
-                "content_parts",
-                {"parts": [reasoning_part("Ranking merged evidence...")]},
-            )
-            self._trace_step(reasoning_trace, "Ranking merged evidence...")
-            reranked = await self._retriever.rerank_evidence_ids(
-                session, query_text, all_evidence_ids, top_n=10
-            )
-            all_evidence_ids = reranked["evidence_ids"]
-            merged_candidates = reranked["candidates"]
-            evidence_metadata_by_id = reranked["metadata"]
-            self._trace_retrieval(
-                reasoning_trace, "Reranked merged candidates", merged_candidates
-            )
-
-        if wide_event is not None:
-            wide_event["aggregation_reformulations"] = len(sub_queries)
-            wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
-
-        if self._llm_client is not None and all_evidence_ids:
-            return await self._answer_generator.generate_and_persist(
-                session,
-                message,
-                query_text,
-                all_evidence_ids,
-                AGGREGATION_SYSTEM_PROMPT,
+                system_prompt,
                 context_prefix=context_prefix,
                 evidence_metadata=evidence_metadata_by_id,
                 reasoning_trace=reasoning_trace,
@@ -889,57 +760,6 @@ class QueryPipeline:
             CONVERSATION_SYSTEM_PROMPT,
             reasoning_trace=reasoning_trace,
         )
-
-    async def _stage_candidates(
-        self, session, message: Message, search_results
-    ) -> None:
-        if isinstance(search_results, dict):
-            stages = search_results.items()
-        else:
-            stages = (("fused", search_results),)
-
-        for stage, points in stages:
-            for rank, point in enumerate(points):
-                raw_eid = (point.payload or {}).get("evidence_id")
-                if raw_eid is None:
-                    continue
-                session.add(
-                    MessageEvidenceCandidate(
-                        message_id=message.id,
-                        stage=stage,
-                        evidence_id=uuid.UUID(str(raw_eid)),
-                        rank=rank,
-                        score=point.score,
-                    )
-                )
-
-    async def _rerank_fused_candidates(
-        self,
-        session,
-        message: Message,
-        query_text: str,
-        query_embedding: list[float],
-        fused_points,
-    ) -> FusedRerankOutcome:
-        outcome = await self._retriever.rerank_fused(
-            session,
-            query_text=query_text,
-            query_embedding=query_embedding,
-            fused_points=fused_points,
-        )
-        for stage in ("reranked", "selected"):
-            for rank, item in enumerate(outcome["ranked"]):
-                session.add(
-                    MessageEvidenceCandidate(
-                        message_id=message.id,
-                        stage=stage,
-                        evidence_id=item["evidence_id"],
-                        rank=rank,
-                        score=item["score"],
-                        extra=item["metadata"] or {},
-                    )
-                )
-        return outcome
 
     def _trace_step(
         self,

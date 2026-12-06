@@ -2,19 +2,23 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import cast
-from uuid import UUID, uuid4
+from typing import Any, cast
+from uuid import uuid4
 
 import pytest
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql import ClauseElement
 
 from app.infrastructure.db.models import OutboxEvent
 from app.infrastructure.db.outbox import (
+    MAX_FAILED_OUTBOX_LIMIT,
+    MAX_STORED_ERROR_LENGTH,
     DefinitivePublishError,
     FailedOutboxEvent,
+    _retry_delay,
     dispatch_outbox_batch,
     enqueue_outbox_event,
-    find_failed_outbox_event,
     list_failed_outbox_events,
     sanitize_outbox_error,
 )
@@ -45,7 +49,7 @@ async def test_enqueue_outbox_event_adds_stable_dispatch_intent() -> None:
 
     assert session.added == [event]
     assert isinstance(event, OutboxEvent)
-    assert event.id == UUID(str(event_id))
+    assert event.id == event_id
     assert event.aggregate_type == "message"
     assert event.aggregate_id == aggregate_id
     assert event.event_type == "query.submitted"
@@ -74,12 +78,10 @@ class Result:
 class LookupSession:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
-        self.statements: list[str] = []
-        self.parameters: list[dict | None] = []
 
-    async def execute(self, statement: object, params: dict | None = None) -> Result:
-        self.statements.append(str(statement))
-        self.parameters.append(params)
+    async def execute(
+        self, statement: ClauseElement, params: dict[str, Any] | None = None
+    ) -> Result:
         return Result(self.rows)
 
 
@@ -104,7 +106,7 @@ class LookupSession:
     ],
 )
 def test_sanitize_outbox_error_strips_credentials(
-    raw: str | None, expected: str
+    raw: str | None, expected: str | None
 ) -> None:
     assert sanitize_outbox_error(raw) == expected
 
@@ -136,57 +138,32 @@ async def test_list_failed_outbox_events_never_returns_raw_diagnostics() -> None
             last_error="[redacted]=[redacted]",
         )
     ]
-    assert "LIMIT :limit" in session.statements[0]
 
 
 @pytest.mark.asyncio
-async def test_find_failed_outbox_event_looks_up_by_id_and_sanitizes() -> None:
-    event_id = uuid4()
-    failed_at = datetime(2020, 1, 1, tzinfo=UTC)
-    session = LookupSession(
-        [
-            {
-                "id": event_id,
-                "event_type": "query.submitted",
-                "failed_at": failed_at,
-                "retry_count": 1,
-                "last_error": "credential-secret",
-            }
-        ]
-    )
-
-    event = await find_failed_outbox_event(
-        cast(AsyncSession, session), event_id=event_id
-    )
-
-    assert event is not None
-    assert event.event_id == event_id
-    assert event.last_error == "[redacted]-[redacted]"
-    assert "id = :event_id" in session.statements[0]
-    assert session.parameters[0] == {"event_id": event_id}
-
-
-@pytest.mark.asyncio
-async def test_find_failed_outbox_event_returns_none_when_absent() -> None:
+async def test_list_failed_outbox_events_enforces_shared_max_limit() -> None:
     session = LookupSession([])
 
-    assert (
-        await find_failed_outbox_event(cast(AsyncSession, session), event_id=uuid4())
-        is None
-    )
+    with pytest.raises(ValueError, match=str(MAX_FAILED_OUTBOX_LIMIT)):
+        await list_failed_outbox_events(
+            cast(AsyncSession, session), limit=MAX_FAILED_OUTBOX_LIMIT + 1
+        )
 
 
 class DispatchSession:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.statements: list[str] = []
-        self.parameters: list[dict | None] = []
+        self.parameters: list[dict[str, Any]] = []
         self.commits = 0
 
-    async def execute(self, statement: object, params: dict | None = None) -> Result:
-        sql = str(statement)
+    async def execute(
+        self, statement: ClauseElement, params: dict[str, Any] | None = None
+    ) -> Result:
+        compiled = statement.compile(dialect=postgresql.dialect())
+        sql = compiled.string
         self.statements.append(sql)
-        self.parameters.append(params)
+        self.parameters.append(dict(compiled.params or {}) | (params or {}))
         if "FOR UPDATE SKIP LOCKED" in sql:
             return Result(self.rows)
         return Result()
@@ -218,44 +195,6 @@ class Publisher:
 
 
 @pytest.mark.asyncio
-async def test_dispatch_confirms_before_marking_delivered_and_preserves_trace() -> None:
-    event_id = uuid4()
-    payload = {"traceparent": "00-trace-span-01", "message_id": "m-1"}
-    claim = DispatchSession(
-        [
-            {
-                "id": event_id,
-                "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
-                "payload": payload,
-                "attempts": 1,
-                "retry_count": 0,
-                "lease_token": uuid4(),
-            }
-        ]
-    )
-    completion = DispatchSession([])
-    sessions = iter((claim, completion))
-    publisher = Publisher()
-
-    count = await dispatch_outbox_batch(
-        cast(async_sessionmaker, lambda: SessionContext(next(sessions))),
-        publisher,
-        batch_size=1,
-    )
-
-    assert count == 1
-    assert publisher.published == [(str(event_id), "query.submitted", payload)]
-    assert claim.commits == 1
-    assert completion.commits == 1
-    assert "FOR UPDATE SKIP LOCKED" in claim.statements[0]
-    assert "LIMIT 1" in claim.statements[0]
-    assert "attempts = attempts + 1" not in claim.statements[0]
-    assert "dispatched_at" in completion.statements[0]
-
-
-@pytest.mark.asyncio
 async def test_dispatch_records_bounded_retry_diagnostic_after_publish_error() -> None:
     event_id = uuid4()
     claim = DispatchSession(
@@ -263,8 +202,6 @@ async def test_dispatch_records_bounded_retry_diagnostic_after_publish_error() -
             {
                 "id": event_id,
                 "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
                 "payload": {"traceparent": "trace"},
                 "attempts": 1,
                 "retry_count": 3,
@@ -280,7 +217,7 @@ async def test_dispatch_records_bounded_retry_diagnostic_after_publish_error() -
             async_sessionmaker,
             lambda: SessionContext(next(sessions, DispatchSession([]))),
         ),
-        Publisher(DefinitivePublishError("broker rejected message")),
+        Publisher(DefinitivePublishError("broker rejected message " + "x" * 2500)),
         batch_size=1,
         base_backoff_seconds=4.0,
         max_backoff_seconds=30.0,
@@ -289,85 +226,65 @@ async def test_dispatch_records_bounded_retry_diagnostic_after_publish_error() -
     assert count == 0
     assert claim.commits == 1
     assert failure_update.commits == 1
-    assert "last_error" in failure_update.statements[0]
-    assert "available_at" in failure_update.statements[0]
-    assert "CASE WHEN :definitive THEN 1 ELSE 0 END" in failure_update.statements[0]
-    assert "retry_count = retry_count + 1" in failure_update.statements[0]
     params = failure_update.parameters[0]
-    assert params is not None
-    assert 15 <= params["delay"] <= 30
+    assert params["definitive"] is True
+    assert len(params["last_error"]) == MAX_STORED_ERROR_LENGTH
+    delay_values = [
+        v for k, v in params.items() if isinstance(v, float) and k != "definitive"
+    ]
+    assert any(15 <= delay <= 30 for delay in delay_values)
 
 
 @pytest.mark.asyncio
-async def test_expired_lease_is_claimable_again() -> None:
-    event_id = uuid4()
-    # A claim query returns any eligible row, including a row whose prior
-    # lease expired; the stable event id makes the retry idempotency key.
-    claim = DispatchSession(
-        [
-            {
-                "id": event_id,
-                "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
-                "payload": {},
-                "attempts": 10,
-                "retry_count": 1,
-                "lease_token": uuid4(),
-            }
-        ]
+async def test_dispatch_outbox_batch_processes_multiple_events_and_stops_when_empty() -> (
+    None
+):
+    first_id, second_id = uuid4(), uuid4()
+    sessions = iter(
+        (
+            DispatchSession(
+                [
+                    {
+                        "id": first_id,
+                        "event_type": "query.submitted",
+                        "payload": {"message_id": "m-1"},
+                        "attempts": 0,
+                        "retry_count": 0,
+                    }
+                ]
+            ),
+            DispatchSession([]),
+            DispatchSession(
+                [
+                    {
+                        "id": second_id,
+                        "event_type": "query.submitted",
+                        "payload": {"message_id": "m-2"},
+                        "attempts": 0,
+                        "retry_count": 0,
+                    }
+                ]
+            ),
+            DispatchSession([]),
+            DispatchSession([]),
+        )
     )
-    completion = DispatchSession([])
-    sessions = iter((claim, completion))
-
-    await dispatch_outbox_batch(
-        cast(
-            async_sessionmaker,
-            lambda: SessionContext(next(sessions, DispatchSession([]))),
-        ),
-        Publisher(),
-        batch_size=1,
-    )
-
-    assert claim.commits == 1
-    assert completion.commits == 1
-    assert "lease_until <= now()" in claim.statements[0]
-    assert "attempts <" not in claim.statements[0]
-
-
-@pytest.mark.asyncio
-async def test_dispatch_claims_one_event_at_a_time_for_long_batches() -> None:
-    event_id = uuid4()
-    claim = DispatchSession(
-        [
-            {
-                "id": event_id,
-                "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
-                "payload": {},
-                "attempts": 0,
-                "retry_count": 0,
-                "lease_token": uuid4(),
-            }
-        ]
-    )
-    completion = DispatchSession([])
-    sessions = iter((claim, completion))
     publisher = Publisher()
 
-    await dispatch_outbox_batch(
+    delivered = await dispatch_outbox_batch(
         cast(
             async_sessionmaker,
             lambda: SessionContext(next(sessions, DispatchSession([]))),
         ),
         publisher,
-        batch_size=25,
-        lease_seconds=1,
+        batch_size=5,
     )
 
-    assert "LIMIT 1" in claim.statements[0]
-    assert len(publisher.published) == 1
+    assert delivered == 2
+    assert publisher.published == [
+        (str(first_id), "query.submitted", {"message_id": "m-1"}),
+        (str(second_id), "query.submitted", {"message_id": "m-2"}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -380,8 +297,6 @@ async def test_ambiguous_publish_error_does_not_consume_definitive_retry_budget(
             {
                 "id": event_id,
                 "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
                 "payload": {},
                 "attempts": 9,
                 "retry_count": 0,
@@ -402,11 +317,10 @@ async def test_ambiguous_publish_error_does_not_consume_definitive_retry_budget(
         max_attempts=10,
     )
 
-    assert ":definitive" in retry.statements[0]
-    assert "failed_at = CASE" in retry.statements[0]
-    assert "retry_count = retry_count + 1" in retry.statements[0]
+    assert "%(definitive)s" in retry.statements[0]
+    assert "failed_at=CASE" in retry.statements[0]
+    assert "retry_count=(outbox_events.retry_count +" in retry.statements[0]
     params = retry.parameters[0]
-    assert params is not None
     assert params["definitive"] is False
 
 
@@ -417,8 +331,6 @@ async def test_large_retry_count_keeps_backoff_within_cap() -> None:
             {
                 "id": uuid4(),
                 "event_type": "query.submitted",
-                "aggregate_type": "message",
-                "aggregate_id": uuid4(),
                 "payload": {},
                 "attempts": 0,
                 "retry_count": 2048,
@@ -441,5 +353,43 @@ async def test_large_retry_count_keeps_backoff_within_cap() -> None:
     )
 
     params = retry.parameters[0]
-    assert params is not None
-    assert 15 <= params["delay"] <= 30
+    delay_values = [
+        v for k, v in params.items() if isinstance(v, float) and k != "definitive"
+    ]
+    assert any(15 <= delay <= 30 for delay in delay_values)
+
+
+def test_retry_delay_returns_zero_when_backoff_disabled() -> None:
+    assert (
+        _retry_delay(
+            {"retry_count": 0},
+            base_backoff_seconds=0,
+            max_backoff_seconds=30,
+        )
+        == 0
+    )
+    assert (
+        _retry_delay(
+            {"retry_count": 0},
+            base_backoff_seconds=4,
+            max_backoff_seconds=0,
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_outbox_batch_validates_arguments() -> None:
+    session_factory = cast(
+        async_sessionmaker, lambda: SessionContext(DispatchSession([]))
+    )
+    publisher = Publisher()
+
+    with pytest.raises(ValueError, match="batch_size"):
+        await dispatch_outbox_batch(session_factory, publisher, batch_size=0)
+    with pytest.raises(ValueError, match="lease_seconds"):
+        await dispatch_outbox_batch(session_factory, publisher, lease_seconds=0)
+    with pytest.raises(ValueError, match="max_attempts"):
+        await dispatch_outbox_batch(session_factory, publisher, max_attempts=0)
+    with pytest.raises(ValueError, match="backoff"):
+        await dispatch_outbox_batch(session_factory, publisher, base_backoff_seconds=-1)

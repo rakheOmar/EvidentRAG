@@ -10,7 +10,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Table, delete, select, text
+from sqlalchemy import MetaData, Table, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.config import DatabaseSettings
@@ -19,12 +19,11 @@ from app.infrastructure.db.outbox import (
     DefinitivePublishError,
     dispatch_outbox_batch,
     enqueue_outbox_event,
+    find_failed_outbox_event,
     list_failed_outbox_events,
     recover_failed_outbox_event,
 )
 from app.infrastructure.db.session import build_database_url
-
-_created_event_ids: set[UUID] = set()
 
 
 @pytest.fixture
@@ -43,6 +42,7 @@ async def outbox_database() -> AsyncIterator[async_sessionmaker]:
     if os.getenv("TEST_POSTGRES_PORT", "15432") != "15432":
         pytest.fail("outbox integration tests only permit PostgreSQL port 15432")
 
+    schema = f"outbox_dispatch_{uuid4().hex}"
     settings = DatabaseSettings(
         host="127.0.0.1",
         port=int(os.getenv("TEST_POSTGRES_PORT", "15432")),
@@ -50,27 +50,27 @@ async def outbox_database() -> AsyncIterator[async_sessionmaker]:
         password=os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
         db="test_ownership",
     )
-    engine = create_async_engine(build_database_url(settings))
+    admin_engine = create_async_engine(build_database_url(settings))
+    async with admin_engine.begin() as connection:
+        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+    engine = create_async_engine(
+        build_database_url(settings),
+        connect_args={"server_settings": {"search_path": schema}},
+    )
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with engine.begin() as connection:
-            await connection.run_sync(
-                lambda sync_connection: cast(Table, OutboxEvent.__table__).create(
-                    sync_connection, checkfirst=True
-                )
+            metadata = MetaData()
+            outbox_table = cast(Table, OutboxEvent.__table__).to_metadata(
+                metadata, schema=schema
             )
+            await connection.run_sync(lambda conn: outbox_table.create(conn))
         yield session_factory
     finally:
-        if _created_event_ids:
-            async with session_factory() as session:
-                await session.execute(
-                    delete(OutboxEvent).where(
-                        OutboxEvent.id.in_(tuple(_created_event_ids))
-                    )
-                )
-                await session.commit()
-            _created_event_ids.clear()
         await engine.dispose()
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await admin_engine.dispose()
 
 
 class RecordingPublisher:
@@ -102,7 +102,6 @@ class BlockingPublisher(RecordingPublisher):
 
 async def _insert_event(session_factory: async_sessionmaker) -> UUID:
     event_id = uuid4()
-    _created_event_ids.add(event_id)
     async with session_factory() as session:
         enqueue_outbox_event(
             session,
@@ -123,7 +122,7 @@ async def _event(session_factory: async_sessionmaker, event_id: UUID) -> OutboxE
         ).scalar_one()
 
 
-async def _recovery_cli(*args: str) -> tuple[int, str]:
+async def _recovery_cli(schema: str, *args: str) -> tuple[int, str]:
     env = os.environ | {
         "POSTGRES_HOST": "127.0.0.1",
         "POSTGRES_PORT": os.getenv("TEST_POSTGRES_PORT", "15432"),
@@ -132,10 +131,21 @@ async def _recovery_cli(*args: str) -> tuple[int, str]:
         "POSTGRES_DB": "test_ownership",
         "OTEL_ENABLED": "false",
     }
+    runner = (
+        "import os, sys; "
+        "from sqlalchemy.ext.asyncio import create_async_engine; "
+        "from app.infrastructure.db import outbox_recovery; "
+        "from app.infrastructure.db.session import build_database_url; "
+        "outbox_recovery.create_engine = lambda db: create_async_engine("
+        "build_database_url(db), "
+        f"connect_args={{'server_settings': {{'search_path': {schema!r}}}}}); "
+        "sys.argv = ['app.infrastructure.db.outbox_recovery', *sys.argv[1:]]; "
+        "outbox_recovery.main()"
+    )
     process = await asyncio.create_subprocess_exec(
         sys.executable,
-        "-m",
-        "app.infrastructure.db.outbox_recovery",
+        "-c",
+        runner,
         *args,
         env=env,
         stdout=asyncio.subprocess.PIPE,
@@ -152,8 +162,10 @@ async def test_cli_inspects_specific_failure_beyond_list_and_redacts_diagnostics
 ) -> None:
     failed_at = datetime(2020, 1, 1, tzinfo=UTC)
     event_ids = [uuid4() for _ in range(101)]
-    _created_event_ids.update(event_ids)
     async with outbox_database() as session:
+        schema = str(
+            (await session.execute(text("SELECT current_schema()"))).scalar_one()
+        )
         for event_id in event_ids:
             event = enqueue_outbox_event(
                 session,
@@ -170,23 +182,23 @@ async def test_cli_inspects_specific_failure_beyond_list_and_redacts_diagnostics
         await session.commit()
 
     target = max(event_ids)
-    code, output = await _recovery_cli("list", "--limit", "100")
+    code, output = await _recovery_cli(schema, "list", "--limit", "100")
     assert code == 0
     assert str(target) not in output
     assert "secret" not in output
-    code, output = await _recovery_cli("list", "--event-id", str(target))
+    code, output = await _recovery_cli(schema, "list", "--event-id", str(target))
     assert code == 0
     assert "secret" not in output
     item = json.loads(output)
     assert item["event_id"] == str(target)
     code, output = await _recovery_cli(
-        "recover", str(target), item["failed_at"], str(item["retry_count"])
+        schema, "recover", str(target), item["failed_at"], str(item["retry_count"])
     )
     assert code == 0
     assert "not dispatched" in output.lower()
     assert "dispatcher" in output.lower()
     code, output = await _recovery_cli(
-        "recover", str(target), item["failed_at"], str(item["retry_count"])
+        schema, "recover", str(target), item["failed_at"], str(item["retry_count"])
     )
     assert code == 1
     assert "no matching failure" in output.lower()
@@ -204,6 +216,7 @@ async def test_operator_recovers_only_observed_failure_generation(
         == 0
     )
     async with outbox_database() as session:
+        assert await find_failed_outbox_event(session, event_id=uuid4()) is None
         failures = await list_failed_outbox_events(session, limit=100)
         failure = next(item for item in failures if item.event_id == event_id)
         assert failure.last_error == "DefinitivePublishError: unroutable"
@@ -216,6 +229,7 @@ async def test_operator_recovers_only_observed_failure_generation(
         await session.commit()
 
     async with outbox_database() as session:
+        assert await find_failed_outbox_event(session, event_id=event_id) is None
         assert not await recover_failed_outbox_event(
             session,
             event_id=event_id,
@@ -227,6 +241,7 @@ async def test_operator_recovers_only_observed_failure_generation(
     assert await dispatch_outbox_batch(outbox_database, publisher, batch_size=1) == 1
     assert publisher.published[0][1] == str(event_id)
     async with outbox_database() as session:
+        assert await find_failed_outbox_event(session, event_id=event_id) is None
         assert not await recover_failed_outbox_event(
             session,
             event_id=event_id,
@@ -260,6 +275,11 @@ async def test_stale_recovery_cannot_reset_a_later_failure(
         outbox_database, RejectingPublisher(), batch_size=1, max_attempts=1
     )
     async with outbox_database() as session:
+        later_failure = await find_failed_outbox_event(session, event_id=event_id)
+        assert later_failure is not None
+        assert later_failure.event_id == event_id
+        assert later_failure.retry_count == 2
+        assert later_failure.failed_at >= failure.failed_at
         assert not await recover_failed_outbox_event(
             session,
             event_id=event_id,
@@ -307,7 +327,6 @@ async def test_concurrent_dispatchers_fence_stale_completion_after_lease_expiry(
     )
     await asyncio.wait_for(publisher_a.started.wait(), timeout=5)
 
-    # Expire the committed claim while dispatcher A is blocked in broker I/O.
     async with outbox_database() as session:
         await session.execute(
             text(
@@ -358,3 +377,22 @@ async def test_expired_lease_is_reclaimed_and_confirmed_publication_is_persisted
     assert publisher.published[0][0] == "query.submitted"
     assert publisher.published[0][1] == str(event_id)
     assert (await _event(outbox_database, event_id)).dispatched_at is not None
+
+
+@pytest.mark.integration
+async def test_dispatch_outbox_batch_delivers_multiple_due_events_up_to_batch_size(
+    outbox_database: async_sessionmaker,
+) -> None:
+    event_ids = [await _insert_event(outbox_database) for _ in range(3)]
+    publisher = RecordingPublisher()
+
+    first_batch = await dispatch_outbox_batch(outbox_database, publisher, batch_size=2)
+    second_batch = await dispatch_outbox_batch(outbox_database, publisher, batch_size=5)
+
+    assert first_batch == 2
+    assert second_batch == 1
+    assert {UUID(message_id) for _, message_id, _ in publisher.published} == set(
+        event_ids
+    )
+    for event_id in event_ids:
+        assert (await _event(outbox_database, event_id)).dispatched_at is not None

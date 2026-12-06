@@ -1,31 +1,47 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import cast
 from unittest.mock import AsyncMock, call
 
 import pytest
 from qdrant_client.http.models import (
     FieldCondition,
-    Filter,
     Fusion,
     FusionQuery,
-    HasIdCondition,
-    IsEmptyCondition,
     Modifier,
     PayloadSchemaType,
+    PointStruct,
     SparseVector,
 )
 
 from app.core.config import QdrantSettings
-from app.infrastructure.qdrant.client import QdrantStore
+from app.infrastructure.qdrant.client import (
+    DENSE_VECTOR_NAME,
+    PAYLOAD_BOUNDING_BOX,
+    PAYLOAD_CHUNK_INDEX,
+    PAYLOAD_CONTEXT_HEADER,
+    PAYLOAD_DOCUMENT_ID,
+    PAYLOAD_DOCUMENT_SLUG,
+    PAYLOAD_DOCUMENT_TITLE,
+    PAYLOAD_ELIGIBLE,
+    PAYLOAD_EVIDENCE_ID,
+    PAYLOAD_KIND,
+    PAYLOAD_LOCATOR,
+    PAYLOAD_NEAREST_TEXT_LOCATOR,
+    PAYLOAD_OWNER_ID,
+    PAYLOAD_PAGE,
+    PAYLOAD_SOURCE_ID,
+    SPARSE_VECTOR_NAME,
+    EvidenceVectorRecord,
+    QdrantStore,
+)
 
 
-class TestTextToSparseVector:
+class TestBuildSparseVector:
     def test_returns_sparse_vector_with_matching_indices_and_values(
         self,
     ) -> None:
-        result = QdrantStore._text_to_sparse_vector("hello")
+        result = QdrantStore.build_sparse_vector("hello")
 
         assert isinstance(result, SparseVector)
         assert len(result.indices) == len(result.values)
@@ -46,28 +62,28 @@ class TestTextToSparseVector:
         text: str,
         expected_values: list[float],
     ) -> None:
-        result = QdrantStore._text_to_sparse_vector(text)
+        result = QdrantStore.build_sparse_vector(text)
 
         assert isinstance(result, SparseVector)
         assert len(result.indices) == len(expected_values)
         assert result.values == expected_values
 
     def test_repeated_token_increases_value(self) -> None:
-        single = QdrantStore._text_to_sparse_vector("hello")
-        repeated = QdrantStore._text_to_sparse_vector("hello hello hello")
+        single = QdrantStore.build_sparse_vector("hello")
+        repeated = QdrantStore.build_sparse_vector("hello hello hello")
 
         assert single.indices == repeated.indices
         assert repeated.values == [3.0]
 
     def test_case_insensitive_tokens_map_to_same_index(self) -> None:
-        upper = QdrantStore._text_to_sparse_vector("Hello")
-        lower = QdrantStore._text_to_sparse_vector("hello")
+        upper = QdrantStore.build_sparse_vector("Hello")
+        lower = QdrantStore.build_sparse_vector("hello")
 
         assert upper.indices == lower.indices
 
     def test_deterministic_output(self) -> None:
-        first = QdrantStore._text_to_sparse_vector("the cat sat on the mat")
-        second = QdrantStore._text_to_sparse_vector("the cat sat on the mat")
+        first = QdrantStore.build_sparse_vector("the cat sat on the mat")
+        second = QdrantStore.build_sparse_vector("the cat sat on the mat")
 
         assert first.indices == second.indices
         assert first.values == second.values
@@ -167,136 +183,64 @@ async def test_upsert_points_calls_client_with_collection_and_points(
     )
 
 
-async def test_backfill_missing_owners_paginates_and_only_sets_unowned_points(
+async def test_upsert_evidence_builds_typed_points_and_skips_empty_records(
     settings: QdrantSettings,
 ) -> None:
     mock_client = AsyncMock()
-    pages = [
-        (
-            [
-                SimpleNamespace(id="evidence-1", payload={"document_id": "doc-1"}),
-                SimpleNamespace(id="evidence-2", payload={"document_id": "doc-2"}),
-            ],
-            "cursor-2",
-        ),
-        (
-            [SimpleNamespace(id="evidence-3", payload={"document_id": "doc-3"})],
-            None,
-        ),
-    ]
-    mock_client.scroll.side_effect = [*pages, *pages]
-    resolved: list[list[str]] = []
-
-    async def resolve(ids: list[str]) -> dict[str, str]:
-        resolved.append(ids)
-        return {point_id: f"owner-{point_id[-1]}" for point_id in ids}
-
     store = QdrantStore(settings=settings, client=mock_client)
-    submitted = await store.backfill_missing_owners(resolve, batch_size=2)
 
-    assert submitted == 3
-    assert resolved == [["evidence-1", "evidence-2"], ["evidence-3"]]
-    assert [item.kwargs["offset"] for item in mock_client.scroll.await_args_list] == [
-        None,
-        "cursor-2",
-        None,
-        "cursor-2",
-    ]
-    assert [
-        cast(HasIdCondition, cast(list, update.kwargs["points"].must)[1]).has_id[0]
-        for update in mock_client.set_payload.await_args_list
-    ] == ["evidence-1", "evidence-2", "evidence-3"]
-    for update in mock_client.set_payload.await_args_list:
-        assert update.kwargs["wait"] is True
-        selector = update.kwargs["points"]
-        assert isinstance(selector, Filter)
-        missing_owner = cast(IsEmptyCondition, cast(list, selector.must)[0])
-        assert missing_owner.is_empty.key == "owner_id"
+    await store.upsert_evidence([])
+    mock_client.upsert.assert_not_awaited()
 
-
-async def test_backfill_missing_owners_fails_closed_for_unmapped_points(
-    settings: QdrantSettings,
-) -> None:
-    mock_client = AsyncMock()
-    mock_client.scroll.return_value = (
-        [
-            SimpleNamespace(id=f"orphan-{index}", payload={"document_id": "missing"})
-            for index in range(25)
-        ],
-        None,
+    record = EvidenceVectorRecord(
+        evidence_id="ev-1",
+        document_id="doc-1",
+        source_id="src-1",
+        owner_id="owner-1",
+        eligible=False,
+        dense_vector=[0.25, 0.75],
+        sparse_text="Header\n\nPassage text",
+        page=3,
+        locator="doc-1:c0",
+        context_header="Header",
+        kind="visual",
+        nearest_text_locator="doc-1:c1",
+        bounding_box={"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0},
+        document_title="Doc Title",
+        document_slug="doc-slug",
+        chunk_index=0,
     )
-    store = QdrantStore(settings=settings, client=mock_client)
+    await store.upsert_evidence([record])
 
-    async def resolve(ids: list[str]) -> dict[str, str]:
-        return {}
-
-    with pytest.raises(RuntimeError, match="could not resolve ownership") as error:
-        await store.backfill_missing_owners(resolve, batch_size=25)
-
-    message = str(error.value)
-    assert "25 missing-owner Qdrant point(s)" in message
-    assert "orphan-0" in message
-    assert "orphan-19" in message
-    assert "orphan-20" not in message
-    mock_client.set_payload.assert_not_awaited()
-
-
-@pytest.mark.parametrize("owner_id", ["", 42, {"id": "owner"}, ["owner"]])
-async def test_backfill_missing_owners_reports_malformed_present_values(
-    settings: QdrantSettings,
-    owner_id: object,
-) -> None:
-    mock_client = AsyncMock()
-    mock_client.scroll.return_value = (
-        [SimpleNamespace(id="malformed-point", payload={"owner_id": owner_id})],
-        None,
-    )
-    store = QdrantStore(settings=settings, client=mock_client)
-
-    with pytest.raises(RuntimeError, match="manual remediation.*malformed-point"):
-        await store.backfill_missing_owners(AsyncMock(), batch_size=10)
-
-    mock_client.set_payload.assert_not_awaited()
-
-
-async def test_backfill_missing_owners_rejects_whitespace_resolved_owner(
-    settings: QdrantSettings,
-) -> None:
-    mock_client = AsyncMock()
-    point = SimpleNamespace(id="unowned", payload={})
-    mock_client.scroll.side_effect = [([point], None), ([point], None)]
-    store = QdrantStore(settings=settings, client=mock_client)
-
-    async def resolve(ids: list[str]) -> dict[str, str]:
-        return {ids[0]: " \t "}
-
-    with pytest.raises(RuntimeError, match="could not resolve ownership"):
-        await store.backfill_missing_owners(resolve)
-
-    mock_client.set_payload.assert_not_awaited()
-
-
-async def test_backfill_missing_owners_selector_is_null_only_after_race(
-    settings: QdrantSettings,
-) -> None:
-    mock_client = AsyncMock()
-    point = SimpleNamespace(id="racing-point", payload={})
-    mock_client.scroll.side_effect = [
-        ([point], None),  # Audit
-        ([point], None),  # Null-only candidate scan
-    ]
-    store = QdrantStore(settings=settings, client=mock_client)
-
-    async def resolve(ids: list[str]) -> dict[str, str]:
-        # A concurrent valid owner write happens after selection/resolution.
-        point.payload["owner_id"] = "concurrent-owner"
-        return {ids[0]: "authoritative-owner"}
-
-    submitted = await store.backfill_missing_owners(resolve)
-
-    assert submitted == 1  # Submission, not confirmed conditional matches.
-    selector = mock_client.set_payload.await_args.kwargs["points"]
-    assert isinstance(cast(list, selector.must)[0], IsEmptyCondition)
+    mock_client.upsert.assert_awaited_once()
+    args, kwargs = mock_client.upsert.call_args
+    assert args[0] == "evidentrag_evidence"
+    assert kwargs["wait"] is True
+    points = kwargs["points"]
+    assert len(points) == 1
+    point = points[0]
+    assert isinstance(point, PointStruct)
+    assert point.id == "ev-1"
+    assert isinstance(point.vector, dict)
+    assert point.vector[DENSE_VECTOR_NAME] == [0.25, 0.75]
+    expected_sparse = QdrantStore.build_sparse_vector("Header\n\nPassage text")
+    assert point.vector[SPARSE_VECTOR_NAME] == expected_sparse
+    assert point.payload == {
+        PAYLOAD_EVIDENCE_ID: "ev-1",
+        PAYLOAD_DOCUMENT_ID: "doc-1",
+        PAYLOAD_SOURCE_ID: "src-1",
+        PAYLOAD_OWNER_ID: "owner-1",
+        PAYLOAD_ELIGIBLE: False,
+        PAYLOAD_PAGE: 3,
+        PAYLOAD_LOCATOR: "doc-1:c0",
+        PAYLOAD_CONTEXT_HEADER: "Header",
+        PAYLOAD_KIND: "visual",
+        PAYLOAD_NEAREST_TEXT_LOCATOR: "doc-1:c1",
+        PAYLOAD_BOUNDING_BOX: {"l": 1.0, "t": 2.0, "r": 3.0, "b": 4.0},
+        PAYLOAD_DOCUMENT_TITLE: "Doc Title",
+        PAYLOAD_DOCUMENT_SLUG: "doc-slug",
+        PAYLOAD_CHUNK_INDEX: 0,
+    }
 
 
 async def test_reset_collection_recreates_existing_collection(
@@ -355,9 +299,41 @@ async def test_hybrid_search_queries_qdrant_with_dense_sparse_and_rrf(
     assert prefetch[1].using == "sparse"
     assert isinstance(prefetch[1].query, SparseVector)
     assert prefetch[1].filter.must[0].key == "owner_id"
-    expected_sparse = QdrantStore._text_to_sparse_vector(
+    expected_sparse = QdrantStore.build_sparse_vector(
         "what does EvidentRAG say about citations?"
     )
     assert prefetch[1].query.indices == expected_sparse.indices
     assert prefetch[1].query.values == expected_sparse.values
     assert prefetch[1].limit == 20
+
+
+async def test_has_document_points_verifies_exact_point_ids_and_count(
+    settings: QdrantSettings,
+) -> None:
+    mock_client = AsyncMock()
+    store = QdrantStore(settings=settings, client=mock_client)
+
+    mock_client.count.return_value = SimpleNamespace(count=2)
+    mock_client.retrieve.return_value = [
+        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}),
+        SimpleNamespace(id="p2", payload={"document_id": "doc-1"}),
+    ]
+    assert await store.has_document_points("doc-1", ["p1", "p2"]) is True
+
+    mock_client.retrieve.return_value = [
+        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}),
+    ]
+    assert await store.has_document_points("doc-1", ["p1", "p2"]) is False
+
+    mock_client.count.return_value = SimpleNamespace(count=3)
+    mock_client.retrieve.return_value = [
+        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}),
+        SimpleNamespace(id="p2", payload={"document_id": "doc-1"}),
+    ]
+    assert await store.has_document_points("doc-1", ["p1", "p2"]) is False
+
+    mock_client.count.return_value = SimpleNamespace(count=0)
+    assert await store.has_document_points("doc-1", []) is True
+
+    mock_client.count.return_value = SimpleNamespace(count=1)
+    assert await store.has_document_points("doc-1", []) is False

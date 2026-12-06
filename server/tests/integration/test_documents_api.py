@@ -177,7 +177,6 @@ def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:
 
     foreign_source_key = client.portal.call(_create_foreign_document)
 
-    # Ownership is server-selected, never caller supplied.
     listing = client.get("/api/v1/documents?owner_id=somebody-else")
     assert listing.status_code == 200
     assert listing.json()["total"] == 1
@@ -271,10 +270,20 @@ def test_concurrent_document_retries_enqueue_only_once(client) -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=client.app), base_url="http://test"
         ) as api:
-            responses = await asyncio.gather(
-                api.post(f"/api/v1/documents/{document_id}/retries"),
-                api.post(f"/api/v1/documents/{document_id}/retries"),
-            )
+            try:
+                responses = await asyncio.gather(
+                    api.post(f"/api/v1/documents/{document_id}/retries"),
+                    api.post(f"/api/v1/documents/{document_id}/retries"),
+                )
+            finally:
+                async with client.app.state.session_factory() as session:
+                    await session.execute(
+                        text("DROP TRIGGER IF EXISTS delay_document_retry ON documents")
+                    )
+                    await session.execute(
+                        text("DROP FUNCTION IF EXISTS delay_document_retry()")
+                    )
+                    await session.commit()
         return sorted(response.status_code for response in responses)
 
     assert client.portal.call(_retry_concurrently) == [200, 409]
@@ -299,3 +308,130 @@ def test_document_asset_serves_requested_png(client, tmp_path) -> None:
     assert served.headers["content-type"] == "image/png"
     assert served.content == asset_bytes
     assert missing.status_code == 404
+
+
+def test_document_retry_accepts_repairable_and_rejects_active_ready_deleted(
+    client,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    queue, _, _ = _configure_document_dependencies(client)
+    session_factory = client.app.state.session_factory
+
+    def _set_state(
+        doc_id: str,
+        *,
+        status: str,
+        lease_token=None,
+        lease_until=None,
+        updated_at=None,
+    ) -> None:
+        async def _persist() -> None:
+            async with session_factory() as session:
+                doc = await session.get(Document, UUID(doc_id))
+                assert doc is not None
+                doc.status = status
+                doc.is_current = status in {"ready", "ready_with_warnings"}
+                doc.lease_token = lease_token
+                doc.lease_until = lease_until
+                if updated_at is not None:
+                    doc.updated_at = updated_at
+                await session.commit()
+
+        client.portal.call(_persist)
+
+    now = datetime.now(UTC)
+    doc_id = str(_upload(client)["document_id"])
+    queue.calls.clear()
+
+    assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
+
+    for active_status in ("processing", "publishing"):
+        _set_state(
+            doc_id,
+            status=active_status,
+            lease_token=uuid4(),
+            lease_until=now + timedelta(minutes=10),
+        )
+        assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
+
+    for ready_status in ("ready", "ready_with_warnings"):
+        _set_state(doc_id, status=ready_status)
+        assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
+
+    for repairable_status in ("processing", "publishing"):
+        _set_state(
+            doc_id,
+            status=repairable_status,
+            lease_token=uuid4(),
+            lease_until=now - timedelta(seconds=5),
+        )
+        retried = client.post(f"/api/v1/documents/{doc_id}/retries")
+        assert retried.status_code == 200
+        assert retried.json()["status"] == "queued"
+
+    assert len(queue.calls) == 2
+
+    assert client.delete(f"/api/v1/documents/{doc_id}").status_code == 204
+    assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
+
+
+def test_concurrent_expired_publishing_retries_enqueue_only_once(client) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    queue, _, _ = _configure_document_dependencies(client)
+    document_id = str(_upload(client)["document_id"])
+    queue.calls.clear()
+
+    async def _prepare_and_retry() -> list[int]:
+        async with client.app.state.session_factory() as session:
+            doc = await session.get(Document, UUID(document_id))
+            assert doc is not None
+            doc.status = "publishing"
+            doc.lease_token = uuid4()
+            doc.lease_until = datetime.now(UTC) - timedelta(seconds=10)
+            await session.execute(
+                text("""
+                    CREATE FUNCTION delay_publishing_retry() RETURNS trigger AS $$
+                    BEGIN
+                        IF OLD.status = 'publishing' AND NEW.status = 'queued' THEN
+                            PERFORM pg_sleep(0.5);
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql
+                """)
+            )
+            await session.execute(
+                text("""
+                    CREATE TRIGGER delay_publishing_retry
+                    BEFORE UPDATE ON documents FOR EACH ROW
+                    EXECUTE FUNCTION delay_publishing_retry()
+                """)
+            )
+            await session.commit()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as api:
+            try:
+                responses = await asyncio.gather(
+                    api.post(f"/api/v1/documents/{document_id}/retries"),
+                    api.post(f"/api/v1/documents/{document_id}/retries"),
+                )
+            finally:
+                async with client.app.state.session_factory() as session:
+                    await session.execute(
+                        text(
+                            "DROP TRIGGER IF EXISTS delay_publishing_retry ON documents"
+                        )
+                    )
+                    await session.execute(
+                        text("DROP FUNCTION IF EXISTS delay_publishing_retry()")
+                    )
+                    await session.commit()
+        return sorted(response.status_code for response in responses)
+
+    assert client.portal.call(_prepare_and_retry) == [200, 409]
+    assert len(queue.calls) == 1

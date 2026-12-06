@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.http.models import (
@@ -11,12 +12,10 @@ from qdrant_client.http.models import (
     Filter,
     Fusion,
     FusionQuery,
-    HasIdCondition,
-    IsEmptyCondition,
     MatchValue,
     Modifier,
-    PayloadField,
     PayloadSchemaType,
+    PointStruct,
     Prefetch,
     SparseVector,
     SparseVectorParams,
@@ -25,6 +24,24 @@ from qdrant_client.http.models import (
 
 from app.core.config import QdrantSettings
 from app.core.telemetry import record_degradation, traced_operation
+
+DENSE_VECTOR_NAME = "dense"
+SPARSE_VECTOR_NAME = "sparse"
+
+PAYLOAD_EVIDENCE_ID = "evidence_id"
+PAYLOAD_DOCUMENT_ID = "document_id"
+PAYLOAD_DOCUMENT_TITLE = "document_title"
+PAYLOAD_DOCUMENT_SLUG = "document_slug"
+PAYLOAD_SOURCE_ID = "source_id"
+PAYLOAD_OWNER_ID = "owner_id"
+PAYLOAD_ELIGIBLE = "eligible"
+PAYLOAD_PAGE = "page"
+PAYLOAD_LOCATOR = "locator"
+PAYLOAD_CHUNK_INDEX = "chunk_index"
+PAYLOAD_CONTEXT_HEADER = "context_header"
+PAYLOAD_KIND = "kind"
+PAYLOAD_NEAREST_TEXT_LOCATOR = "nearest_text_locator"
+PAYLOAD_BOUNDING_BOX = "bounding_box"
 
 _FNV_OFFSET_BASIS_32 = 0x811C9DC5
 _FNV_PRIME_32 = 0x01000193
@@ -37,6 +54,28 @@ def _fnv1a_32(text: str) -> int:
     return h
 
 
+@dataclass(frozen=True, slots=True)
+class EvidenceVectorRecord:
+    """Typed record for building and upserting an evidence point in Qdrant."""
+
+    evidence_id: str
+    document_id: str
+    source_id: str
+    owner_id: str
+    eligible: bool
+    dense_vector: Sequence[float]
+    sparse_text: str
+    page: int | None = None
+    locator: str | None = None
+    context_header: str | None = None
+    kind: str | None = None
+    nearest_text_locator: str | None = None
+    bounding_box: dict[str, float] | None = None
+    document_title: str | None = None
+    document_slug: str | None = None
+    chunk_index: int | None = None
+
+
 class QdrantStore:
     def __init__(
         self,
@@ -47,9 +86,17 @@ class QdrantStore:
         self._vector_dimensions = settings.vector_dimensions
         self._client = client or AsyncQdrantClient(url=settings.url)
 
+    @property
+    def client(self) -> AsyncQdrantClient:
+        return self._client
+
+    @property
+    def collection(self) -> str:
+        return self._collection
+
     def _vectors_config(self) -> dict[str, VectorParams]:
         return {
-            "dense": VectorParams(
+            DENSE_VECTOR_NAME: VectorParams(
                 size=self._vector_dimensions,
                 distance=Distance.COSINE,
             )
@@ -57,10 +104,10 @@ class QdrantStore:
 
     @staticmethod
     def _sparse_vectors_config() -> dict[str, SparseVectorParams]:
-        return {"sparse": SparseVectorParams(modifier=Modifier.IDF)}
+        return {SPARSE_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)}
 
     @staticmethod
-    def _text_to_sparse_vector(text: str) -> SparseVector:
+    def build_sparse_vector(text: str) -> SparseVector:
         tokens = re.findall(r"[a-z]+", text.lower())
         tokens = [t for t in tokens if len(t) > 1]
         freq: dict[int, float] = {}
@@ -70,6 +117,38 @@ class QdrantStore:
         return SparseVector(
             indices=list(freq.keys()),
             values=list(freq.values()),
+        )
+
+    @classmethod
+    def build_evidence_point(cls, record: EvidenceVectorRecord) -> PointStruct:
+        payload: dict[str, object] = {
+            PAYLOAD_EVIDENCE_ID: record.evidence_id,
+            PAYLOAD_DOCUMENT_ID: record.document_id,
+            PAYLOAD_SOURCE_ID: record.source_id,
+            PAYLOAD_OWNER_ID: record.owner_id,
+            PAYLOAD_ELIGIBLE: record.eligible,
+        }
+        optional_fields: tuple[tuple[str, object | None], ...] = (
+            (PAYLOAD_DOCUMENT_TITLE, record.document_title),
+            (PAYLOAD_DOCUMENT_SLUG, record.document_slug),
+            (PAYLOAD_LOCATOR, record.locator),
+            (PAYLOAD_PAGE, record.page),
+            (PAYLOAD_CHUNK_INDEX, record.chunk_index),
+            (PAYLOAD_CONTEXT_HEADER, record.context_header),
+            (PAYLOAD_KIND, record.kind),
+            (PAYLOAD_NEAREST_TEXT_LOCATOR, record.nearest_text_locator),
+            (PAYLOAD_BOUNDING_BOX, record.bounding_box),
+        )
+        for key, value in optional_fields:
+            if value is not None:
+                payload[key] = value
+        return PointStruct(
+            id=record.evidence_id,
+            vector={
+                DENSE_VECTOR_NAME: list(record.dense_vector),
+                SPARSE_VECTOR_NAME: cls.build_sparse_vector(record.sparse_text),
+            },
+            payload=payload,
         )
 
     async def ensure_collection(self) -> None:
@@ -83,7 +162,9 @@ class QdrantStore:
         else:
             collection = await self._client.get_collection(self._collection)
             vectors = collection.config.params.vectors
-            dense = vectors.get("dense") if isinstance(vectors, dict) else vectors
+            dense = (
+                vectors.get(DENSE_VECTOR_NAME) if isinstance(vectors, dict) else vectors
+            )
             actual_dimensions = getattr(dense, "size", None)
             if actual_dimensions != self._vector_dimensions:
                 raise RuntimeError(
@@ -92,10 +173,10 @@ class QdrantStore:
                     f"{self._vector_dimensions}. Reindex the collection before startup."
                 )
         for field_name, schema in (
-            ("eligible", PayloadSchemaType.BOOL),
-            ("document_id", PayloadSchemaType.KEYWORD),
-            ("source_id", PayloadSchemaType.KEYWORD),
-            ("owner_id", PayloadSchemaType.KEYWORD),
+            (PAYLOAD_ELIGIBLE, PayloadSchemaType.BOOL),
+            (PAYLOAD_DOCUMENT_ID, PayloadSchemaType.KEYWORD),
+            (PAYLOAD_SOURCE_ID, PayloadSchemaType.KEYWORD),
+            (PAYLOAD_OWNER_ID, PayloadSchemaType.KEYWORD),
         ):
             try:
                 await self._client.create_payload_index(
@@ -117,122 +198,28 @@ class QdrantStore:
             sparse_vectors_config=self._sparse_vectors_config(),
         )
 
-    async def upsert_points(self, points: list) -> None:
+    async def upsert_points(self, points: Sequence[PointStruct]) -> None:
         await self._client.upsert(
             self._collection,
-            points=points,
+            points=list(points),
             wait=True,
         )
 
-    async def backfill_missing_owners(
-        self,
-        resolve_owners: Callable[[list[str]], Awaitable[dict[str, str]]],
-        *,
-        batch_size: int = 256,
-    ) -> int:
-        """Submit owner updates for legacy points, refusing malformed existing values.
-
-        The collection-wide audit is paginated. Qdrant cannot express a conditional
-        selector for every malformed payload type, so malformed values require manual
-        remediation rather than an unsafe overwrite. The caller must quiesce writers
-        to the collection for the audit and update passes: IsEmpty also selects empty
-        arrays, so a malformed value written after the audit could otherwise be
-        overwritten.
-        """
-        if batch_size < 1:
-            raise ValueError("batch_size must be positive")
-
-        offset = None
-        malformed: list[str] = []
-        malformed_count = 0
-        while True:
-            points, next_offset = await self._client.scroll(
-                self._collection,
-                limit=batch_size,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for point in points:
-                payload = point.payload or {}
-                owner_id = payload.get("owner_id")
-                if (
-                    "owner_id" in payload
-                    and owner_id is not None
-                    and (not isinstance(owner_id, str) or not owner_id.strip())
-                ):
-                    malformed_count += 1
-                    if len(malformed) < 20:
-                        malformed.append(str(point.id))
-            if next_offset is None:
-                break
-            offset = next_offset
-        if malformed:
-            raise RuntimeError(
-                "malformed owner_id payloads require manual remediation; "
-                f"found {malformed_count} point(s), sample IDs: {', '.join(malformed)}"
-            )
-
-        missing_owner = IsEmptyCondition(is_empty=PayloadField(key="owner_id"))
-        offset = None
-        submitted = 0
-        while True:
-            points, next_offset = await self._client.scroll(
-                self._collection,
-                scroll_filter=Filter(must=[missing_owner]),
-                limit=batch_size,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            if not points:
-                break
-
-            point_ids = [str(point.id) for point in points]
-            owners = await resolve_owners(point_ids)
-            unresolved = [
-                point_id
-                for point_id in point_ids
-                if point_id not in owners
-                or not isinstance(owners[point_id], str)
-                or not owners[point_id].strip()
-            ]
-            unexpected = [point_id for point_id in owners if point_id not in point_ids]
-            if unresolved or unexpected:
-                failed_ids = unresolved or unexpected
-                raise RuntimeError(
-                    "could not resolve ownership for "
-                    f"{len(failed_ids)} missing-owner Qdrant point(s); "
-                    f"sample IDs: {', '.join(failed_ids[:20])}"
-                )
-
-            # Recheck emptiness when writing so a concurrently written non-empty
-            # owner is preserved. Writers still need to be quiesced: IsEmpty also
-            # selects empty arrays, which could represent a malformed concurrent write.
-            for point_id, owner_id in owners.items():
-                await self._client.set_payload(
-                    self._collection,
-                    payload={"owner_id": owner_id},
-                    points=Filter(
-                        must=[missing_owner, HasIdCondition(has_id=[point_id])],
-                    ),
-                    wait=True,
-                )
-                submitted += 1
-
-            if next_offset is None:
-                break
-            offset = next_offset
-        return submitted
+    async def upsert_evidence(self, records: Sequence[EvidenceVectorRecord]) -> None:
+        if not records:
+            return
+        await self.upsert_points(
+            [self.build_evidence_point(record) for record in records]
+        )
 
     async def set_document_eligibility(self, document_id: str, eligible: bool) -> None:
         await self._client.set_payload(
             self._collection,
-            payload={"eligible": eligible},
+            payload={PAYLOAD_ELIGIBLE: eligible},
             points=Filter(
                 must=[
                     FieldCondition(
-                        key="document_id", match=MatchValue(value=document_id)
+                        key=PAYLOAD_DOCUMENT_ID, match=MatchValue(value=document_id)
                     )
                 ]
             ),
@@ -245,12 +232,55 @@ class QdrantStore:
             points_selector=Filter(
                 must=[
                     FieldCondition(
-                        key="document_id", match=MatchValue(value=document_id)
+                        key=PAYLOAD_DOCUMENT_ID, match=MatchValue(value=document_id)
                     )
                 ]
             ),
             wait=True,
         )
+
+    async def has_document_points(
+        self,
+        document_id: str,
+        expected_point_ids: list[str],
+        *,
+        batch_size: int = 256,
+    ) -> bool:
+        """Verify Qdrant holds the exact expected point IDs for a document."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        doc_filter = Filter(
+            must=[
+                FieldCondition(
+                    key=PAYLOAD_DOCUMENT_ID, match=MatchValue(value=document_id)
+                )
+            ]
+        )
+        count_result = await self._client.count(
+            self._collection,
+            count_filter=doc_filter,
+            exact=True,
+        )
+        if count_result.count != len(expected_point_ids):
+            return False
+        if not expected_point_ids:
+            return True
+        for offset in range(0, len(expected_point_ids), batch_size):
+            batch = expected_point_ids[offset : offset + batch_size]
+            points = await self._client.retrieve(
+                self._collection,
+                ids=batch,
+                with_payload=True,
+                with_vectors=False,
+            )
+            found_ids = {
+                str(point.id)
+                for point in points
+                if (point.payload or {}).get(PAYLOAD_DOCUMENT_ID) == document_id
+            }
+            if len(found_ids) != len(set(batch)):
+                return False
+        return True
 
     async def close(self) -> None:
         close = getattr(self._client, "close", None)
@@ -282,20 +312,20 @@ class QdrantStore:
 
         with traced_operation("qdrant.hybrid_search", **operation_context) as operation:
             owner_filter = FieldCondition(
-                key="owner_id", match=MatchValue(value=owner_id)
+                key=PAYLOAD_OWNER_ID, match=MatchValue(value=owner_id)
             )
             response = await self._client.query_points(
                 self._collection,
                 prefetch=[
                     Prefetch(
                         query=dense_vector,
-                        using="dense",
+                        using=DENSE_VECTOR_NAME,
                         limit=dense_limit,
                         filter=Filter(must=[owner_filter]),
                     ),
                     Prefetch(
-                        query=self._text_to_sparse_vector(query_text),
-                        using="sparse",
+                        query=self.build_sparse_vector(query_text),
+                        using=SPARSE_VECTOR_NAME,
                         limit=sparse_limit,
                         filter=Filter(must=[owner_filter]),
                     ),
@@ -305,7 +335,9 @@ class QdrantStore:
                 with_payload=True,
                 query_filter=Filter(
                     must=[
-                        FieldCondition(key="eligible", match=MatchValue(value=True)),
+                        FieldCondition(
+                            key=PAYLOAD_ELIGIBLE, match=MatchValue(value=True)
+                        ),
                         owner_filter,
                     ]
                 ),

@@ -34,6 +34,19 @@ services:
       timeout: 5s
       retries: 12
 
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "127.0.0.1:5672:5672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   ready:
     image: python:3.13-slim
     command:
@@ -136,3 +149,4 @@ volumes:
   qdrant_storage:
   document_storage:
   openobserve_data:
+  rabbitmq_data:

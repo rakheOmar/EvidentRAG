@@ -9,7 +9,8 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from app.infrastructure.db.models import ErmQueryEmbedding, ErmScore
+from app.infrastructure.db.models import ErmQueryEmbedding, ErmScore, Evidence
+from app.infrastructure.db.scopes import owned_evidence_stmt
 
 SIMILARITY_THRESHOLD = 0.80
 ERM_MULTIPLIER_MIN = 0.25
@@ -125,15 +126,22 @@ async def load_erm_adjustments(
     *,
     query_embedding: list[float],
     evidence_ids: list[uuid.UUID],
+    owner_id: str,
 ) -> dict[uuid.UUID, ErmAdjustment]:
     if not evidence_ids:
         return {}
 
-    result = await session.execute(
+    stmt = (
         select(ErmScore)
         .options(selectinload(ErmScore.query_embedding))
-        .where(ErmScore.evidence_id.in_(evidence_ids))
+        .where(
+            ErmScore.evidence_id.in_(evidence_ids),
+            ErmScore.evidence_id.in_(
+                owned_evidence_stmt(owner_id).with_only_columns(Evidence.id)
+            ),
+        )
     )
+    result = await session.execute(stmt)
 
     totals: dict[uuid.UUID, tuple[float, float]] = {}
     for score in result.scalars():

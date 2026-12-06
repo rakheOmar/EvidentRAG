@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 
 TERMINAL_CHECK_INTERVAL_S = 5.0
 
@@ -15,14 +15,17 @@ def sse_event(event: str, data: dict) -> str:
 async def redis_pubsub_stream(
     redis,
     channel: str,
-    after_subscribe: Callable[[], Awaitable[tuple[list[str], bool]]] | None = None,
+    reconcile_state: Callable[[], Awaitable[tuple[list[str], bool]]] | None = None,
+    *,
+    terminal_events: Collection[str] = ("done", "error"),
 ) -> AsyncIterator[str]:
+    terminal_event_set = frozenset(terminal_events)
     pubsub = redis.pubsub()
     await pubsub.subscribe(channel)
     pending = None
     try:
-        if after_subscribe is not None:
-            initial_events, terminal = await after_subscribe()
+        if reconcile_state is not None:
+            initial_events, terminal = await reconcile_state()
             for event in initial_events:
                 yield event
             if terminal:
@@ -34,10 +37,10 @@ async def redis_pubsub_stream(
             if pending is None:
                 pending = asyncio.create_task(anext(listener))
             if (
-                after_subscribe is not None
+                reconcile_state is not None
                 and asyncio.get_running_loop().time() >= deadline
             ):
-                events, terminal = await after_subscribe()
+                events, terminal = await reconcile_state()
                 for event in events:
                     yield event
                 if terminal:
@@ -45,7 +48,7 @@ async def redis_pubsub_stream(
                 deadline = asyncio.get_running_loop().time() + TERMINAL_CHECK_INTERVAL_S
             timeout = (
                 max(0, deadline - asyncio.get_running_loop().time())
-                if after_subscribe is not None
+                if reconcile_state is not None
                 else None
             )
             ready, _ = await asyncio.wait({pending}, timeout=timeout)
@@ -68,7 +71,7 @@ async def redis_pubsub_stream(
             event_name = payload["event"]
             yield sse_event(event_name, payload["data"])
 
-            if event_name in {"done", "error"}:
+            if event_name in terminal_event_set:
                 break
     finally:
         if pending is not None:

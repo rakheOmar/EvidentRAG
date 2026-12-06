@@ -245,3 +245,155 @@ def test_startup_records_model_catalog_degradation_and_continues(monkeypatch) ->
         "error_type": "RuntimeError",
         "error_message": "model service unavailable",
     }
+
+
+def test_importing_main_has_no_settings_or_logging_side_effects(monkeypatch) -> None:
+    import importlib
+    import sys
+
+    import app.core.config as config_module
+    import app.core.logging as logging_module
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("import-time configuration must not run")
+
+    monkeypatch.setattr(config_module, "get_settings", fail)
+    monkeypatch.setattr(logging_module, "configure_logging", fail)
+    monkeypatch.delitem(sys.modules, "app.main", raising=False)
+
+    imported_main = importlib.import_module("app.main")
+    assert imported_main.app is not None
+
+
+def _patch_fake_otel_exporters(monkeypatch) -> None:
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from app.core import telemetry as telemetry_module
+
+    class FakeNoopInstrumentor:
+        def instrument(self, **_kwargs: object) -> None:
+            return None
+
+        def uninstrument(self) -> None:
+            return None
+
+    monkeypatch.setattr(telemetry_module, "HttpOTLPSpanExporter", InMemorySpanExporter)
+    monkeypatch.setattr(telemetry_module, "HttpOTLPMetricExporter", object)
+    monkeypatch.setattr(
+        telemetry_module,
+        "PeriodicExportingMetricReader",
+        lambda _exporter: InMemoryMetricReader(),
+    )
+    monkeypatch.setattr(
+        telemetry_module.trace, "set_tracer_provider", lambda _provider: None
+    )
+    monkeypatch.setattr(
+        telemetry_module.metrics, "set_meter_provider", lambda _provider: None
+    )
+    monkeypatch.setattr(
+        telemetry_module, "HTTPXClientInstrumentor", FakeNoopInstrumentor
+    )
+    monkeypatch.setattr(telemetry_module, "RedisInstrumentor", FakeNoopInstrumentor)
+    monkeypatch.setattr(
+        telemetry_module, "SQLAlchemyInstrumentor", FakeNoopInstrumentor
+    )
+
+
+def test_default_app_mounts_otel_middleware_and_resets_between_lifespans(
+    monkeypatch,
+) -> None:
+    from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
+
+    from app.core import telemetry as telemetry_module
+
+    _patch_fake_otel_exporters(monkeypatch)
+
+    def _has_otel_middleware(stack: object) -> bool:
+        current = stack
+        while current is not None:
+            if isinstance(current, OpenTelemetryMiddleware):
+                return True
+            current = getattr(current, "app", None)
+        return False
+
+    otel_settings = build_runtime_settings(
+        otel_enabled=True, otel_protocol="http/protobuf"
+    )
+    fresh_app = main_module.create_app()
+    telemetry_calls = 0
+    real_configure_telemetry = telemetry_module.configure_telemetry
+
+    def spy_configure_telemetry(target_app, target_settings):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return real_configure_telemetry(target_app, target_settings)
+
+    monkeypatch.setattr(main_module, "configure_telemetry", spy_configure_telemetry)
+
+    for _ in range(2):
+        runtime = ApplicationRuntimeHarness(settings=otel_settings)
+        runtime.patch_main(monkeypatch, main_module)
+        monkeypatch.setattr(runtime.engine, "sync_engine", object(), raising=False)
+        with TestClient(fresh_app):
+            assert fresh_app.state.telemetry is not None
+            assert fresh_app.state.settings is otel_settings
+            assert _has_otel_middleware(fresh_app.middleware_stack)
+        assert not hasattr(fresh_app.state, "telemetry")
+        assert not hasattr(fresh_app.state, "settings")
+        assert not _has_otel_middleware(fresh_app.middleware_stack)
+
+    assert telemetry_calls == 2
+
+
+def test_configured_create_app_re_instruments_across_repeated_lifespans(
+    monkeypatch,
+) -> None:
+    from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
+
+    _patch_fake_otel_exporters(monkeypatch)
+
+    def _has_otel_middleware(stack: object) -> bool:
+        current = stack
+        while current is not None:
+            if isinstance(current, OpenTelemetryMiddleware):
+                return True
+            current = getattr(current, "app", None)
+        return False
+
+    otel_settings = build_runtime_settings(
+        otel_enabled=True, otel_protocol="http/protobuf"
+    )
+    configured_app = main_module.create_app(otel_settings)
+
+    for _ in range(2):
+        runtime = ApplicationRuntimeHarness(settings=otel_settings)
+        runtime.patch_main(monkeypatch, main_module)
+        monkeypatch.setattr(main_module, "settings", None)
+        monkeypatch.setattr(runtime.engine, "sync_engine", object(), raising=False)
+        with TestClient(configured_app):
+            assert configured_app.state.telemetry is not None
+            assert configured_app.state.settings is otel_settings
+            assert _has_otel_middleware(configured_app.middleware_stack)
+        assert not hasattr(configured_app.state, "telemetry")
+        assert not hasattr(configured_app.state, "settings")
+        assert not _has_otel_middleware(configured_app.middleware_stack)
+
+
+def test_lifespan_clears_app_state_even_when_shutdown_fails(monkeypatch) -> None:
+    runtime = ApplicationRuntimeHarness()
+    runtime.patch_main(monkeypatch, main_module)
+    app.state.telemetry = None
+
+    async def fail_close(_runtime):
+        raise RuntimeError("runtime close failed")
+
+    monkeypatch.setattr(main_module, "close_runtime", fail_close)
+    with pytest.raises(RuntimeError, match="runtime close failed"), TestClient(app):
+        pass
+
+    assert not hasattr(app.state, "telemetry")
+    assert not hasattr(app.state, "settings")
+    assert not hasattr(app.state, "session_factory")

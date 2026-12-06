@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from app.main import settings
+from app.core.config import get_settings
 from tests.conftest import (
     _destructive_schema_reset_enabled,
     _integration_settings,
     _is_disposable_database,
 )
+
+settings = get_settings()
 
 
 @pytest.mark.parametrize(

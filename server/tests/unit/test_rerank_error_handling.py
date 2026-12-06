@@ -84,7 +84,11 @@ async def test_retrieval_preserves_candidates_and_missing_fused_reporting(
     )
     retriever._rerank_client = reranker
     fused = await retriever.rerank_fused(
-        session, query_text="query", query_embedding=[1.0], fused_points=points
+        session,
+        query_text="query",
+        query_embedding=[1.0],
+        fused_points=points,
+        owner_id="test-owner",
     )
     assert fused == {
         "evidence_ids": [second, first, second],
@@ -121,35 +125,50 @@ async def test_shared_rerank_policy_order_metadata_and_fallback(monkeypatch) -> 
             ]
         )
     )
+    load_erm_mock = AsyncMock(
+        return_value={
+            first: SimpleNamespace(multiplier=0.5, state="penalized"),
+        }
+    )
     monkeypatch.setattr(
         retrieval,
         "load_erm_adjustments",
-        AsyncMock(
-            return_value={
-                first: SimpleNamespace(multiplier=0.5, state="penalized"),
-            }
-        ),
+        load_erm_mock,
     )
     retriever = retrieval.EvidenceRetriever(rerank_client=reranker)
     points = [
         SimpleNamespace(payload={"evidence_id": str(eid)}) for eid in (first, second)
     ]
     fused = await retriever.rerank_fused(
-        session, query_text="q", query_embedding=[1.0], fused_points=points
+        session,
+        query_text="q",
+        query_embedding=[1.0],
+        fused_points=points,
+        owner_id="test-owner",
     )
     assert fused["evidence_ids"] == [second, first]
     assert fused["metadata"][first] == {"erm_multiplier": 0.5, "erm_state": "penalized"}
-    candidates = await retriever.rerank_evidence_ids(session, "q", [first, second], 1)
+    assert load_erm_mock.await_args is not None
+    assert load_erm_mock.await_args.kwargs["owner_id"] == "test-owner"
+    candidates = await retriever.rerank_evidence_ids(
+        session, "q", [first, second], 1, owner_id="test-owner"
+    )
     assert candidates["evidence_ids"] == [second]
     assert candidates["candidates"][0]["document_title"] == "Second"
 
     reranker.rerank.side_effect = httpx.TimeoutException("timeout")
-    fallback = await retriever.rerank_evidence_ids(session, "q", [first, second], 1)
+    fallback = await retriever.rerank_evidence_ids(
+        session, "q", [first, second], 1, owner_id="test-owner"
+    )
     assert fallback["evidence_ids"] == [first]
     assert fallback["candidates"][0]["document_title"] == "First"
     assert fallback["metadata"] == {}
     reranker.rerank.side_effect = _status_error(400)
     with pytest.raises(httpx.HTTPStatusError):
         await retriever.rerank_fused(
-            session, query_text="q", query_embedding=[], fused_points=points
+            session,
+            query_text="q",
+            query_embedding=[],
+            fused_points=points,
+            owner_id="test-owner",
         )

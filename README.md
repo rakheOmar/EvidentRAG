@@ -171,19 +171,21 @@ Compose project:
 ```
 
 This requires the existing `evidentrag-docker-dev` PostgreSQL, Qdrant and Redis
-containers to be running. It never starts or creates containers or a second Compose
-project. If services are stopped, start those existing containers from the repository
-root with:
+containers to be running, plus the project's `rabbitmq` container (the script starts
+it if it is stopped). It never creates containers or a second Compose project. If
+services are stopped, start those existing containers from the repository root with:
 
 ```powershell
-docker compose --project-name evidentrag-docker-dev -f docker-compose.dev.yml start postgres qdrant redis
+docker compose --project-name evidentrag-docker-dev -f docker-compose.dev.yml start postgres qdrant redis rabbitmq
 ```
 
 The test runner exposes services on loopback ports for host-run tests, uses a dedicated
 `test_ownership` database, Redis DB 1 and a separate Qdrant collection, and
 creates/removes a temporary database for publication tests. Integration fixtures
 may reset the test database schema, never the app database. RabbitMQ integration
-tests run only when `RABBITMQ_TEST_URL` is set; otherwise they skip. The opt-in
+tests run against the project's `rabbitmq` service; this script sets
+`RABBITMQ_TEST_URL` (`amqp://guest:guest@127.0.0.1:5672/`) after checking
+`rabbitmq-diagnostics -q ping`, and they are skipped only when it is unset. The opt-in
 snapshot round-trip test is also skipped because it starts a separate disposable
 Compose project.
 

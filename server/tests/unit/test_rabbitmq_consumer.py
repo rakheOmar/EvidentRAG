@@ -249,3 +249,40 @@ def test_consumer_factory_binds_distinct_durable_queues_with_manual_ack(
         },
     ]
     assert all(entry[1] is consumer_module.AckPolicy.MANUAL for entry in registrations)
+
+
+def test_consumer_defaults_and_contracts_align_with_job_delivery_spec() -> None:
+    from uuid import uuid4
+
+    from app.infrastructure.messaging.contracts import (
+        JOB_DELIVERY_CONTRACTS,
+        build_job_delivery_envelope,
+        parse_job_delivery_payload,
+    )
+    from app.infrastructure.messaging.rabbitmq_consumer import RabbitMQConsumerSettings
+
+    settings = RabbitMQConsumerSettings(
+        url="amqp://broker",
+        exchange="jobs",
+        dead_letter_exchange="jobs.dead",
+    )
+    assert settings.query_routing_key == JOB_DELIVERY_CONTRACTS["query"].event_type
+    assert (
+        settings.ingestion_routing_key == JOB_DELIVERY_CONTRACTS["ingestion"].event_type
+    )
+
+    job_id = uuid4()
+    event_type, envelope = build_job_delivery_envelope(
+        job_id=job_id,
+        job_type="ingestion",
+        payload={"document_id": "doc-1", "trace_context": {"traceparent": "00-1"}},
+    )
+    assert event_type == "document.ingestion_requested"
+    assert parse_job_delivery_payload("ingestion", envelope) == (
+        "document.ingestion_requested",
+        "doc-1",
+        {"traceparent": "00-1"},
+    )
+
+    with pytest.raises(ValueError, match="unsupported job_type"):
+        build_job_delivery_envelope(job_id=job_id, job_type="unknown", payload={})

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from google.genai.errors import ClientError
 
+from app.infrastructure.qdrant.client import EvidenceVectorRecord
 from app.seed.seed_demo_data import (
     EXPECTED_THREAD_SCHEMA_TABLES,
     _embed_batch,
@@ -146,15 +147,15 @@ async def test_embed_batch_propagates_non_400_google_error() -> None:
 
 class _FakeQdrantStore:
     def __init__(self) -> None:
-        self.points: list[Any] | None = None
+        self.records: list[EvidenceVectorRecord] | None = None
         self.reset_called = False
         self.closed = False
 
     async def reset_collection(self) -> None:
         self.reset_called = True
 
-    async def upsert_points(self, points) -> None:
-        self.points = points
+    async def upsert_evidence(self, records) -> None:
+        self.records = list(records)
 
     async def close(self) -> None:
         self.closed = True
@@ -281,8 +282,8 @@ async def test_seed_demo_data_loads_demo_document(tmp_path: Path) -> None:
     assert session.rolled_back is False
     assert len(session.documents) == 2  # Source plus its Document Version
     assert len(session.evidence) == 2
-    assert qdrant_store.points is not None
-    assert len(qdrant_store.points) == 2
+    assert qdrant_store.records is not None
+    assert len(qdrant_store.records) == 2
     assert embedding_client.calls == [
         [
             "Transformers rely on attention.",
@@ -300,26 +301,24 @@ async def test_seed_demo_data_loads_demo_document(tmp_path: Path) -> None:
     assert first_evidence.document_id == document.id
     assert second_evidence.document_id == document.id
 
-    assert len(qdrant_store.points) == 2
-    first_point = qdrant_store.points[0]
-    assert uuid.UUID(str(first_point.id)) == first_evidence.id
-    assert "sparse" in first_point.vector
-    assert first_point.vector["dense"] == [1.0, 1.1]
-    assert hasattr(first_point.vector["sparse"], "indices")
-    assert hasattr(first_point.vector["sparse"], "values")
-    assert first_point.payload == {
-        "evidence_id": str(first_evidence.id),
-        "document_id": str(document.id),
-        "document_title": "Attention Is All You Need",
-        "document_slug": "attention-is-all-you-need",
-        "locator": "attention-is-all-you-need-p1-c0",
-        "page": 1,
-        "chunk_index": 0,
-        "context_header": "Passage from Attention Is All You Need, page 1.",
-        "source_id": str(document.source_id),
-        "owner_id": "demo-owner",
-        "eligible": True,
-    }
+    assert len(qdrant_store.records) == 2
+    first_record = qdrant_store.records[0]
+    assert uuid.UUID(first_record.evidence_id) == first_evidence.id
+    assert first_record == EvidenceVectorRecord(
+        evidence_id=str(first_evidence.id),
+        document_id=str(document.id),
+        document_title="Attention Is All You Need",
+        document_slug="attention-is-all-you-need",
+        source_id=str(document.source_id),
+        owner_id="demo-owner",
+        eligible=True,
+        dense_vector=[1.0, 1.1],
+        sparse_text="Transformers rely on attention.",
+        locator="attention-is-all-you-need-p1-c0",
+        page=1,
+        chunk_index=0,
+        context_header="Passage from Attention Is All You Need, page 1.",
+    )
 
 
 @pytest.mark.asyncio
@@ -377,7 +376,7 @@ async def test_seed_demo_data_rebuilds_sql_schema_before_reseeding(
     assert len(session.documents) == 2  # Source plus its Document Version
     assert len(session.evidence) == 1
     assert embedding_client.calls == [["Transformers rely on attention."]]
-    assert qdrant_store.points is not None
+    assert qdrant_store.records is not None
 
 
 @pytest.mark.asyncio
@@ -428,7 +427,7 @@ async def test_seed_demo_data_rolls_back_when_embedding_fails(tmp_path: Path) ->
 
     assert session.committed is False
     assert session.rolled_back is True
-    assert qdrant_store.points is None
+    assert qdrant_store.records is None
     assert qdrant_store.reset_called is True
     assert session.executed_statements == []
     assert len(engine.connection.callbacks) == 2
@@ -506,14 +505,11 @@ async def test_seed_demo_data_batches_embedding_requests(
 
     assert seeded_count == 1
     assert embedding_client.calls == [["first", "second"], ["third"]]
-    assert qdrant_store.points is not None
-    assert len(qdrant_store.points) == 3
-    for point in qdrant_store.points:
-        assert "dense" in point.vector
-        assert "sparse" in point.vector
-        assert hasattr(point.vector["sparse"], "indices")
-        assert hasattr(point.vector["sparse"], "values")
-    assert [point.vector["dense"] for point in qdrant_store.points] == [
+    assert qdrant_store.records is not None
+    assert len(qdrant_store.records) == 3
+    for record in qdrant_store.records:
+        assert record.sparse_text
+    assert [record.dense_vector for record in qdrant_store.records] == [
         [1.0, 1.1],
         [2.0, 2.1],
         [1.0, 1.1],
@@ -602,8 +598,8 @@ async def test_seed_demo_data_skips_bad_evidence_chunk_on_400(
         "attention-is-all-you-need-p1-c0",
         "attention-is-all-you-need-p1-c2",
     ]
-    assert qdrant_store.points is not None
-    assert len(qdrant_store.points) == 2
+    assert qdrant_store.records is not None
+    assert len(qdrant_store.records) == 2
 
 
 @pytest.mark.asyncio

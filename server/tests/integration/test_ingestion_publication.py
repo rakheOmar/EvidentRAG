@@ -328,3 +328,324 @@ async def test_delete_while_ingestion_fails_keeps_version_deleted(
     document = await client.get(f"/api/v1/documents/{uploaded.json()['id']}")
     assert document.json()["status"] == "deleted"
     assert document.json()["is_current"] is False
+
+
+class _SimulatedCrash(BaseException):
+    pass
+
+
+async def _qdrant_points_for_document(qdrant: QdrantStore, document_id: str) -> list:
+    from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+
+    points, _ = await qdrant._client.scroll(
+        qdrant._collection,
+        scroll_filter=Filter(
+            must=[
+                FieldCondition(key="document_id", match=MatchValue(value=document_id))
+            ]
+        ),
+        with_payload=True,
+        with_vectors=False,
+    )
+    return list(points)
+
+
+@pytest.mark.asyncio
+async def test_crash_after_publishing_commit_with_points_recovers_and_promotes(
+    publication_app, monkeypatch
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-first", "application/pdf")},
+    )
+    assert first.status_code == 201
+    v1_id = first.json()["id"]
+    await pipeline.run(v1_id)
+
+    second = await client.post(
+        "/api/v1/documents",
+        data={"source_key": first.json()["source_key"]},
+        files={"file": ("second.pdf", b"%PDF-second", "application/pdf")},
+    )
+    assert second.status_code == 201
+    v2_id = second.json()["id"]
+
+    original_finalize = pipeline._finalize_publication
+
+    async def crash_before_promotion(*_args, **_kwargs):
+        raise _SimulatedCrash("simulated worker SIGKILL before promotion")
+
+    monkeypatch.setattr(pipeline, "_finalize_publication", crash_before_promotion)
+    with pytest.raises(_SimulatedCrash):
+        await pipeline.run(v2_id)
+
+    v1 = (await client.get(f"/api/v1/documents/{v1_id}")).json()
+    v2 = (await client.get(f"/api/v1/documents/{v2_id}")).json()
+    assert v1["status"] == "ready"
+    assert v1["is_current"] is True
+    assert v2["status"] == "publishing"
+    assert v2["is_current"] is False
+
+    v1_points = await _qdrant_points_for_document(pipeline._qdrant_store, v1_id)
+    v2_points = await _qdrant_points_for_document(pipeline._qdrant_store, v2_id)
+    assert len(v1_points) == 1 and v1_points[0].payload["eligible"] is True
+    assert len(v2_points) == 1 and v2_points[0].payload["eligible"] is False
+
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    async with pipeline._session_factory() as session:
+        doc = await session.get(Document, UUID(v2_id))
+        assert doc is not None
+        doc.lease_until = datetime.now(UTC) - timedelta(seconds=10)
+        doc.updated_at = datetime.now(UTC) - timedelta(hours=1)
+        await session.commit()
+
+    monkeypatch.setattr(pipeline, "_finalize_publication", original_finalize)
+    monkeypatch.setattr(
+        ingestion_pipeline,
+        "_extract_pdf",
+        lambda _path: pytest.fail("should resume publishing without re-extracting"),
+    )
+
+    await pipeline.run(v2_id)
+
+    v1_after = (await client.get(f"/api/v1/documents/{v1_id}")).json()
+    v2_after = (await client.get(f"/api/v1/documents/{v2_id}")).json()
+    assert v1_after["status"] == "ready"
+    assert v1_after["is_current"] is False
+    assert v2_after["status"] == "ready"
+    assert v2_after["is_current"] is True
+
+    v1_points_after = await _qdrant_points_for_document(pipeline._qdrant_store, v1_id)
+    v2_points_after = await _qdrant_points_for_document(pipeline._qdrant_store, v2_id)
+    assert len(v1_points_after) == 1 and v1_points_after[0].payload["eligible"] is False
+    assert len(v2_points_after) == 1 and v2_points_after[0].payload["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_crash_after_publishing_commit_before_upsert_reprocesses_safely(
+    publication_app, monkeypatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    uploaded = await client.post(
+        "/api/v1/documents",
+        files={"file": ("doc.pdf", b"%PDF-doc", "application/pdf")},
+    )
+    assert uploaded.status_code == 201
+    doc_id = uploaded.json()["id"]
+
+    original_upsert = pipeline._qdrant_store.upsert_points
+
+    async def crash_during_upsert(_points):
+        raise _SimulatedCrash("simulated crash before Qdrant upsert")
+
+    monkeypatch.setattr(pipeline._qdrant_store, "upsert_points", crash_during_upsert)
+    with pytest.raises(_SimulatedCrash):
+        await pipeline.run(doc_id)
+
+    doc_mid = (await client.get(f"/api/v1/documents/{doc_id}")).json()
+    assert doc_mid["status"] == "publishing"
+    assert doc_mid["is_current"] is False
+    assert await _qdrant_points_for_document(pipeline._qdrant_store, doc_id) == []
+
+    async with pipeline._session_factory() as session:
+        doc = await session.get(Document, UUID(doc_id))
+        assert doc is not None
+        doc.lease_until = datetime.now(UTC) - timedelta(seconds=10)
+        doc.updated_at = datetime.now(UTC) - timedelta(hours=1)
+        await session.commit()
+
+    monkeypatch.setattr(pipeline._qdrant_store, "upsert_points", original_upsert)
+    await pipeline.run(doc_id)
+
+    doc_after = (await client.get(f"/api/v1/documents/{doc_id}")).json()
+    assert doc_after["status"] == "ready"
+    assert doc_after["is_current"] is True
+    points = await _qdrant_points_for_document(pipeline._qdrant_store, doc_id)
+    assert len(points) == 1 and points[0].payload["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_retry_after_evidence_insert_does_not_duplicate_evidence(
+    publication_app, monkeypatch
+) -> None:
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    uploaded = await client.post(
+        "/api/v1/documents",
+        files={"file": ("doc.pdf", b"%PDF-doc", "application/pdf")},
+    )
+    assert uploaded.status_code == 201
+    doc_id = uploaded.json()["id"]
+
+    original_upsert = pipeline._qdrant_store.upsert_points
+
+    async def fail_upsert(_points):
+        raise RuntimeError("qdrant unavailable")
+
+    monkeypatch.setattr(pipeline._qdrant_store, "upsert_points", fail_upsert)
+    with pytest.raises(RuntimeError, match="qdrant unavailable"):
+        await pipeline.run(doc_id)
+
+    failed_doc = (await client.get(f"/api/v1/documents/{doc_id}")).json()
+    assert failed_doc["status"] == "failed"
+
+    retry = await client.post(f"/api/v1/documents/{doc_id}/retries")
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "queued"
+
+    monkeypatch.setattr(pipeline._qdrant_store, "upsert_points", original_upsert)
+    await pipeline.run(doc_id)
+
+    ready_doc = (await client.get(f"/api/v1/documents/{doc_id}")).json()
+    assert ready_doc["status"] == "ready"
+    assert ready_doc["is_current"] is True
+    async with pipeline._session_factory() as session:
+        evidence_rows = list(
+            await session.scalars(
+                select(Evidence).where(Evidence.document_id == UUID(doc_id))
+            )
+        )
+        assert len(evidence_rows) == 1
+    points = await _qdrant_points_for_document(pipeline._qdrant_store, doc_id)
+    assert len(points) == 1 and points[0].payload["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_post_commit_reconciliation_failure_preserves_ready_and_eligibility(
+    publication_app, monkeypatch
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-first", "application/pdf")},
+    )
+    v1_id = first.json()["id"]
+    await pipeline.run(v1_id)
+
+    second = await client.post(
+        "/api/v1/documents",
+        data={"source_key": first.json()["source_key"]},
+        files={"file": ("second.pdf", b"%PDF-second", "application/pdf")},
+    )
+    v2_id = second.json()["id"]
+
+    original_set_eligibility = pipeline._qdrant_store.set_document_eligibility
+
+    async def fail_reconcile_on_v1(doc_id: str, eligible: bool) -> None:
+        if doc_id == v1_id and not eligible:
+            raise RuntimeError("qdrant reconciliation failed")
+        await original_set_eligibility(doc_id, eligible)
+
+    monkeypatch.setattr(
+        pipeline._qdrant_store, "set_document_eligibility", fail_reconcile_on_v1
+    )
+
+    with pytest.raises(RuntimeError, match="qdrant reconciliation failed"):
+        await pipeline.run(v2_id)
+
+    v2_after = (await client.get(f"/api/v1/documents/{v2_id}")).json()
+    assert v2_after["status"] == "ready"
+    assert v2_after["is_current"] is True
+    v2_points = await _qdrant_points_for_document(pipeline._qdrant_store, v2_id)
+    assert len(v2_points) == 1 and v2_points[0].payload["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_fenced_out_by_recovery_attempt(
+    publication_app, monkeypatch
+) -> None:
+    import threading
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    from sqlalchemy import select
+
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    uploaded = await client.post(
+        "/api/v1/documents",
+        files={"file": ("doc.pdf", b"%PDF-doc", "application/pdf")},
+    )
+    doc_id = uploaded.json()["id"]
+
+    loop = asyncio.get_running_loop()
+    worker1_entered = asyncio.Event()
+    release_worker1 = threading.Event()
+    calls = 0
+
+    def extract_with_pause(_path):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            loop.call_soon_threadsafe(worker1_entered.set)
+            assert release_worker1.wait(timeout=10)
+            return (
+                [ExtractedChunk("Stale worker passage.", "Header", 1)],
+                [],
+                1,
+                [],
+            )
+        return (
+            [ExtractedChunk("Recovery worker passage.", "Header", 1)],
+            [],
+            1,
+            [],
+        )
+
+    monkeypatch.setattr(ingestion_pipeline, "_extract_pdf", extract_with_pause)
+
+    worker1 = asyncio.create_task(pipeline.run(doc_id))
+    try:
+        entered_waiter = asyncio.create_task(worker1_entered.wait())
+        done, pending = await asyncio.wait(
+            {worker1, entered_waiter},
+            timeout=10,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            if task is not worker1:
+                task.cancel()
+        if worker1 in done:
+            await worker1
+            pytest.fail("worker1 exited before entering extraction")
+        assert entered_waiter in done, (
+            "timed out waiting for worker1 to enter extraction"
+        )
+
+        async with pipeline._session_factory() as session:
+            doc = await session.get(Document, UUID(doc_id))
+            assert doc is not None
+            doc.lease_until = datetime.now(UTC) - timedelta(seconds=10)
+            doc.updated_at = datetime.now(UTC) - timedelta(hours=1)
+            await session.commit()
+
+        await pipeline.run(doc_id)
+    finally:
+        release_worker1.set()
+        await worker1
+
+    doc_after = (await client.get(f"/api/v1/documents/{doc_id}")).json()
+    assert doc_after["status"] == "ready"
+    assert doc_after["is_current"] is True
+    async with pipeline._session_factory() as session:
+        evidence_rows = list(
+            await session.scalars(
+                select(Evidence).where(Evidence.document_id == UUID(doc_id))
+            )
+        )
+        assert [row.content for row in evidence_rows] == ["Recovery worker passage."]
+    points = await _qdrant_points_for_document(pipeline._qdrant_store, doc_id)
+    assert len(points) == 1 and points[0].payload["eligible"] is True

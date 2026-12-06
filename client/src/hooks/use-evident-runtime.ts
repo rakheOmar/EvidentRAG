@@ -21,12 +21,16 @@ import { setMessageEvidence } from "@/lib/evidence-store";
 import { convertEvidentMessage } from "@/lib/message-utils";
 import { setMessageSegments } from "@/lib/segments-store";
 import type {
+	AnswerDetail,
 	ContentPartsEvent,
+	ContextUsage,
 	DoneEventWithContentParts,
+	Evidence,
 	EvidentChatMessage,
 	HopProgressEvent,
 	ReasoningTraceEntry,
 	RouteSelectedEvent,
+	Segment,
 	ThreadMessage,
 	ThreadTurnResponse,
 } from "@/lib/types";
@@ -54,27 +58,10 @@ function toAssistantStatus(
 	return "running";
 }
 
-async function toRuntimeMessage(
-	message: ThreadMessage,
-): Promise<EvidentChatMessage> {
-	const answer = message.answer ?? null;
-	const contentParts: ThreadAssistantMessagePart[] =
-		message.role === "assistant"
-			? await toDisplayContentParts(
-					answer?.content_parts ??
-						(answer ? [{ text: answer.full_text, type: "text" }] : []),
-				)
-			: [{ text: message.content_text, type: "text" }];
-
-	if (answer?.segments) {
-		setMessageSegments(message.id, answer.segments);
-	}
-	if (answer?.evidence) {
-		setMessageEvidence(message.id, answer.evidence);
-	}
-
-	const reasoningTrace = answer?.reasoning_trace ?? [];
-	const hopProgress = reasoningTrace
+function extractHopProgress(
+	reasoningTrace: readonly ReasoningTraceEntry[],
+): HopProgressEvent[] {
+	return reasoningTrace
 		.filter(
 			(t): t is Extract<ReasoningTraceEntry, { type: "hop" }> =>
 				t.type === "hop",
@@ -84,20 +71,115 @@ async function toRuntimeMessage(
 			intermediate_answer: t.intermediate_answer,
 			sub_query: t.sub_query,
 		}));
+}
 
+interface HydratedAnswer {
+	contentParts: ThreadAssistantMessagePart[];
+	contextUsage: ContextUsage | undefined;
+	evidence: Evidence[] | undefined;
+	hopProgress: HopProgressEvent[];
+	reasoningTrace: ReasoningTraceEntry[] | undefined;
+	segments: Segment[] | undefined;
+}
+
+async function hydrateAnswerDetail(
+	answer: AnswerDetail,
+): Promise<HydratedAnswer> {
+	const rawParts = answer.content_parts ?? [
+		{ text: answer.full_text, type: "text" },
+	];
+	const contentParts = await toDisplayContentParts(rawParts);
+	const reasoningTrace = answer.reasoning_trace;
 	return {
 		contentParts,
-		contextUsage: answer?.context_usage ?? undefined,
+		contextUsage: answer.context_usage ?? undefined,
+		evidence: answer.evidence,
+		hopProgress: extractHopProgress(reasoningTrace ?? []),
+		reasoningTrace,
+		segments: answer.segments,
+	};
+}
+
+function applyAnswerStores(
+	messageId: string,
+	hydrated: Pick<HydratedAnswer, "evidence" | "segments">,
+) {
+	if (hydrated.segments) {
+		setMessageSegments(messageId, hydrated.segments);
+	}
+	if (hydrated.evidence) {
+		setMessageEvidence(messageId, hydrated.evidence);
+	}
+}
+
+function mergeHydratedAnswer(
+	entry: EvidentChatMessage,
+	hydrated: HydratedAnswer,
+	status?: EvidentChatMessage["status"],
+): EvidentChatMessage {
+	return {
+		...entry,
+		contentParts: hydrated.contentParts,
+		contextUsage: hydrated.contextUsage ?? entry.contextUsage,
+		hopProgress:
+			entry.hopProgress && entry.hopProgress.length > 0
+				? entry.hopProgress
+				: hydrated.hopProgress,
+		reasoningTrace: hydrated.reasoningTrace ?? entry.reasoningTrace,
+		...(status !== undefined && { status }),
+	};
+}
+
+interface HydratedRuntimeMessage {
+	hydrated: HydratedAnswer | null;
+	message: EvidentChatMessage;
+}
+
+async function toHydratedRuntimeMessage(
+	message: ThreadMessage,
+): Promise<HydratedRuntimeMessage> {
+	if (message.role !== "assistant") {
+		return {
+			hydrated: null,
+			message: {
+				contentParts: [{ text: message.content_text, type: "text" }],
+				createdAt: new Date(message.created_at),
+				hopProgress: [],
+				id: message.id,
+				messageId: message.id,
+				reasoningTrace: [],
+				role: message.role,
+				route: undefined,
+				status: toAssistantStatus(message),
+				subQueries: message.sub_queries,
+				threadId: message.thread_id,
+			},
+		};
+	}
+
+	const baseMessage: EvidentChatMessage = {
+		contentParts: [],
 		createdAt: new Date(message.created_at),
-		hopProgress,
+		hopProgress: [],
 		id: message.id,
 		messageId: message.id,
-		reasoningTrace,
+		reasoningTrace: [],
 		role: message.role,
 		route: message.selected_route ?? undefined,
 		status: toAssistantStatus(message),
 		subQueries: message.sub_queries,
 		threadId: message.thread_id,
+	};
+
+	const answer = message.answer ?? null;
+	if (!answer) {
+		return { hydrated: null, message: baseMessage };
+	}
+
+	const hydrated = await hydrateAnswerDetail(answer);
+	return {
+		hydrated,
+		message: mergeHydratedAnswer(baseMessage, hydrated),
 	};
 }
 
@@ -134,32 +216,80 @@ function replacePendingMessages(
 	return next;
 }
 
+type RunPhase = "idle" | "submitting" | "streaming" | "hydrating";
+
+interface RuntimeLifecycle {
+	activeThreadId: string | undefined;
+	eventSource: EventSource | null;
+	loadToken: number;
+	mounted: boolean;
+	runPhase: RunPhase;
+	runToken: number;
+}
+
 export function useEvidentRuntime() {
 	const navigate = useNavigate();
 	const { threadId: routeThreadId } = useParams<{ threadId?: string }>();
 	const [currentThreadId, setCurrentThreadId] = useState<string | undefined>();
 	const [isRunning, setIsRunning] = useState(false);
 	const [messages, setMessages] = useState<EvidentChatMessage[]>([]);
-	const eventSourceRef = useRef<EventSource | null>(null);
-	const submissionRef = useRef<{ phase: "idle" } | { phase: "submitting" }>({
-		phase: "idle",
+	const lifecycleRef = useRef<RuntimeLifecycle>({
+		activeThreadId: undefined,
+		eventSource: null,
+		loadToken: 0,
+		mounted: false,
+		runPhase: "idle",
+		runToken: 0,
 	});
-	const mountedRef = useRef(false);
-	const loadedThreadIdRef = useRef<string | undefined>(undefined);
 	const queryClient = useQueryClient();
 	const { notify } = useErrorFeedback();
 	const historyQuery = useThreadHistory();
 	const lastHistoryErrorRef = useRef<unknown>(null);
 
-	useEffect(() => {
-		mountedRef.current = true;
-		return () => {
-			mountedRef.current = false;
-			submissionRef.current = { phase: "idle" };
-			eventSourceRef.current?.close();
-			eventSourceRef.current = null;
-		};
+	const closeEventSource = useCallback((target?: EventSource) => {
+		const current = lifecycleRef.current.eventSource;
+		if (!current || (target && current !== target)) {
+			return;
+		}
+		current.close();
+		lifecycleRef.current.eventSource = null;
 	}, []);
+
+	const cancelActiveRun = useCallback(() => {
+		closeEventSource();
+		lifecycleRef.current.runToken += 1;
+		lifecycleRef.current.runPhase = "idle";
+	}, [closeEventSource]);
+
+	const isRunCurrent = useCallback((token: number) => {
+		return (
+			lifecycleRef.current.mounted && lifecycleRef.current.runToken === token
+		);
+	}, []);
+
+	const isLoadCurrent = useCallback((token: number) => {
+		return (
+			lifecycleRef.current.mounted && lifecycleRef.current.loadToken === token
+		);
+	}, []);
+
+	const resetThreadState = useCallback(() => {
+		cancelActiveRun();
+		lifecycleRef.current.loadToken += 1;
+		lifecycleRef.current.activeThreadId = undefined;
+		setCurrentThreadId(undefined);
+		setMessages([]);
+		setIsRunning(false);
+	}, [cancelActiveRun]);
+
+	useEffect(() => {
+		lifecycleRef.current.mounted = true;
+		return () => {
+			lifecycleRef.current.mounted = false;
+			cancelActiveRun();
+			lifecycleRef.current.loadToken += 1;
+		};
+	}, [cancelActiveRun]);
 
 	useEffect(() => {
 		if (
@@ -173,12 +303,10 @@ export function useEvidentRuntime() {
 
 	const onCancel = useCallback(async () => {
 		// This only disconnects the local observer; the server may still finish.
-		submissionRef.current = { phase: "idle" };
-		eventSourceRef.current?.close();
-		eventSourceRef.current = null;
+		cancelActiveRun();
 		setIsRunning(false);
 		await Promise.resolve();
-	}, []);
+	}, [cancelActiveRun]);
 
 	const setRuntimeMessages = useCallback(
 		(nextMessages: readonly EvidentChatMessage[]) => {
@@ -188,15 +316,9 @@ export function useEvidentRuntime() {
 	);
 
 	const onSwitchToNewThread = useCallback(() => {
-		submissionRef.current = { phase: "idle" };
-		eventSourceRef.current?.close();
-		eventSourceRef.current = null;
-		setCurrentThreadId(undefined);
-		setMessages([]);
-		setIsRunning(false);
-		loadedThreadIdRef.current = undefined;
+		resetThreadState();
 		navigate("/chat");
-	}, [navigate]);
+	}, [navigate, resetThreadState]);
 
 	const onSwitchToThread = useCallback(
 		(threadId: string) => {
@@ -209,35 +331,57 @@ export function useEvidentRuntime() {
 		// EvidentRAG does not expose thread deletion yet.
 	}, []);
 
-	const loadThread = useCallback(async (threadId: string) => {
-		const thread = await fetchThread(threadId);
-		const runtimeMessages = await Promise.all(
-			thread.messages.map(toRuntimeMessage),
-		);
-		loadedThreadIdRef.current = thread.id;
-		setCurrentThreadId(thread.id);
-		setIsRunning(
-			runtimeMessages.some((message) => message.status === "running"),
-		);
-		setMessages(runtimeMessages);
-	}, []);
+	const loadThread = useCallback(
+		async (threadId: string) => {
+			const loadToken = ++lifecycleRef.current.loadToken;
+			try {
+				const thread = await fetchThread(threadId);
+				if (!isLoadCurrent(loadToken)) {
+					return;
+				}
+				const hydratedMessages = await Promise.all(
+					thread.messages.map(toHydratedRuntimeMessage),
+				);
+				if (!isLoadCurrent(loadToken)) {
+					return;
+				}
+				for (const { hydrated, message } of hydratedMessages) {
+					if (hydrated) {
+						applyAnswerStores(message.id, hydrated);
+					}
+				}
+				const runtimeMessages = hydratedMessages.map(({ message }) => message);
+				lifecycleRef.current.activeThreadId = thread.id;
+				setCurrentThreadId(thread.id);
+				setIsRunning(
+					runtimeMessages.some((message) => message.status === "running"),
+				);
+				setMessages(runtimeMessages);
+			} catch (error: unknown) {
+				if (!isLoadCurrent(loadToken)) {
+					return;
+				}
+				lifecycleRef.current.activeThreadId = undefined;
+				notify(error);
+			}
+		},
+		[isLoadCurrent, notify],
+	);
 
 	useEffect(() => {
 		if (routeThreadId === undefined) {
-			loadedThreadIdRef.current = undefined;
-			setCurrentThreadId(undefined);
-			setMessages([]);
-			setIsRunning(false);
+			resetThreadState();
 			return;
 		}
-		if (loadedThreadIdRef.current === routeThreadId) {
+		if (lifecycleRef.current.activeThreadId === routeThreadId) {
 			return;
 		}
-		loadThread(routeThreadId).catch((error: unknown) => {
-			notify(error);
-			loadedThreadIdRef.current = undefined;
-		});
-	}, [loadThread, notify, routeThreadId]);
+		resetThreadState();
+		void loadThread(routeThreadId);
+		return () => {
+			lifecycleRef.current.loadToken += 1;
+		};
+	}, [loadThread, resetThreadState, routeThreadId]);
 
 	const onNew = useCallback(
 		async (message: AppendMessage) => {
@@ -271,8 +415,10 @@ export function useEvidentRuntime() {
 			]);
 
 			setIsRunning(true);
-			const submission = { phase: "submitting" } as const;
-			submissionRef.current = submission;
+			closeEventSource();
+			const runToken = ++lifecycleRef.current.runToken;
+			lifecycleRef.current.runPhase = "submitting";
+			lifecycleRef.current.loadToken += 1;
 
 			let response: ThreadTurnResponse;
 			try {
@@ -280,10 +426,10 @@ export function useEvidentRuntime() {
 					? await appendThreadMessage(currentThreadId, queryText)
 					: await createThread(queryText);
 			} catch (error: unknown) {
-				if (!mountedRef.current || submissionRef.current !== submission) {
+				if (!isRunCurrent(runToken)) {
 					return;
 				}
-				submissionRef.current = { phase: "idle" };
+				lifecycleRef.current.runPhase = "idle";
 				const appError = notify(error);
 				if (appError.presentation === "inline") {
 					setMessages((current) =>
@@ -301,13 +447,12 @@ export function useEvidentRuntime() {
 				setIsRunning(false);
 				return;
 			}
-			if (!mountedRef.current || submissionRef.current !== submission) {
+			if (!isRunCurrent(runToken)) {
 				return;
 			}
-			submissionRef.current = { phase: "idle" };
 
+			lifecycleRef.current.activeThreadId = response.thread.id;
 			setCurrentThreadId(response.thread.id);
-			loadedThreadIdRef.current = response.thread.id;
 			setMessages((current) =>
 				replacePendingMessages(current, response, queryText),
 			);
@@ -320,7 +465,8 @@ export function useEvidentRuntime() {
 			const eventSource = new EventSource(
 				`/api/v1/threads/${threadId}/messages/${assistantMessageId}/events`,
 			);
-			eventSourceRef.current = eventSource;
+			lifecycleRef.current.eventSource = eventSource;
+			lifecycleRef.current.runPhase = "streaming";
 
 			const updateAssistantMessage = (
 				updater: (message: EvidentChatMessage) => EvidentChatMessage,
@@ -335,6 +481,12 @@ export function useEvidentRuntime() {
 			eventSource.addEventListener(
 				"route_selected",
 				(event: MessageEvent<string>) => {
+					if (
+						!isRunCurrent(runToken) ||
+						lifecycleRef.current.runPhase !== "streaming"
+					) {
+						return;
+					}
 					const payload = JSON.parse(event.data) as RouteSelectedEvent;
 
 					updateAssistantMessage((entry) => ({
@@ -348,6 +500,12 @@ export function useEvidentRuntime() {
 			eventSource.addEventListener(
 				"hop_progress",
 				(event: MessageEvent<string>) => {
+					if (
+						!isRunCurrent(runToken) ||
+						lifecycleRef.current.runPhase !== "streaming"
+					) {
+						return;
+					}
 					const payload = JSON.parse(event.data) as HopProgressEvent;
 
 					const hopEntry: ReasoningTraceEntry = {
@@ -372,6 +530,12 @@ export function useEvidentRuntime() {
 			eventSource.addEventListener(
 				"content_parts",
 				(event: MessageEvent<string>) => {
+					if (
+						!isRunCurrent(runToken) ||
+						lifecycleRef.current.runPhase !== "streaming"
+					) {
+						return;
+					}
 					const payload = JSON.parse(event.data) as ContentPartsEvent;
 					const stepText = payload.parts
 						.filter((p) => p.type === "reasoning")
@@ -399,11 +563,15 @@ export function useEvidentRuntime() {
 			);
 
 			eventSource.addEventListener("done", (event: MessageEvent<string>) => {
-				eventSource.close();
-				if (eventSourceRef.current === eventSource) {
-					eventSourceRef.current = null;
+				if (
+					!isRunCurrent(runToken) ||
+					lifecycleRef.current.runPhase !== "streaming"
+				) {
+					return;
 				}
-				setIsRunning(false);
+				closeEventSource(eventSource);
+				lifecycleRef.current.runPhase = "hydrating";
+
 				(async () => {
 					const payload = JSON.parse(event.data) as DoneEventWithContentParts;
 
@@ -416,51 +584,33 @@ export function useEvidentRuntime() {
 							status: "error",
 						}));
 					} else {
-						if (payload.segments) {
-							setMessageSegments(assistantMessageId, payload.segments);
+						const hydrated = await hydrateAnswerDetail(payload);
+						if (!isRunCurrent(runToken)) {
+							return;
 						}
-						if (payload.evidence) {
-							setMessageEvidence(assistantMessageId, payload.evidence);
-						}
-						const displayParts = await toDisplayContentParts(
-							payload.content_parts,
+						applyAnswerStores(assistantMessageId, hydrated);
+						updateAssistantMessage((entry) =>
+							mergeHydratedAnswer(entry, hydrated, "complete"),
 						);
-						updateAssistantMessage((entry) => ({
-							...entry,
-							contentParts: displayParts,
-							contextUsage: payload.context_usage ?? entry.contextUsage,
-							hopProgress:
-								entry.hopProgress && entry.hopProgress.length > 0
-									? entry.hopProgress
-									: (payload.reasoning_trace ?? [])
-											.filter(
-												(
-													t,
-												): t is Extract<ReasoningTraceEntry, { type: "hop" }> =>
-													t.type === "hop",
-											)
-											.map((t) => ({
-												hop: t.hop,
-												intermediate_answer: t.intermediate_answer,
-												sub_query: t.sub_query,
-											})),
-							reasoningTrace: payload.reasoning_trace ?? entry.reasoningTrace,
-							status: "complete",
-						}));
 					}
 
+					lifecycleRef.current.runPhase = "idle";
+					setIsRunning(false);
 					queryClient.invalidateQueries({ queryKey: queryKeys.threads });
 					queryClient.invalidateQueries({
 						queryKey: queryKeys.thread(threadId),
 					});
 				})().catch((error: unknown) => {
+					if (!isRunCurrent(runToken)) {
+						return;
+					}
+					closeEventSource(eventSource);
+					lifecycleRef.current.runPhase = "idle";
 					updateAssistantMessage((entry) => ({
 						...entry,
 						contentParts: [{ text: asAppError(error).message, type: "text" }],
 						status: "error",
 					}));
-					eventSource.close();
-					eventSourceRef.current = null;
 					setIsRunning(false);
 				});
 			});
@@ -471,11 +621,26 @@ export function useEvidentRuntime() {
 				// recoverable without replacing the in-progress answer with an error.
 			});
 		},
-		[currentThreadId, navigate, notify, queryClient, routeThreadId],
+		[
+			closeEventSource,
+			currentThreadId,
+			isRunCurrent,
+			navigate,
+			notify,
+			queryClient,
+			routeThreadId,
+		],
 	);
 
 	useEffect(() => {
-		if (!(currentThreadId && !eventSourceRef.current)) {
+		if (
+			!(
+				currentThreadId &&
+				isRunning &&
+				!lifecycleRef.current.eventSource &&
+				lifecycleRef.current.runPhase === "idle"
+			)
+		) {
 			return;
 		}
 		const runningMessage = messages.find(
@@ -488,28 +653,40 @@ export function useEvidentRuntime() {
 			return;
 		}
 
+		const runToken = ++lifecycleRef.current.runToken;
+		lifecycleRef.current.runPhase = "streaming";
 		const eventSource = new EventSource(
 			`/api/v1/threads/${currentThreadId}/messages/${runningMessage.messageId}/events`,
 		);
-		eventSourceRef.current = eventSource;
+		lifecycleRef.current.eventSource = eventSource;
 		const handleDone = () => {
-			eventSource.close();
-			if (eventSourceRef.current === eventSource) {
-				eventSourceRef.current = null;
+			if (!isRunCurrent(runToken)) {
+				return;
 			}
+			closeEventSource(eventSource);
+			lifecycleRef.current.runPhase = "idle";
 			setIsRunning(false);
-			loadThread(currentThreadId).catch(notify);
+			void loadThread(currentThreadId);
 			queryClient.invalidateQueries({ queryKey: queryKeys.threads });
 		};
 		eventSource.addEventListener("done", handleDone);
 
 		return () => {
-			eventSource.close();
-			if (eventSourceRef.current === eventSource) {
-				eventSourceRef.current = null;
+			closeEventSource(eventSource);
+			if (lifecycleRef.current.runToken === runToken) {
+				lifecycleRef.current.runToken += 1;
+				lifecycleRef.current.runPhase = "idle";
 			}
 		};
-	}, [currentThreadId, loadThread, messages, notify, queryClient]);
+	}, [
+		closeEventSource,
+		currentThreadId,
+		isRunCurrent,
+		isRunning,
+		loadThread,
+		messages,
+		queryClient,
+	]);
 
 	const adapter = useMemo<ExternalStoreAdapter<EvidentChatMessage>>(
 		() => ({

@@ -8,11 +8,30 @@ from datetime import datetime
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import text
+from sqlalchemy import (
+    Boolean,
+    ColumnElement,
+    Select,
+    and_,
+    bindparam,
+    case,
+    func,
+    literal_column,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy import (
+    cast as sa_cast,
+)
+from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION
 from sqlalchemy.engine import CursorResult, RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.infrastructure.db.models import OutboxEvent
+
+MAX_FAILED_OUTBOX_LIMIT = 100
+MAX_STORED_ERROR_LENGTH = 2000
 
 
 @dataclass(frozen=True)
@@ -21,8 +40,6 @@ class OutboxMessage:
 
     event_id: UUID
     event_type: str
-    aggregate_type: str
-    aggregate_id: UUID
     payload: dict
 
 
@@ -83,24 +100,39 @@ def _failed_outbox_event(row: RowMapping) -> FailedOutboxEvent:
     )
 
 
+def _failed_outbox_where() -> ColumnElement[bool]:
+    return and_(
+        OutboxEvent.failed_at.is_not(None),
+        OutboxEvent.dispatched_at.is_(None),
+    )
+
+
+def _failed_outbox_select() -> Select[Any]:
+    return select(
+        OutboxEvent.id,
+        OutboxEvent.event_type,
+        OutboxEvent.failed_at,
+        OutboxEvent.retry_count,
+        OutboxEvent.last_error,
+    ).where(_failed_outbox_where())
+
+
+def _seconds_interval(seconds: float) -> ColumnElement[Any]:
+    return sa_cast(seconds, DOUBLE_PRECISION) * literal_column("interval '1 second'")
+
+
 async def list_failed_outbox_events(
     session: AsyncSession, *, limit: int = 50
 ) -> list[FailedOutboxEvent]:
     """Inspect at most 100 failed events without exposing payloads or secrets."""
-    if not 1 <= limit <= 100:
-        raise ValueError("limit must be between 1 and 100")
-    result = await session.execute(
-        text(
-            """
-            SELECT id, event_type, failed_at, retry_count, last_error
-            FROM outbox_events
-            WHERE failed_at IS NOT NULL AND dispatched_at IS NULL
-            ORDER BY failed_at, id
-            LIMIT :limit
-            """
-        ),
-        {"limit": limit},
+    if not 1 <= limit <= MAX_FAILED_OUTBOX_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_FAILED_OUTBOX_LIMIT}")
+    stmt = (
+        _failed_outbox_select()
+        .order_by(OutboxEvent.failed_at, OutboxEvent.id)
+        .limit(limit)
     )
+    result = await session.execute(stmt)
     return [_failed_outbox_event(row) for row in result.mappings()]
 
 
@@ -108,17 +140,8 @@ async def find_failed_outbox_event(
     session: AsyncSession, *, event_id: UUID
 ) -> FailedOutboxEvent | None:
     """Look up one failed event by ID, beyond the bounded list page."""
-    result = await session.execute(
-        text(
-            """
-            SELECT id, event_type, failed_at, retry_count, last_error
-            FROM outbox_events
-            WHERE id = :event_id
-              AND failed_at IS NOT NULL AND dispatched_at IS NULL
-            """
-        ),
-        {"event_id": event_id},
-    )
+    stmt = _failed_outbox_select().where(OutboxEvent.id == event_id)
+    result = await session.execute(stmt)
     row = result.mappings().one_or_none()
     return _failed_outbox_event(row) if row is not None else None
 
@@ -127,18 +150,23 @@ async def recover_failed_outbox_event(
     session: AsyncSession, *, event_id: UUID, failed_at: datetime, retry_count: int
 ) -> bool:
     """Reset exactly the observed failure; the caller owns the transaction."""
-    result = await session.execute(
-        text(
-            """
-            UPDATE outbox_events
-            SET failed_at = NULL, attempts = 0, available_at = now()
-            WHERE id = :event_id AND failed_at = :failed_at
-              AND retry_count = :retry_count AND dispatched_at IS NULL
-              AND lease_token IS NULL AND lease_until IS NULL
-            """
-        ),
-        {"event_id": event_id, "failed_at": failed_at, "retry_count": retry_count},
+    stmt = (
+        update(OutboxEvent)
+        .where(
+            OutboxEvent.id == event_id,
+            OutboxEvent.failed_at == failed_at,
+            OutboxEvent.retry_count == retry_count,
+            OutboxEvent.dispatched_at.is_(None),
+            OutboxEvent.lease_token.is_(None),
+            OutboxEvent.lease_until.is_(None),
+        )
+        .values(
+            failed_at=None,
+            attempts=0,
+            available_at=func.now(),
+        )
     )
+    result = await session.execute(stmt)
     return cast(CursorResult[Any], result).rowcount == 1
 
 
@@ -193,32 +221,42 @@ async def dispatch_outbox_batch(
     for _ in range(batch_size):
         lease_token = uuid4()
         async with session_factory() as session:
-            result = await session.execute(
-                text(
-                    """
-                    WITH picked AS (
-                        SELECT id
-                        FROM outbox_events
-                        WHERE dispatched_at IS NULL
-                          AND failed_at IS NULL
-                          AND available_at <= now()
-                          AND (lease_until IS NULL OR lease_until <= now())
-                        ORDER BY available_at, created_at, id
-                        LIMIT 1
-                        FOR UPDATE SKIP LOCKED
-                    )
-                    UPDATE outbox_events AS event
-                    SET lease_token = :lease_token,
-                        lease_until = now() + (:lease_seconds * interval '1 second')
-                    FROM picked
-                    WHERE event.id = picked.id
-                    RETURNING event.id, event.event_type, event.aggregate_type,
-                              event.aggregate_id, event.payload, event.attempts,
-                              event.retry_count
-                    """
-                ),
-                {"lease_seconds": lease_seconds, "lease_token": lease_token},
+            picked = (
+                select(OutboxEvent.id)
+                .where(
+                    OutboxEvent.dispatched_at.is_(None),
+                    OutboxEvent.failed_at.is_(None),
+                    OutboxEvent.available_at <= func.now(),
+                    or_(
+                        OutboxEvent.lease_until.is_(None),
+                        OutboxEvent.lease_until <= func.now(),
+                    ),
+                )
+                .order_by(
+                    OutboxEvent.available_at,
+                    OutboxEvent.created_at,
+                    OutboxEvent.id,
+                )
+                .limit(1)
+                .with_for_update(skip_locked=True)
+                .cte("picked")
             )
+            claim_stmt = (
+                update(OutboxEvent)
+                .where(OutboxEvent.id == picked.c.id)
+                .values(
+                    lease_token=lease_token,
+                    lease_until=func.now() + _seconds_interval(lease_seconds),
+                )
+                .returning(
+                    OutboxEvent.id,
+                    OutboxEvent.event_type,
+                    OutboxEvent.payload,
+                    OutboxEvent.attempts,
+                    OutboxEvent.retry_count,
+                )
+            )
+            result = await session.execute(claim_stmt)
             rows = result.mappings().all()
             await session.commit()
         if not rows:
@@ -227,8 +265,6 @@ async def dispatch_outbox_batch(
         envelope = OutboxMessage(
             event_id=row["id"],
             event_type=row["event_type"],
-            aggregate_type=row["aggregate_type"],
-            aggregate_id=row["aggregate_id"],
             payload=row["payload"],
         )
         try:
@@ -239,66 +275,62 @@ async def dispatch_outbox_batch(
             )
         except Exception as exc:  # noqa: BLE001 - publisher failures are adapter-specific
             diagnostic = (sanitize_outbox_error(f"{type(exc).__name__}: {exc}") or "")[
-                :2000
+                :MAX_STORED_ERROR_LENGTH
             ]
+            definitive = bindparam(
+                "definitive",
+                isinstance(exc, DefinitivePublishError),
+                type_=Boolean,
+            )
+            delay = _retry_delay(
+                row,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+            )
+            is_terminal = and_(definitive, OutboxEvent.attempts + 1 >= max_attempts)
             async with session_factory() as session:
-                await session.execute(
-                    text(
-                        """
-                        UPDATE outbox_events
-                        SET attempts = attempts
-                                + CASE WHEN :definitive THEN 1 ELSE 0 END,
-                            retry_count = retry_count + 1,
-                            available_at = CASE
-                                WHEN :definitive AND attempts + 1 >= :max_attempts
-                                    THEN available_at
-                                ELSE now() + (:delay * interval '1 second')
-                            END,
-                            failed_at = CASE
-                                WHEN :definitive AND attempts + 1 >= :max_attempts
-                                    THEN now()
-                                ELSE NULL
-                            END,
-                            last_error = :last_error,
-                            lease_token = NULL,
-                            lease_until = NULL
-                        WHERE id = :event_id AND lease_token = :lease_token
-                          AND dispatched_at IS NULL
-                        """
-                    ),
-                    {
-                        "event_id": envelope.event_id,
-                        "lease_token": lease_token,
-                        "max_attempts": max_attempts,
-                        "definitive": isinstance(exc, DefinitivePublishError),
-                        "delay": _retry_delay(
-                            row,
-                            base_backoff_seconds=base_backoff_seconds,
-                            max_backoff_seconds=max_backoff_seconds,
+                failure_stmt = (
+                    update(OutboxEvent)
+                    .where(
+                        OutboxEvent.id == envelope.event_id,
+                        OutboxEvent.lease_token == lease_token,
+                        OutboxEvent.dispatched_at.is_(None),
+                    )
+                    .values(
+                        attempts=OutboxEvent.attempts + case((definitive, 1), else_=0),
+                        retry_count=OutboxEvent.retry_count + 1,
+                        available_at=case(
+                            (is_terminal, OutboxEvent.available_at),
+                            else_=func.now() + _seconds_interval(delay),
                         ),
-                        "last_error": diagnostic,
-                    },
+                        failed_at=case((is_terminal, func.now()), else_=None),
+                        last_error=diagnostic,
+                        lease_token=None,
+                        lease_until=None,
+                    )
                 )
+                await session.execute(failure_stmt)
                 await session.commit()
             continue
 
         async with session_factory() as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE outbox_events
-                    SET dispatched_at = now(),
-                        lease_token = NULL,
-                        lease_until = NULL,
-                        last_error = NULL
-                    WHERE id = :event_id AND lease_token = :lease_token
-                      AND dispatched_at IS NULL
-                    """
-                ),
-                {"event_id": envelope.event_id, "lease_token": lease_token},
+            complete_stmt = (
+                update(OutboxEvent)
+                .where(
+                    OutboxEvent.id == envelope.event_id,
+                    OutboxEvent.lease_token == lease_token,
+                    OutboxEvent.dispatched_at.is_(None),
+                )
+                .values(
+                    dispatched_at=func.now(),
+                    lease_token=None,
+                    lease_until=None,
+                    last_error=None,
+                )
             )
+            result = await session.execute(complete_stmt)
             await session.commit()
-        delivered += int(result.rowcount == 1)
+        delivered += int(cast(CursorResult[Any], result).rowcount == 1)
     return delivered
 
 
@@ -318,4 +350,4 @@ def _retry_delay(
                 ceiling = max_backoff_seconds
                 break
             ceiling *= 2
-    return random.uniform(ceiling / 2, ceiling) if ceiling else 0
+    return random.uniform(ceiling / 2, ceiling)

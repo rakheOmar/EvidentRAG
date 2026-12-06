@@ -13,14 +13,21 @@ from tests.support.runtime_fakes import ApplicationRuntimeHarness
 
 
 def _runtime_context(**pipeline_dependencies: object) -> dict[str, object]:
-    return {
+    runtime_fields: dict[str, object] = {
         "session_factory": object(),
         "redis": object(),
         "embedding_client": object(),
         "qdrant_store": object(),
         "llm_client": object(),
-        **pipeline_dependencies,
+        "rerank_client": object(),
     }
+    extra_ctx: dict[str, object] = {}
+    for key, value in pipeline_dependencies.items():
+        if key in runtime_fields:
+            runtime_fields[key] = value
+        else:
+            extra_ctx[key] = value
+    return {"runtime": SimpleNamespace(**runtime_fields), **extra_ctx}
 
 
 @pytest.mark.asyncio
@@ -60,10 +67,19 @@ async def test_run_message_pipeline_builds_pipeline_from_ctx_and_runs_message(
     monkeypatch.setattr(worker_module, "QueryPipeline", FakeQueryPipeline)
 
     ctx = _runtime_context(rerank_client=object(), arag_router=object())
+    runtime = cast(Any, ctx["runtime"])
 
     await worker_module.run_message_pipeline(ctx, message_id)
 
-    assert captured["init_kwargs"] == ctx
+    assert captured["init_kwargs"] == {
+        "session_factory": runtime.session_factory,
+        "redis": runtime.redis,
+        "embedding_client": runtime.embedding_client,
+        "qdrant_store": runtime.qdrant_store,
+        "rerank_client": runtime.rerank_client,
+        "llm_client": runtime.llm_client,
+        "arag_router": ctx["arag_router"],
+    }
     assert captured["message_id"] == message_id
 
 
@@ -268,15 +284,13 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     assert bootstrap_runtime.redis is runtime.redis
     assert bootstrap_runtime.qdrant_store is runtime.qdrant_store
     assert bootstrap_runtime.engine is runtime.engine
+    assert bootstrap_runtime.session_factory is runtime.session_factory
+    assert bootstrap_runtime.embedding_client is runtime.embedding_client
+    assert bootstrap_runtime.llm_client is runtime.llm_client
+    assert bootstrap_runtime.rerank_client is runtime.rerank_client
     assert ctx == {
         "runtime": bootstrap_runtime,
-        "engine": runtime.engine,
-        "session_factory": runtime.session_factory,
-        "qdrant_store": runtime.qdrant_store,
-        "embedding_client": runtime.embedding_client,
-        "llm_client": runtime.llm_client,
-        "rerank_client": runtime.rerank_client,
-        "redis": runtime.redis,
+        "settings": runtime.settings,
         "arag_router": runtime.arag_router,
         "telemetry": runtime.telemetry,
     }
@@ -580,8 +594,10 @@ async def test_cleanup_deleted_documents_removes_expired_source_documents(
 
     await worker_module.cleanup_deleted_documents(
         {
-            "session_factory": FakeSessionFactory(),
-            "qdrant_store": FakeQdrantStore(),
+            **_runtime_context(
+                session_factory=FakeSessionFactory(),
+                qdrant_store=FakeQdrantStore(),
+            ),
             "document_storage": FakeStorage(),
         }
     )
@@ -598,3 +614,87 @@ async def test_cleanup_deleted_documents_removes_expired_source_documents(
         {"retention_days": 7},
         None,
     )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_document_eligibility_excludes_deleted_sources(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from app import worker as worker_module
+
+    live_source = SimpleNamespace(id=uuid.uuid4(), deleted_at=None)
+    deleted_source = SimpleNamespace(id=uuid.uuid4(), deleted_at=datetime.now(UTC))
+    current_doc = SimpleNamespace(id=uuid.uuid4(), status="ready", is_current=True)
+    stale_doc = SimpleNamespace(id=uuid.uuid4(), status="ready", is_current=False)
+    deleted_source_doc = SimpleNamespace(
+        id=uuid.uuid4(), status="ready", is_current=True
+    )
+    eligibility_calls: list[tuple[str, bool]] = []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def execute(self, statement):
+            return [
+                (current_doc, live_source),
+                (stale_doc, live_source),
+                (deleted_source_doc, deleted_source),
+            ]
+
+    class FakeQdrantStore:
+        async def set_document_eligibility(
+            self, document_id: str, eligible: bool
+        ) -> None:
+            eligibility_calls.append((document_id, eligible))
+
+    class FakeJobObservability:
+        def __init__(self, job_name, identity, trace_context) -> None:
+            self.wide_event = {"event": job_name, **identity}
+
+        def __enter__(self):
+            return self.wide_event
+
+        def __exit__(self, exc_type, exc, traceback):
+            return None
+
+    monkeypatch.setattr(worker_module, "_job_observability", FakeJobObservability)
+
+    await worker_module.reconcile_document_eligibility(
+        _runtime_context(
+            session_factory=lambda: FakeSession(),
+            qdrant_store=FakeQdrantStore(),
+        )
+    )
+
+    assert eligibility_calls == [
+        (str(current_doc.id), True),
+        (str(stale_doc.id), False),
+        (str(deleted_source_doc.id), False),
+    ]
+
+
+def test_importing_worker_has_no_settings_or_logging_side_effects(
+    monkeypatch,
+) -> None:
+    import importlib
+    import sys
+
+    import app.core.config as config_module
+    import app.core.logging as logging_module
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("import-time configuration must not run")
+
+    monkeypatch.setattr(config_module, "get_settings", fail)
+    monkeypatch.setattr(logging_module, "configure_logging", fail)
+    monkeypatch.delitem(sys.modules, "app.worker", raising=False)
+
+    worker_module = importlib.import_module("app.worker")
+    assert callable(worker_module.run_message_pipeline)
+    assert callable(worker_module.create_worker_settings)

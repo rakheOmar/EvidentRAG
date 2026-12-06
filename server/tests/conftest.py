@@ -11,7 +11,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from app import main as main_module
-from app.core.config import DatabaseSettings, Settings
+from app.core.config import DatabaseSettings, Settings, get_settings
 from app.infrastructure.db.session import create_engine
 
 
@@ -53,12 +53,13 @@ def _integration_settings(settings: Settings) -> Settings:
 
 def _test_client(*, reset_schema: bool) -> Iterator[TestClient]:
     original_settings = main_module.settings
-    main_module.settings = _integration_settings(original_settings)
+    resolved_settings = _integration_settings(original_settings or get_settings())
+    main_module.settings = resolved_settings
     try:
         if reset_schema:
 
             async def _reset_schema() -> None:
-                engine = create_engine(main_module.settings.db)
+                engine = create_engine(resolved_settings.db)
                 try:
                     async with engine.begin() as conn:
                         await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))

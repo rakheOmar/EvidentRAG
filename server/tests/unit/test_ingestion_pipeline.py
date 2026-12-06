@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -43,6 +44,9 @@ class _SessionContext:
         pass
 
     async def execute(self, statement) -> None:
+        pass
+
+    async def flush(self) -> None:
         pass
 
     async def commit(self) -> None:
@@ -200,23 +204,29 @@ class _Qdrant:
 
 
 @pytest.mark.asyncio
-async def test_abandoned_processing_does_not_destroy_a_live_attempt() -> None:
+@pytest.mark.parametrize("status", ["processing", "publishing"])
+async def test_active_lease_duplicate_delivery_does_not_destroy_live_attempt(
+    status: str,
+) -> None:
     document_id = uuid4()
+    now = datetime.now(UTC)
     document = SimpleNamespace(
         id=document_id,
         source_id=uuid4(),
-        status="processing",
+        status=status,
         is_current=False,
-        updated_at=datetime.now(UTC) - timedelta(hours=1),
+        lease_token=uuid4(),
+        lease_until=now + timedelta(minutes=5),
+        updated_at=now,
     )
 
     class Qdrant(_Qdrant):
         async def delete_document_points(self, document_id: str) -> None:
-            pytest.fail("an unfenced attempt must not delete document points")
+            pytest.fail("an active attempt must not delete document points")
 
     class Storage:
         def delete_tree(self, key: str) -> None:
-            pytest.fail("an unfenced attempt must not delete document assets")
+            pytest.fail("an active attempt must not delete document assets")
 
     qdrant = Qdrant()
     pipeline = DocumentIngestionPipeline(
@@ -227,51 +237,157 @@ async def test_abandoned_processing_does_not_destroy_a_live_attempt() -> None:
         storage=Storage(),
     )
 
-    with pytest.raises(RuntimeError, match="requires coordinated repair"):
-        await pipeline.run(str(document_id))
+    await pipeline.run(str(document_id))
 
-    assert document.status == "processing"
+    assert document.status == status
     assert qdrant.eligibility_calls == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age", [timedelta(seconds=1), timedelta(hours=1)])
-async def test_publication_retry_requires_coordinated_repair(age: timedelta) -> None:
+async def test_expired_processing_lease_recovers_and_cleans_prior_artifacts(
+    monkeypatch, tmp_path
+) -> None:
+    from app.application.ingestion.pipeline import ExtractedChunk
+    from app.infrastructure.storage.local import LocalDocumentStorage
+
     document_id = uuid4()
+    source_id = uuid4()
+    old_lease = uuid4()
+    storage = LocalDocumentStorage(str(tmp_path))
+    storage.write(f"originals/{document_id}.pdf", b"%PDF-test")
+    storage.write(f"assets/{document_id}/0.png", b"stale-asset")
+
     document = SimpleNamespace(
         id=document_id,
-        source_id=uuid4(),
-        status="publishing",
+        source_id=source_id,
+        version_number=1,
+        status="processing",
         is_current=False,
         warnings=[],
-        updated_at=datetime.now(UTC) - age,
-        storage_key="document.pdf",
-    )
-    previous = SimpleNamespace(
-        id=uuid4(), source_id=document.source_id, status="ready", is_current=True
+        page_count=0,
+        ingestion_progress=45,
+        ingestion_attempts=1,
+        lease_token=old_lease,
+        lease_until=datetime.now(UTC) - timedelta(seconds=10),
+        updated_at=datetime.now(UTC) - timedelta(hours=1),
+        storage_key=f"originals/{document_id}.pdf",
     )
 
     class Session(_SessionContext):
-        async def scalars(self, statement):
-            return [previous]
+        def __init__(self, doc) -> None:
+            super().__init__(doc)
+            self.added: list[Any] = []
 
-        async def execute(self, statement):
-            pass
+        def add(self, item) -> None:
+            self.added.append(item)
+
+        async def flush(self) -> None:
+            for item in self.added:
+                if getattr(item, "id", None) is None:
+                    item.id = uuid4()
+
+        async def scalars(self, statement):
+            return [self.document]
 
     class Qdrant(_Qdrant):
         def __init__(self) -> None:
             super().__init__()
             self.deleted: list[str] = []
+            self.upserted: list = []
 
-        async def delete_document_points(self, document_id: str) -> None:
-            self.deleted.append(document_id)
+        async def delete_document_points(self, doc_id: str) -> None:
+            self.deleted.append(doc_id)
 
-    class Storage:
-        def delete_tree(self, key: str) -> None:
-            pass
+        async def upsert_evidence(self, records) -> None:
+            self.upserted.extend(records)
 
-        def path(self, key: str):
-            raise RuntimeError("document unavailable for rebuild")
+    class Embeddings:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf",
+        lambda _path: (
+            [ExtractedChunk("Recovered passage for retrieval.", "Header", 1)],
+            [],
+            1,
+            [],
+        ),
+    )
+
+    qdrant = Qdrant()
+    session = Session(document)
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: session,
+        embedding_client=Embeddings(),
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=storage,
+    )
+
+    await pipeline.run(str(document_id))
+
+    assert qdrant.deleted == [str(document_id)]
+    assert not storage.path(f"assets/{document_id}/0.png").exists()
+    assert len(qdrant.upserted) == 1
+    assert qdrant.upserted[0].eligible is False
+    assert qdrant.upserted[0].owner_id == "test-owner"
+    assert qdrant.upserted[0].document_id == str(document_id)
+    assert document.status == "ready"
+    assert document.is_current is True
+    assert document.lease_token is None
+    assert document.lease_until is None
+    assert qdrant.eligibility_calls == [(str(document_id), True)]
+
+
+@pytest.mark.asyncio
+async def test_expired_publishing_resumes_when_qdrant_points_verified(
+    monkeypatch,
+) -> None:
+    document_id = uuid4()
+    source_id = uuid4()
+    evidence_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=source_id,
+        version_number=1,
+        status="publishing",
+        is_current=False,
+        warnings=[],
+        page_count=1,
+        ingestion_progress=45,
+        ingestion_attempts=1,
+        lease_token=uuid4(),
+        lease_until=datetime.now(UTC) - timedelta(seconds=10),
+        updated_at=datetime.now(UTC) - timedelta(hours=1),
+        storage_key="document.pdf",
+    )
+
+    class Session(_SessionContext):
+        async def scalars(self, statement):
+            sql = str(statement)
+            if "evidence" in sql.lower():
+                return [evidence_id]
+            return [self.document]
+
+    class Qdrant(_Qdrant):
+        def __init__(self) -> None:
+            super().__init__()
+            self.verified_calls: list[tuple[str, list[str]]] = []
+
+        async def has_document_points(
+            self, doc_id: str, expected_point_ids: list[str]
+        ) -> bool:
+            self.verified_calls.append((doc_id, expected_point_ids))
+            return True
+
+        async def delete_document_points(self, doc_id: str) -> None:
+            pytest.fail("verified publishing recovery must not delete valid points")
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf",
+        lambda _path: pytest.fail("verified publishing recovery must not re-extract"),
+    )
 
     qdrant = Qdrant()
     pipeline = DocumentIngestionPipeline(
@@ -279,16 +395,483 @@ async def test_publication_retry_requires_coordinated_repair(age: timedelta) -> 
         embedding_client=None,
         llm_client=None,
         qdrant_store=qdrant,
+        storage=None,
+    )
+
+    await pipeline.run(str(document_id))
+
+    assert qdrant.verified_calls == [(str(document_id), [str(evidence_id)])]
+    assert document.status == "ready"
+    assert document.is_current is True
+    assert document.lease_token is None
+    assert document.lease_until is None
+    assert qdrant.eligibility_calls == [(str(document_id), True)]
+
+
+@pytest.mark.asyncio
+async def test_expired_publishing_reprocesses_when_qdrant_points_missing(
+    monkeypatch, tmp_path
+) -> None:
+    from app.application.ingestion.pipeline import ExtractedChunk
+    from app.infrastructure.storage.local import LocalDocumentStorage
+
+    document_id = uuid4()
+    source_id = uuid4()
+    evidence_id = uuid4()
+    storage = LocalDocumentStorage(str(tmp_path))
+    storage.write(f"originals/{document_id}.pdf", b"%PDF-test")
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=source_id,
+        version_number=1,
+        status="publishing",
+        is_current=False,
+        warnings=[],
+        page_count=1,
+        ingestion_progress=45,
+        ingestion_attempts=1,
+        lease_token=uuid4(),
+        lease_until=datetime.now(UTC) - timedelta(seconds=10),
+        updated_at=datetime.now(UTC) - timedelta(hours=1),
+        storage_key=f"originals/{document_id}.pdf",
+    )
+
+    class Session(_SessionContext):
+        def __init__(self, doc) -> None:
+            super().__init__(doc)
+            self.added: list[Any] = []
+
+        def add(self, item) -> None:
+            self.added.append(item)
+
+        async def flush(self) -> None:
+            for item in self.added:
+                if getattr(item, "id", None) is None:
+                    item.id = uuid4()
+
+        async def scalars(self, statement):
+            sql = str(statement)
+            if "evidence" in sql.lower():
+                return [evidence_id]
+            return [self.document]
+
+    class Qdrant(_Qdrant):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deleted: list[str] = []
+            self.upserted: list = []
+
+        async def has_document_points(
+            self, doc_id: str, expected_point_ids: list[str]
+        ) -> bool:
+            return False
+
+        async def delete_document_points(self, doc_id: str) -> None:
+            self.deleted.append(doc_id)
+
+        async def upsert_evidence(self, records) -> None:
+            self.upserted.extend(records)
+
+    class Embeddings:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf",
+        lambda _path: (
+            [ExtractedChunk("Reprocessed passage for retrieval.", "Header", 1)],
+            [],
+            1,
+            [],
+        ),
+    )
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: Session(document),
+        embedding_client=Embeddings(),
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=storage,
+    )
+
+    await pipeline.run(str(document_id))
+
+    assert qdrant.deleted == [str(document_id)]
+    assert len(qdrant.upserted) == 1
+    assert qdrant.upserted[0].eligible is False
+    assert qdrant.upserted[0].owner_id == "test-owner"
+    assert qdrant.upserted[0].document_id == str(document_id)
+    assert document.status == "ready"
+    assert document.is_current is True
+    assert qdrant.eligibility_calls == [(str(document_id), True)]
+
+
+@pytest.mark.asyncio
+async def test_unpromoted_older_version_is_never_marked_eligible_in_qdrant(
+    monkeypatch, tmp_path
+) -> None:
+    from app.application.ingestion.pipeline import ExtractedChunk
+    from app.infrastructure.storage.local import LocalDocumentStorage
+
+    source_id = uuid4()
+    older_id = uuid4()
+    newer_id = uuid4()
+    storage = LocalDocumentStorage(str(tmp_path))
+    storage.write(f"originals/{older_id}.pdf", b"%PDF-old")
+    older = SimpleNamespace(
+        id=older_id,
+        source_id=source_id,
+        version_number=1,
+        status="queued",
+        is_current=False,
+        warnings=[],
+        page_count=0,
+        ingestion_progress=0,
+        ingestion_attempts=0,
+        lease_token=None,
+        lease_until=None,
+        updated_at=None,
+        storage_key=f"originals/{older_id}.pdf",
+    )
+    newer = SimpleNamespace(
+        id=newer_id,
+        source_id=source_id,
+        version_number=2,
+        status="ready",
+        is_current=True,
+    )
+
+    class Session(_SessionContext):
+        def __init__(self, doc) -> None:
+            super().__init__(doc)
+            self.added: list[Any] = []
+
+        def add(self, item) -> None:
+            self.added.append(item)
+
+        async def flush(self) -> None:
+            for item in self.added:
+                if getattr(item, "id", None) is None:
+                    item.id = uuid4()
+
+        async def scalars(self, statement):
+            return [older, newer]
+
+    class Qdrant(_Qdrant):
+        def __init__(self) -> None:
+            super().__init__()
+            self.upserted: list = []
+
+        async def upsert_evidence(self, records) -> None:
+            self.upserted.extend(records)
+
+    class Embeddings:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf",
+        lambda _path: (
+            [ExtractedChunk("Older passage.", "Header", 1)],
+            [],
+            1,
+            [],
+        ),
+    )
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: Session(older),
+        embedding_client=Embeddings(),
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=storage,
+    )
+
+    await pipeline.run(str(older_id))
+
+    assert older.status == "ready"
+    assert older.is_current is False
+    assert (str(older_id), True) not in qdrant.eligibility_calls
+    assert (str(older_id), False) in qdrant.eligibility_calls
+    assert (str(newer_id), True) in qdrant.eligibility_calls
+
+
+@pytest.mark.asyncio
+async def test_post_commit_reconciliation_failure_does_not_mark_ready_ineligible(
+    monkeypatch, tmp_path
+) -> None:
+    from app.application.ingestion.pipeline import ExtractedChunk
+    from app.infrastructure.storage.local import LocalDocumentStorage
+
+    document_id = uuid4()
+    source_id = uuid4()
+    storage = LocalDocumentStorage(str(tmp_path))
+    storage.write(f"originals/{document_id}.pdf", b"%PDF-test")
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=source_id,
+        version_number=1,
+        status="queued",
+        is_current=False,
+        warnings=[],
+        page_count=0,
+        ingestion_progress=0,
+        ingestion_attempts=0,
+        lease_token=None,
+        lease_until=None,
+        updated_at=None,
+        storage_key=f"originals/{document_id}.pdf",
+    )
+
+    class Session(_SessionContext):
+        def __init__(self, doc) -> None:
+            super().__init__(doc)
+            self.added: list[Any] = []
+
+        def add(self, item) -> None:
+            self.added.append(item)
+
+        async def flush(self) -> None:
+            for item in self.added:
+                if getattr(item, "id", None) is None:
+                    item.id = uuid4()
+
+        async def scalars(self, statement):
+            return [self.document]
+
+    class Qdrant(_Qdrant):
+        async def upsert_evidence(self, records) -> None:
+            pass
+
+        async def set_document_eligibility(
+            self, document_id: str, eligible: bool
+        ) -> None:
+            self.eligibility_calls.append((document_id, eligible))
+            raise RuntimeError("qdrant unavailable during reconcile")
+
+    class Embeddings:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf",
+        lambda _path: (
+            [ExtractedChunk("Passage for retrieval.", "Header", 1)],
+            [],
+            1,
+            [],
+        ),
+    )
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: Session(document),
+        embedding_client=Embeddings(),
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=storage,
+    )
+
+    with pytest.raises(RuntimeError, match="qdrant unavailable during reconcile"):
+        await pipeline.run(str(document_id))
+
+    assert document.status == "ready"
+    assert document.is_current is True
+    assert (str(document_id), False) not in qdrant.eligibility_calls
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_is_fenced_when_lease_is_superseded(
+    monkeypatch, tmp_path
+) -> None:
+    from app.application.ingestion.pipeline import ExtractedChunk
+    from app.infrastructure.storage.local import LocalDocumentStorage
+
+    document_id = uuid4()
+    source_id = uuid4()
+    storage = LocalDocumentStorage(str(tmp_path))
+    storage.write(f"originals/{document_id}.pdf", b"%PDF-test")
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=source_id,
+        version_number=1,
+        status="queued",
+        is_current=False,
+        warnings=[],
+        page_count=0,
+        ingestion_progress=0,
+        ingestion_attempts=0,
+        lease_token=None,
+        lease_until=None,
+        updated_at=None,
+        storage_key=f"originals/{document_id}.pdf",
+    )
+
+    superseding_lease = uuid4()
+
+    def extract_while_superseded(_path):
+        # Simulate another worker taking over after lease expiry.
+        document.lease_token = superseding_lease
+        document.lease_until = datetime.now(UTC) + timedelta(minutes=10)
+        return ([ExtractedChunk("Stale passage.", "Header", 1)], [], 1, [])
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf", extract_while_superseded
+    )
+
+    class Qdrant(_Qdrant):
+        async def upsert_evidence(self, records) -> None:
+            pytest.fail("stale worker must not upsert points")
+
+    class Embeddings:
+        async def embed_texts_async(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: _SessionContext(document),
+        embedding_client=Embeddings(),
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=storage,
+    )
+
+    await pipeline.run(str(document_id))
+
+    assert document.status == "processing"
+    assert document.lease_token == superseding_lease
+    assert qdrant.eligibility_calls == []
+
+
+@pytest.mark.asyncio
+async def test_claim_failure_before_lease_acquisition_does_not_mark_active_failed() -> (
+    None
+):
+    document_id = uuid4()
+    active_lease = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="processing",
+        is_current=False,
+        lease_token=active_lease,
+        lease_until=datetime.now(UTC) + timedelta(minutes=10),
+    )
+
+    class FailingClaimSession(_SessionContext):
+        async def scalar(self, statement):
+            raise RuntimeError("transient lock failure")
+
+    class Factory:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self):
+            self.calls += 1
+            if self.calls == 1:
+                return FailingClaimSession(document)
+            pytest.fail("must not open _mark_failed session without a claimed lease")
+
+    qdrant = _Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=Factory(),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=None,
+    )
+
+    with pytest.raises(RuntimeError, match="transient lock failure"):
+        await pipeline.run(str(document_id))
+
+    assert document.status == "processing"
+    assert document.lease_token == active_lease
+    assert qdrant.eligibility_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_status", ["failed", "publishing"])
+async def test_stale_lease_during_recovery_cleanup_does_not_delete_points_or_assets(
+    initial_status: str,
+) -> None:
+    document_id = uuid4()
+    source_id = uuid4()
+    superseding_lease = uuid4()
+    evidence_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=source_id,
+        version_number=1,
+        status=initial_status,
+        is_current=False,
+        warnings=[],
+        page_count=1,
+        ingestion_progress=45,
+        ingestion_attempts=1,
+        lease_token=uuid4() if initial_status == "publishing" else None,
+        lease_until=(
+            datetime.now(UTC) - timedelta(seconds=10)
+            if initial_status == "publishing"
+            else None
+        ),
+        updated_at=datetime.now(UTC) - timedelta(hours=1),
+        storage_key=f"originals/{document_id}.pdf",
+    )
+
+    class SupersedingSession(_SessionContext):
+        async def scalars(self, statement):
+            sql = str(statement)
+            if "evidence" in sql.lower():
+                return [evidence_id]
+            return [self.document]
+
+        async def commit(self) -> None:
+            # For failed -> processing cleanup path, simulate a superseding worker
+            # taking over and promoting the document right after _claim_attempt.
+            if initial_status == "failed" and document.status == "processing":
+                document.status = "ready"
+                document.is_current = True
+                document.lease_token = superseding_lease
+                document.lease_until = None
+
+    class Qdrant(_Qdrant):
+        async def has_document_points(
+            self, doc_id: str, expected_point_ids: list[str]
+        ) -> bool:
+            # Simulate a superseding worker recovering and promoting while
+            # the stalled worker is checking Qdrant outside any DB lock.
+            document.status = "ready"
+            document.is_current = True
+            document.lease_token = superseding_lease
+            document.lease_until = None
+            return False
+
+        async def delete_document_points(self, doc_id: str) -> None:
+            pytest.fail("stale worker must not delete Qdrant points before fencing")
+
+    class Storage:
+        def path(self, key: str) -> Path:
+            return Path(f"nonexistent/{key}")
+
+        def delete_tree(self, key: str) -> None:
+            pytest.fail("stale worker must not delete assets before fencing")
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: SupersedingSession(document),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
         storage=Storage(),
     )
 
-    with pytest.raises(RuntimeError, match="publication requires coordinated repair"):
-        await pipeline.run(str(document_id))
+    await pipeline.run(str(document_id))
 
-    assert previous.is_current
-    assert not document.is_current
-    assert document.status == "publishing"
-    assert qdrant.deleted == []
+    assert document.status == "ready"
+    assert document.is_current is True
+    assert document.lease_token == superseding_lease
     assert qdrant.eligibility_calls == []
 
 

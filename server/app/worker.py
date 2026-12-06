@@ -4,9 +4,8 @@ import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from time import perf_counter
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from arq import func
 from arq.connections import RedisSettings
@@ -16,14 +15,22 @@ from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind
 from sqlalchemy import select
 
+from app.application.documents.lifecycle import document_is_retrievable
 from app.application.ingestion.pipeline import DocumentIngestionPipeline
 from app.application.query_pipeline.arag_router import AragRouter
 from app.application.query_pipeline.query_pipeline import (
     NonRetryablePipelineError,
     QueryPipeline,
 )
-from app.core.bootstrap import CleanupStack, close_runtime, create_runtime
-from app.core.config import get_settings
+from app.core.bootstrap import (
+    close_runtime,
+    create_runtime,
+    load_model_catalog,
+    startup_configuration_fields,
+    teardown_resources,
+    wide_event_scope,
+)
+from app.core.config import Settings, get_settings
 from app.core.logging import (
     configure_logging,
     reset_request_id,
@@ -35,100 +42,65 @@ from app.core.telemetry import configure_telemetry, record_degradation
 from app.infrastructure.db.models import Document, Source
 from app.infrastructure.storage.local import LocalDocumentStorage
 
-settings = get_settings()
-configure_logging(settings)
+settings: Settings | None = None
 
 logger = logging.getLogger(__name__)
 
 
+def _resolve_settings(ctx: Mapping[str, Any] | None = None) -> Settings:
+    if settings is not None:
+        return settings
+    if ctx is not None and ctx.get("settings") is not None:
+        return ctx["settings"]
+    return get_settings()
+
+
 async def startup(ctx: dict) -> None:
-    started_at = perf_counter()
-    wide_event: dict[str, object] = {
-        "event": "worker_startup",
-        "configuration": {
-            "otel_enabled": settings.otel.enabled,
-            "otel_protocol": settings.otel.exporter_otlp_protocol,
-            "generation_model": settings.llm.generation_model,
-            "utility_model": settings.llm.utility_model,
-            "embedding_model": settings.embeddings.model,
-            "reranker_model": settings.reranker.model,
-        },
-    }
+    resolved_settings = _resolve_settings(ctx)
+    configure_logging(resolved_settings)
     telemetry = None
     runtime = None
-    wide_event_token = set_wide_event(wide_event)
 
     try:
-        telemetry = configure_telemetry(None, settings)
-        ctx["telemetry"] = telemetry
-        runtime = await create_runtime(settings, telemetry)
-        arag_router = AragRouter(llm_client=runtime.llm_client)
+        with wide_event_scope(
+            "worker_startup",
+            logger,
+            initial_fields={
+                "configuration": startup_configuration_fields(resolved_settings)
+            },
+            bind_context=True,
+        ) as wide_event:
+            telemetry = configure_telemetry(None, resolved_settings)
+            ctx["telemetry"] = telemetry
+            runtime = await create_runtime(resolved_settings, telemetry)
+            arag_router = AragRouter(llm_client=runtime.llm_client)
 
-        try:
-            runtime.llm_client.set_model_catalog(await runtime.llm_client.list_models())
-        except Exception as exc:  # noqa: BLE001 - startup tolerates unavailable model catalog
-            wide_event["model_catalog"] = {
-                "outcome": "degraded",
-                "error_type": type(exc).__name__,
-                "error_message": str(exc),
-            }
+            await load_model_catalog(runtime.llm_client, wide_event)
+            await runtime.qdrant_store.ensure_collection()
 
-        await runtime.qdrant_store.ensure_collection()
-
-        ctx["engine"] = runtime.engine
-        ctx["session_factory"] = runtime.session_factory
-        ctx["qdrant_store"] = runtime.qdrant_store
-        ctx["embedding_client"] = runtime.embedding_client
-        ctx["llm_client"] = runtime.llm_client
-        ctx["rerank_client"] = runtime.rerank_client
-        ctx["redis"] = runtime.redis
-        ctx["runtime"] = runtime
-        ctx["arag_router"] = arag_router
-        ctx["document_storage"] = LocalDocumentStorage(settings.ingestion.storage_path)
-
-        wide_event["outcome"] = "success"
+            ctx["runtime"] = runtime
+            ctx["settings"] = resolved_settings
+            ctx["arag_router"] = arag_router
+            ctx["document_storage"] = LocalDocumentStorage(
+                resolved_settings.ingestion.storage_path
+            )
     except BaseException as exc:
-        wide_event["outcome"] = "error"
-        wide_event["error_type"] = type(exc).__name__
-        wide_event["error_message"] = str(exc)
-        async with CleanupStack(exc) as cleanup:
-            if telemetry is not None:
-                cleanup.callback(telemetry.shutdown)
-            if runtime is not None:
-                cleanup.push_async_callback(partial(close_runtime, runtime))
+        await teardown_resources(
+            runtime=runtime,
+            telemetry=telemetry,
+            primary=exc,
+            close_runtime_fn=close_runtime,
+        )
         raise
-    finally:
-        wide_event["duration_ms"] = round((perf_counter() - started_at) * 1000, 2)
-        log = logger.error if wide_event.get("outcome") == "error" else logger.info
-        try:
-            log("worker_startup", extra={"wide_event": wide_event})
-        finally:
-            reset_wide_event(wide_event_token)
 
 
 async def shutdown(ctx: dict) -> None:
-    started_at = perf_counter()
-    wide_event: dict[str, object] = {"event": "worker_shutdown"}
-
-    try:
-        async with CleanupStack() as cleanup:
-            telemetry = ctx.get("telemetry")
-            if telemetry is not None:
-                cleanup.callback(telemetry.shutdown)
-            runtime = ctx.get("runtime")
-            if runtime is not None:
-                cleanup.push_async_callback(partial(close_runtime, runtime))
-
-        wide_event["outcome"] = "success"
-    except BaseException as exc:
-        wide_event["outcome"] = "error"
-        wide_event["error_type"] = type(exc).__name__
-        wide_event["error_message"] = str(exc)
-        raise
-    finally:
-        wide_event["duration_ms"] = round((perf_counter() - started_at) * 1000, 2)
-        log = logger.error if wide_event.get("outcome") == "error" else logger.info
-        log("worker_shutdown", extra={"wide_event": wide_event})
+    with wide_event_scope("worker_shutdown", logger):
+        await teardown_resources(
+            runtime=ctx.get("runtime"),
+            telemetry=ctx.get("telemetry"),
+            close_runtime_fn=close_runtime,
+        )
 
 
 async def run_message_pipeline(
@@ -143,13 +115,14 @@ async def run_message_pipeline(
         retryable_failures=True,
     ) as wide_event:
         try:
+            runtime = ctx["runtime"]
             pipeline = QueryPipeline(
-                session_factory=ctx["session_factory"],
-                redis=ctx["redis"],
-                embedding_client=ctx["embedding_client"],
-                qdrant_store=ctx["qdrant_store"],
-                rerank_client=ctx["rerank_client"],
-                llm_client=ctx["llm_client"],
+                session_factory=runtime.session_factory,
+                redis=runtime.redis,
+                embedding_client=runtime.embedding_client,
+                qdrant_store=runtime.qdrant_store,
+                rerank_client=runtime.rerank_client,
+                llm_client=runtime.llm_client,
                 arag_router=ctx.get("arag_router"),
             )
             await pipeline.run(message_id)
@@ -172,13 +145,15 @@ async def run_document_ingestion(
         trace_context,
         retryable_failures=True,
     ) as wide_event:
+        runtime = ctx["runtime"]
+        resolved_settings = _resolve_settings(ctx)
         pipeline = DocumentIngestionPipeline(
-            session_factory=ctx["session_factory"],
-            embedding_client=ctx["embedding_client"],
-            llm_client=ctx["llm_client"],
-            qdrant_store=ctx["qdrant_store"],
+            session_factory=runtime.session_factory,
+            embedding_client=runtime.embedding_client,
+            llm_client=runtime.llm_client,
+            qdrant_store=runtime.qdrant_store,
             storage=ctx["document_storage"],
-            processing_lease_seconds=settings.ingestion.job_timeout_seconds,
+            processing_lease_seconds=resolved_settings.ingestion.job_timeout_seconds,
         )
         await pipeline.run(document_id)
         wide_event["outcome"] = "success"
@@ -244,18 +219,19 @@ def _job_observability(
 
 
 async def cleanup_deleted_documents(ctx: dict) -> None:
+    resolved_settings = _resolve_settings(ctx)
+    retention_days = resolved_settings.ingestion.audit_retention_days
     with _job_observability(
         "deleted_document_cleanup",
-        {"retention_days": settings.ingestion.audit_retention_days},
+        {"retention_days": retention_days},
         None,
     ) as wide_event:
         deleted_sources = 0
         deleted_documents = 0
-        cutoff = datetime.now(UTC) - timedelta(
-            days=settings.ingestion.audit_retention_days
-        )
+        cutoff = datetime.now(UTC) - timedelta(days=retention_days)
+        runtime = ctx["runtime"]
         storage = ctx["document_storage"]
-        async with ctx["session_factory"]() as session:
+        async with runtime.session_factory() as session:
             sources = await session.scalars(
                 select(Source).where(
                     Source.deleted_at.is_not(None), Source.deleted_at <= cutoff
@@ -271,7 +247,7 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
                 for document in documents:
                     deleted_documents += 1
                     try:
-                        await ctx["qdrant_store"].delete_document_points(
+                        await runtime.qdrant_store.delete_document_points(
                             str(document.id)
                         )
                     except Exception as exc:  # noqa: BLE001 - cleanup continues after source failure
@@ -299,15 +275,19 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
     with _job_observability("document_eligibility_reconciliation", {}, None) as event:
         reconciled = 0
         failures = 0
-        async with ctx["session_factory"]() as session:
-            documents = list(await session.scalars(select(Document)))
-        for document in documents:
-            eligible = document.is_current and document.status in {
-                "ready",
-                "ready_with_warnings",
-            }
+        runtime = ctx["runtime"]
+        async with runtime.session_factory() as session:
+            rows = list(
+                await session.execute(
+                    select(Document, Source).join(
+                        Source, Source.id == Document.source_id
+                    )
+                )
+            )
+        for document, source in rows:
+            eligible = document_is_retrievable(document, source)
             try:
-                await ctx["qdrant_store"].set_document_eligibility(
+                await runtime.qdrant_store.set_document_eligibility(
                     str(document.id), eligible
                 )
                 reconciled += 1
@@ -323,19 +303,40 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
         event["outcome"] = "degraded" if failures else "success"
 
 
-class WorkerSettings:
-    functions: ClassVar[list] = [
-        run_message_pipeline,
-        func(
-            run_document_ingestion,
-            max_tries=settings.ingestion.retry_attempts,
-            timeout=settings.ingestion.job_timeout_seconds,
-        ),
-    ]
-    cron_jobs: ClassVar[list] = [
-        cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
-        cron(reconcile_document_eligibility, minute=0, unique=True),
-    ]
-    on_startup = staticmethod(startup)
-    on_shutdown = staticmethod(shutdown)
-    redis_settings = RedisSettings.from_dsn(settings.redis.url)
+def create_worker_settings(app_settings: Settings | None = None) -> type:
+    resolved_settings = app_settings or settings or get_settings()
+
+    class WorkerSettings:
+        functions: ClassVar[list] = [
+            run_message_pipeline,
+            func(
+                run_document_ingestion,
+                max_tries=resolved_settings.ingestion.retry_attempts,
+                timeout=resolved_settings.ingestion.job_timeout_seconds,
+            ),
+        ]
+        cron_jobs: ClassVar[list] = [
+            cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
+            cron(reconcile_document_eligibility, minute=0, unique=True),
+        ]
+        on_startup = staticmethod(startup)
+        on_shutdown = staticmethod(shutdown)
+        redis_settings = RedisSettings.from_dsn(resolved_settings.redis.url)
+
+    return WorkerSettings
+
+
+if TYPE_CHECKING:
+
+    class WorkerSettings:
+        functions: ClassVar[list]
+        cron_jobs: ClassVar[list]
+        on_startup: Any
+        on_shutdown: Any
+        redis_settings: RedisSettings
+
+
+def __getattr__(name: str) -> Any:
+    if name == "WorkerSettings":
+        return create_worker_settings()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

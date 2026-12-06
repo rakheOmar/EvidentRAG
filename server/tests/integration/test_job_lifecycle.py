@@ -16,6 +16,7 @@ from app.infrastructure.db.job_lifecycle import (
     complete_job,
     create_job,
     reconcile_expired_leases,
+    renew_job_lease,
 )
 from app.infrastructure.db.models import OutboxEvent
 from app.infrastructure.db.session import build_database_url
@@ -171,3 +172,72 @@ async def test_expired_lease_is_reclaimed_and_old_token_is_fenced(
         assert await complete_job(session, lease=first) is False
         assert await complete_job(session, lease=second) is True
         await session.commit()
+
+
+@pytest.mark.integration
+async def test_renew_job_lease_extends_active_lease_and_rejects_stale_or_non_running(
+    job_database: async_sessionmaker,
+) -> None:
+    job_id = uuid4()
+    async with job_database() as session:
+        await create_job(
+            session,
+            job_id=job_id,
+            job_type="query",
+            payload={"message_id": str(uuid4())},
+        )
+        await session.commit()
+
+    async with job_database() as session:
+        lease = await claim_job(session, job_id=job_id, lease_seconds=10)
+        assert lease is not None
+        await session.commit()
+
+        assert await renew_job_lease(session, lease=lease, lease_seconds=120) is True
+        await session.commit()
+
+        renewed_until = (
+            await session.execute(
+                text("SELECT lease_until FROM job_records WHERE id = :id"),
+                {"id": job_id},
+            )
+        ).scalar_one()
+        assert renewed_until > lease.lease_until
+
+        stale_lease = type(lease)(
+            job_id=lease.job_id,
+            token=uuid4(),
+            attempt=lease.attempt,
+            lease_until=lease.lease_until,
+        )
+        assert (
+            await renew_job_lease(session, lease=stale_lease, lease_seconds=300)
+            is False
+        )
+        await session.commit()
+
+        unchanged_until = (
+            await session.execute(
+                text("SELECT lease_until FROM job_records WHERE id = :id"),
+                {"id": job_id},
+            )
+        ).scalar_one()
+        assert unchanged_until == renewed_until
+
+        assert await complete_job(session, lease=lease) is True
+        await session.commit()
+        assert await renew_job_lease(session, lease=lease, lease_seconds=300) is False
+        await session.commit()
+
+        row = (
+            (
+                await session.execute(
+                    text("SELECT status, lease_until FROM job_records WHERE id = :id"),
+                    {"id": job_id},
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert row["status"] == "completed"
+        assert row["lease_until"] is None

@@ -448,33 +448,66 @@ def test_http_request_trace_is_parent_of_queued_worker_span() -> None:
                 "-c",
                 """
 import asyncio
-from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from fastapi.testclient import TestClient
+from app import main as main_module
 from app.main import app
 from app.worker import run_message_pipeline
 from tests.unit.test_thread_routes import _FakeSession, _FakeSessionFactory, _FakeJobQueue
 
-@asynccontextmanager
-async def no_external_startup(app):
-    yield
+class _FakeAsyncResource:
+    async def aclose(self) -> None:
+        return None
 
-app.router.lifespan_context = no_external_startup
-app.state.session_factory = _FakeSessionFactory(_FakeSession())
-app.state.job_queue = _FakeJobQueue()
-app.state.llm_client = None
+class _FakeQdrantStore:
+    async def ensure_collection(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+class _FakeLLMClient:
+    async def list_models(self) -> list[dict[str, object]]:
+        return []
+
+    async def generate(self, messages, model=None) -> str:
+        return "Trace thread"
+
+    async def close(self) -> None:
+        return None
+
+async def fake_create_runtime(_settings, _telemetry=None):
+    return SimpleNamespace(
+        engine=SimpleNamespace(dispose=_FakeAsyncResource().aclose),
+        session_factory=_FakeSessionFactory(_FakeSession()),
+        qdrant_store=_FakeQdrantStore(),
+        redis=_FakeAsyncResource(),
+        embedding_client=SimpleNamespace(close=lambda: None),
+        llm_client=_FakeLLMClient(),
+        rerank_client=_FakeLLMClient(),
+    )
+
+class _ClosableFakeJobQueue(_FakeJobQueue):
+    async def aclose(self) -> None:
+        return None
+
+main_module.upgrade_database = lambda _db: None
+main_module.create_runtime = fake_create_runtime
+main_module.ArqRedis.from_url = staticmethod(lambda _url: _ClosableFakeJobQueue())
+
 with TestClient(app) as client:
+    assert app.state.telemetry is not None
     response = client.post("/api/v1/threads", json={"content": "trace this request"})
     assert response.status_code == 201, response.text
-function, message_id, carrier = app.state.job_queue.calls[0]
-assert function == "run_message_pipeline"
-try:
-    asyncio.run(run_message_pipeline({}, message_id, carrier))
-except KeyError:
-    pass  # Missing external worker dependencies after the consumer span starts.
-else:
-    raise AssertionError("expected missing worker dependencies")
-assert app.state.telemetry is not None
-app.state.telemetry.shutdown()
+    function, message_id, carrier = app.state.job_queue.calls[0]
+    assert function == "run_message_pipeline"
+    try:
+        asyncio.run(run_message_pipeline({}, message_id, carrier))
+    except KeyError:
+        pass  # Missing external worker dependencies after the consumer span starts.
+    else:
+        raise AssertionError("expected missing worker dependencies")
+assert not hasattr(app.state, "telemetry")
 """,
             ],
             env={

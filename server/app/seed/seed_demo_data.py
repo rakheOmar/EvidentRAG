@@ -9,7 +9,6 @@ from pathlib import Path
 from time import perf_counter
 
 from google.genai.errors import ClientError
-from qdrant_client.http.models import PointStruct
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -19,7 +18,7 @@ from app.infrastructure.ai.scheduler import AIRequestScheduler
 from app.infrastructure.db.models import Base, Document, Evidence, Source
 from app.infrastructure.db.session import create_engine, create_session_factory
 from app.infrastructure.embeddings.embedding import EmbeddingClient
-from app.infrastructure.qdrant.client import QdrantStore
+from app.infrastructure.qdrant.client import EvidenceVectorRecord, QdrantStore
 
 DEFAULT_SEED_DIR = Path(__file__).with_name("demo-corpus")
 EMBEDDING_BATCH_SIZE = 16
@@ -207,32 +206,25 @@ async def seed_demo_data(
 
                     session.add_all(embedded_rows)
                     await session.flush()
-                    points = [
-                        PointStruct(
-                            id=str(evidence.id),
-                            vector={
-                                "dense": vector,
-                                "sparse": QdrantStore._text_to_sparse_vector(
-                                    evidence.content
-                                ),
-                            },
-                            payload={
-                                "evidence_id": str(evidence.id),
-                                "document_id": str(document.id),
-                                "document_title": document.title,
-                                "document_slug": document.slug,
-                                "source_id": str(document.source_id),
-                                "owner_id": source.owner_id,
-                                "eligible": True,
-                                "locator": evidence.locator,
-                                "page": evidence.page,
-                                "chunk_index": evidence.chunk_index,
-                                "context_header": evidence.context_header,
-                            },
+                    records = [
+                        EvidenceVectorRecord(
+                            evidence_id=str(evidence.id),
+                            document_id=str(document.id),
+                            document_title=document.title,
+                            document_slug=document.slug,
+                            source_id=str(document.source_id),
+                            owner_id=source.owner_id,
+                            eligible=True,
+                            dense_vector=vector,
+                            sparse_text=evidence.content,
+                            locator=evidence.locator,
+                            page=evidence.page,
+                            chunk_index=evidence.chunk_index,
+                            context_header=evidence.context_header,
                         )
                         for evidence, vector in zip(embedded_rows, vectors, strict=True)
                     ]
-                    await qdrant_store.upsert_points(points)
+                    await qdrant_store.upsert_evidence(records)
                     await session.commit()
                     seeded_count += 1
                     seeded_evidence_count += len(embedded_rows)

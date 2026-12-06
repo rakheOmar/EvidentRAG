@@ -4,8 +4,7 @@ import json
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import ClassVar, Protocol, cast
-from unittest.mock import AsyncMock
+from typing import Any, ClassVar, Protocol, cast
 
 import httpx
 import pytest
@@ -65,11 +64,9 @@ class _FakeSession:
         self.operations: list[str] = []
 
     async def scalar(self, statement):
-        text = str(statement)
-        if "FROM messages" in text and "messages.id" in text:
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is Message:
             return self.assistant_message
-        if "FROM answers" in text:
-            return None
         return None
 
     async def get(self, model, object_id) -> object | None:
@@ -400,14 +397,13 @@ async def test_parallel_routes_isolate_database_sessions(route: str) -> None:
     pipeline = RecordingPipeline(session_factory)
     main_session = object()
     message = cast(Message, type("MessageStub", (), {"id": uuid.uuid4()})())
-    route_method = getattr(pipeline, f"_run_{route}_route")
-
-    await route_method(
+    await pipeline._run_multi_query_route(
         main_session,
         message,
         "Compare BERT and transformers",
         None,
         ["BERT", "transformers"],
+        route=cast(Any, route),
         owner_id="test-owner",
     )
 
@@ -449,7 +445,7 @@ async def test_retrieval_scopes_qdrant_and_postgres_candidates_to_owner() -> Non
     from app.application.query_pipeline.retrieval import EvidenceRetriever
 
     owner_id = "owner-123"
-    evidence_id = uuid.uuid4()
+    owned_evidence, foreign_evidence = _make_rerank_evidence(2)
 
     class Embedding:
         async def embed_texts_async(self, _texts):
@@ -460,25 +456,27 @@ async def test_retrieval_scopes_qdrant_and_postgres_candidates_to_owner() -> Non
 
         async def hybrid_search(self, *, owner_id, **_kwargs):
             self.query_owner = owner_id
-            point = SimpleNamespace(payload={"evidence_id": str(evidence_id)})
-            return {"fused": [point]}
+            return [
+                SimpleNamespace(payload={"evidence_id": str(owned_evidence.id)}),
+                SimpleNamespace(payload={"evidence_id": str(foreign_evidence.id)}),
+            ]
 
     qdrant = Qdrant()
-    session = SimpleNamespace()
-    statements = []
-
-    async def execute(statement):
-        statements.append(str(statement))
-        return _FakeExecuteResult([evidence_id])
-
-    session.execute = execute
-    session.scalars = AsyncMock(return_value=[])
+    session = _RerankSession(
+        [owned_evidence, foreign_evidence],
+        evidence_owners={
+            owned_evidence.id: owner_id,
+            foreign_evidence.id: "other-owner",
+        },
+    )
     retriever = EvidenceRetriever(embedding_client=Embedding(), qdrant_store=qdrant)
 
-    await retriever.retrieve(session, "query", owner_id=owner_id, rerank=False)
+    outcome = await retriever.retrieve(
+        session, "query", owner_id=owner_id, rerank=False
+    )
 
     assert qdrant.query_owner == owner_id
-    assert any("sources.owner_id" in statement for statement in statements)
+    assert outcome["evidence_ids"] == [owned_evidence.id]
 
 
 @pytest.mark.asyncio
@@ -751,7 +749,7 @@ class _FakeQdrantStore:
         self.calls.append(
             {"query_text": query_text, "dense_vector": list(dense_vector)}
         )
-        return {"fused": list(self.points)}
+        return list(self.points)
 
 
 class _FakeRerankClient:
@@ -772,23 +770,70 @@ class _FakeRerankClient:
         ]
 
 
+def _extract_owner_and_ids(statement) -> tuple[str | None, set[uuid.UUID]]:
+    params = statement.compile().params
+    owner_id = next(
+        (str(value) for key, value in params.items() if key.startswith("owner_id")),
+        None,
+    )
+    ids: set[uuid.UUID] = set()
+    for value in params.values():
+        if isinstance(value, uuid.UUID):
+            ids.add(value)
+        elif isinstance(value, (list, tuple, set)):
+            ids.update(item for item in value if isinstance(item, uuid.UUID))
+    return owner_id, ids
+
+
 class _RerankSession:
-    def __init__(self, evidence, *, allowed_ids=None) -> None:
+    def __init__(
+        self,
+        evidence,
+        *,
+        allowed_ids=None,
+        evidence_owners: dict[uuid.UUID, str] | None = None,
+    ) -> None:
         self.rows = list(evidence)
         self.by_id = {row.id: row for row in evidence}
         self.allowed_ids = set(self.by_id) if allowed_ids is None else set(allowed_ids)
+        self.evidence_owners = evidence_owners
         self.added: list[object] = []
         self.get_calls: list[uuid.UUID] = []
 
+    def _matches_owner(self, evidence_id: uuid.UUID, owner_id: str | None) -> bool:
+        if self.evidence_owners is None:
+            return True
+        if owner_id is None:
+            return False
+        return self.evidence_owners.get(evidence_id) == owner_id
+
     async def scalars(self, statement):
-        if "FROM evidence" in str(statement):
-            return list(self.rows)
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is Evidence:
+            owner_id, requested_ids = _extract_owner_and_ids(statement)
+            return [
+                row
+                for row in self.rows
+                if (not requested_ids or row.id in requested_ids)
+                and self._matches_owner(row.id, owner_id)
+            ]
         return []
 
     async def execute(self, statement):
-        text = str(statement)
-        if "FROM evidence" in text and "JOIN sources" in text:
-            return _FakeExecuteResult([eid for eid in self.allowed_ids])
+        owner_id, requested_ids = _extract_owner_and_ids(statement)
+        selected = getattr(statement, "selected_columns", ())
+        is_evidence_id_query = statement.column_descriptions[0].get(
+            "entity"
+        ) is Evidence or (len(selected) == 1 and next(iter(selected)).name == "id")
+        if is_evidence_id_query:
+            return _FakeExecuteResult(
+                [
+                    eid
+                    for eid in self.allowed_ids
+                    if (not requested_ids or eid in requested_ids)
+                    and self._matches_owner(eid, owner_id)
+                ]
+            )
         return _FakeExecuteResult([])
 
     async def get(self, model, object_id):
@@ -846,8 +891,9 @@ async def _boost_second_evidence(monkeypatch, evidence) -> None:
 
     boosted_id = evidence[2].id
 
-    async def fake_load(session, *, query_embedding, evidence_ids):
+    async def fake_load(session, *, query_embedding, evidence_ids, owner_id):
         assert query_embedding == [1.0, 0.0]
+        assert owner_id == "test-owner"
         return {boosted_id: ErmAdjustment(multiplier=1.5, state="boost")}
 
     monkeypatch.setattr(retrieval_module, "load_erm_adjustments", fake_load)
@@ -892,7 +938,8 @@ async def test_simple_route_rerank_metadata_and_staged_candidates(monkeypatch) -
     ]
     assert evidence_payloads[0]["erm_multiplier"] == 1.5
     assert evidence_payloads[0]["erm_state"] == "boost"
-    assert "erm_state" not in evidence_payloads[1]
+    assert evidence_payloads[1]["erm_state"] is None
+    assert evidence_payloads[1]["erm_multiplier"] is None
 
     assert rerank.calls == [
         {
@@ -966,7 +1013,10 @@ async def test_simple_route_rerank_fallback_keeps_original_order_without_metadat
     assert [str(item["id"]) for item in evidence_payloads] == [
         str(row.id) for row in evidence
     ]
-    assert all("erm_state" not in item for item in evidence_payloads)
+    assert all(
+        item["erm_state"] is None and item["erm_multiplier"] is None
+        for item in evidence_payloads
+    )
     assert _staged_candidates(session, "reranked") == []
     assert _staged_candidates(session, "selected") == []
     assert any(
@@ -1093,7 +1143,11 @@ async def test_rerank_evidence_ids_returns_explicit_metadata(monkeypatch) -> Non
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.rerank_evidence_ids(
-        session, "query text", [row.id for row in evidence], top_n=2
+        session,
+        "query text",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -1125,7 +1179,11 @@ async def test_rerank_evidence_ids_fallback_keeps_candidates_without_metadata() 
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.rerank_evidence_ids(
-        session, "query text", [row.id for row in evidence], top_n=2
+        session,
+        "query text",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -1160,7 +1218,11 @@ async def test_retrieval_paths_without_rerank_client() -> None:
     assert outcome["metadata"] == {}
 
     reranked = await pipeline._retriever.rerank_evidence_ids(
-        session, "query", [row.id for row in evidence], top_n=2
+        session,
+        "query",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     assert reranked["evidence_ids"] == [evidence[0].id, evidence[1].id]
     assert reranked["candidates"] == []
@@ -1203,10 +1265,12 @@ async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None
         second_session, message, "query text", owner_id="test-owner"
     )
 
-    assert not hasattr(pipeline, "_last_erm_metadata")
     assert second_payload is not None
     second_evidence = cast(list[dict[str, object]], second_payload["evidence"])
-    assert all("erm_state" not in item for item in second_evidence)
+    assert all(
+        item["erm_state"] is None and item["erm_multiplier"] is None
+        for item in second_evidence
+    )
     assert _staged_candidates(second_session, "reranked") == []
 
 
@@ -1279,6 +1343,7 @@ async def test_retriever_rerank_fused_returns_ranked_results_without_staging(
         query_text="query text",
         query_embedding=[1.0, 0.0],
         fused_points=_make_rerank_points(evidence),
+        owner_id="test-owner",
     )
 
     assert [str(item) for item in outcome["evidence_ids"]] == [
@@ -1354,7 +1419,6 @@ async def test_stream_failure_marks_failed_and_publishes_error_done() -> None:
     assert done_data["content_parts"] == []
     assert done_data["message_id"] == str(assistant_message.id)
 
-    # The partial chunk was streamed to the client but must not be the final answer.
     assert any(
         event["event"] == "content_parts" and "Partial" in str(event["data"])
         for event in (
@@ -1438,13 +1502,13 @@ class _MissingEvidenceSession(_FakeSession):
         return await super().get(model, object_id)
 
     async def scalars(self, statement):
-        if "FROM evidence" in str(statement):
-            return SimpleNamespace(all=lambda: list(self.evidence_by_id.values()))
+        if statement.column_descriptions[0].get("entity") is Evidence:
+            return list(self.evidence_by_id.values())
         raise AssertionError(f"unexpected scalars query: {statement}")
 
     async def execute(self, statement):
-        text = str(statement)
-        if "FROM evidence" in text and "JOIN sources" in text:
+        selected = getattr(statement, "selected_columns", ())
+        if len(selected) == 1 and next(iter(selected)).name == "id":
             return _FakeExecuteResult(list(self.eligible_ids))
         return await super().execute(statement)
 
@@ -1455,12 +1519,12 @@ async def test_stale_evidence_hit_is_skipped_without_failing_the_answer(
 ) -> None:
     """Feasible missing-evidence behavior: an eligible Qdrant point whose row
     disappeared is degraded, not cited, and does not abort a valid answer."""
-    from app.application.query_pipeline import answer_generation as answer_module
+    from app.application.query_pipeline import retrieval as retrieval_module
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
     degradations: list[dict[str, object]] = []
     monkeypatch.setattr(
-        answer_module,
+        retrieval_module,
         "record_degradation",
         lambda name, **fields: degradations.append({"name": name, **fields}),
     )
@@ -1511,3 +1575,142 @@ async def test_stale_evidence_hit_is_skipped_without_failing_the_answer(
     assert degradations == [
         {"name": "missing_evidence", "evidence_id": str(missing_id)}
     ]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_and_rerank_exclude_foreign_owned_evidence() -> None:
+    from app.application.query_pipeline.retrieval import (
+        EvidenceRetriever,
+        load_evidence,
+    )
+
+    evidence = _make_rerank_evidence(2)
+    owned_row, foreign_row = evidence[0], evidence[1]
+    session = _RerankSession(
+        [owned_row, foreign_row],
+        evidence_owners={owned_row.id: "owner-a", foreign_row.id: "owner-b"},
+    )
+    retriever = EvidenceRetriever()
+
+    loaded = await load_evidence(
+        session, [owned_row.id, foreign_row.id], owner_id="owner-a"
+    )
+    assert list(loaded.keys()) == [owned_row.id]
+
+    no_rerank_outcome = await retriever.rerank_evidence_ids(
+        session,
+        "q",
+        [owned_row.id, foreign_row.id],
+        top_n=5,
+        owner_id="owner-a",
+    )
+    assert no_rerank_outcome["evidence_ids"] == [owned_row.id]
+
+    rerank = _FakeRerankClient([{"index": 0, "score": 0.9}])
+    retriever_with_rerank = EvidenceRetriever(rerank_client=rerank)
+    rerank_outcome = await retriever_with_rerank.rerank_evidence_ids(
+        session,
+        "q",
+        [owned_row.id, foreign_row.id],
+        top_n=5,
+        owner_id="owner-a",
+    )
+    assert rerank_outcome["evidence_ids"] == [owned_row.id]
+    assert rerank.calls[0]["documents"] == [owned_row.content]
+
+    fused_outcome = await retriever_with_rerank.rerank_fused(
+        session,
+        query_text="q",
+        query_embedding=[],
+        fused_points=_make_rerank_points([owned_row, foreign_row]),
+        owner_id="owner-a",
+    )
+    assert fused_outcome["evidence_ids"] == [owned_row.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "expected_metric_key"),
+    [
+        ("comparison", "comparison_entities"),
+        ("aggregation", "aggregation_reformulations"),
+    ],
+)
+async def test_multi_query_route_deduplicates_reranks_and_delegates(
+    route: str, expected_metric_key: str
+) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.application.query_pipeline.retrieval import (
+        EvidenceRetriever,
+        RerankOutcome,
+        RetrievalOutcome,
+    )
+
+    ev1, ev2, ev3 = _make_rerank_evidence(3)
+
+    class _FanOutRetriever(EvidenceRetriever):
+        def __init__(self) -> None:
+            super().__init__(rerank_client=object())
+            self.rerank_calls: list[dict[str, object]] = []
+
+        async def retrieve(self, session, query_text, **kwargs) -> RetrievalOutcome:
+            if query_text == "sq1":
+                ids = [ev1.id, ev2.id]
+            else:
+                ids = [ev2.id, ev3.id]
+            return {"evidence_ids": ids, "candidates": [], "metadata": {}}
+
+        async def rerank_evidence_ids(
+            self, session, query_text, evidence_ids, top_n, *, owner_id
+        ) -> RerankOutcome:
+            self.rerank_calls.append(
+                {
+                    "query_text": query_text,
+                    "evidence_ids": list(evidence_ids),
+                    "top_n": top_n,
+                    "owner_id": owner_id,
+                }
+            )
+            return {
+                "evidence_ids": [ev3.id, ev1.id],
+                "candidates": [],
+                "metadata": {},
+            }
+
+    session = _RerankSession([ev1, ev2, ev3])
+    llm = _FakeStreamingLLM('[{"text":"Synthesized.","evidence_ids":[]}]')
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(cast(Any, session)),
+        redis=_FakeRedis(),
+        llm_client=llm,
+    )
+    retriever = _FanOutRetriever()
+    pipeline._retriever = retriever
+    wide_event: dict[str, object] = {}
+    trace: list[dict[str, object]] = []
+    message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
+
+    payload = await pipeline._run_multi_query_route(
+        session,
+        message,
+        "main question",
+        None,
+        ["sq1", "sq2"],
+        route=cast(Any, route),
+        owner_id="owner-z",
+        wide_event=wide_event,
+        reasoning_trace=trace,
+    )
+
+    assert payload is not None
+    assert payload["full_text"] == "Synthesized."
+    assert retriever.rerank_calls == [
+        {
+            "query_text": "main question",
+            "evidence_ids": [ev1.id, ev2.id, ev3.id],
+            "top_n": 10,
+            "owner_id": "owner-z",
+        }
+    ]
+    assert wide_event[expected_metric_key] == 2
+    assert wide_event["retrieved_evidence_count"] == 2

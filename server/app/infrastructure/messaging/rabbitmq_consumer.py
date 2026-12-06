@@ -7,6 +7,11 @@ from typing import Any
 from faststream import AckPolicy
 from faststream.rabbit import RabbitBroker, RabbitExchange, RabbitMessage, RabbitQueue
 
+from app.infrastructure.messaging.contracts import (
+    JOB_DELIVERY_CONTRACTS,
+    parse_job_delivery_payload,
+)
+
 Worker = Callable[..., Awaitable[None]]
 
 
@@ -17,8 +22,8 @@ class RabbitMQConsumerSettings:
     dead_letter_exchange: str
     query_queue: str = "queries"
     ingestion_queue: str = "ingestion"
-    query_routing_key: str = "query.submitted"
-    ingestion_routing_key: str = "document.ingestion_requested"
+    query_routing_key: str = JOB_DELIVERY_CONTRACTS["query"].event_type
+    ingestion_routing_key: str = JOB_DELIVERY_CONTRACTS["ingestion"].event_type
     query_dead_letter_routing_key: str = "query.failed"
     ingestion_dead_letter_routing_key: str = "ingestion.failed"
 
@@ -57,44 +62,27 @@ class RabbitMQConsumerHandlers:
     async def handle_query(
         self, payload: Mapping[str, Any], message: RabbitMessage
     ) -> None:
-        await self._handle(payload, "message_id", self._query_worker, message)
+        await self._handle(payload, "query", self._query_worker, message)
 
     async def handle_ingestion(
         self, payload: Mapping[str, Any], message: RabbitMessage
     ) -> None:
-        await self._handle(payload, "document_id", self._ingestion_worker, message)
+        await self._handle(payload, "ingestion", self._ingestion_worker, message)
 
     async def _handle(
         self,
         payload: Mapping[str, Any],
-        identity_key: str,
+        job_type: str,
         worker: Worker,
         message: RabbitMessage,
     ) -> None:
         try:
-            identity = payload.get(identity_key)
-            if not isinstance(identity, str) or not identity:
-                raise ValueError(f"RabbitMQ payload requires {identity_key}")
-            trace_context = _trace_context_from_payload(payload)
+            _, identity, trace_context = parse_job_delivery_payload(job_type, payload)
             await worker(self._context, identity, trace_context)
         except Exception:
             await message.reject(requeue=False)
             raise
         await message.ack()
-
-
-def _trace_context_from_payload(
-    payload: Mapping[str, Any],
-) -> dict[str, str] | None:
-    trace_context = payload.get("trace_context")
-    if trace_context is None:
-        return None
-    if not isinstance(trace_context, Mapping) or any(
-        not isinstance(key, str) or not isinstance(value, str)
-        for key, value in trace_context.items()
-    ):
-        raise ValueError("RabbitMQ payload trace_context must map strings to strings")
-    return dict(trace_context)
 
 
 def create_rabbitmq_consumers(

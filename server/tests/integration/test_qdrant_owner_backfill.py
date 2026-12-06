@@ -13,6 +13,7 @@ from qdrant_client.http.models import (
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import app.infrastructure.qdrant.owner_backfill as owner_backfill_module
 from app.core.config import DatabaseSettings, QdrantSettings
 from app.infrastructure.db.models import Base, Document, Evidence, Source
 from app.infrastructure.db.session import build_database_url
@@ -122,11 +123,11 @@ async def test_backfill_resolves_mixed_owners_and_is_safe_across_pages() -> None
         raced_id = str(evidence_ids[1])
         did_race = False
 
-        # Use the production SQL resolver by invoking the real backfill entry point.
-        # The wrapper injects a concurrent owner write between selection and update.
-        original_method = store.backfill_missing_owners
+        original_backfill = owner_backfill_module.backfill_missing_owners
 
-        async def wrapped_backfill(resolve_owners, *, batch_size: int = 256) -> int:
+        async def wrapped_backfill(
+            qdrant_store: QdrantStore, resolve_owners, *, batch_size: int = 256
+        ) -> int:
             async def wrapped_resolver(ids: list[str]) -> dict[str, str]:
                 nonlocal did_race
                 if not did_race and raced_id in ids:
@@ -139,10 +140,17 @@ async def test_backfill_resolves_mixed_owners_and_is_safe_across_pages() -> None
                     )
                 return await resolve_owners(ids)
 
-            return await original_method(wrapped_resolver, batch_size=batch_size)
+            return await original_backfill(
+                qdrant_store, wrapped_resolver, batch_size=batch_size
+            )
 
-        store.backfill_missing_owners = wrapped_backfill  # type: ignore[method-assign]
-        submitted = await backfill_legacy_owners(session_factory, store, batch_size=2)
+        owner_backfill_module.backfill_missing_owners = wrapped_backfill
+        try:
+            submitted = await backfill_legacy_owners(
+                session_factory, store, batch_size=2
+            )
+        finally:
+            owner_backfill_module.backfill_missing_owners = original_backfill
         assert submitted == 6
         assert did_race
 
@@ -162,8 +170,6 @@ async def test_backfill_resolves_mixed_owners_and_is_safe_across_pages() -> None
             )
         assert owners[str(evidence_ids[6])] == "already-owned"
 
-        # No missing-owner points remain; repeating the real command is idempotent.
-        store.backfill_missing_owners = original_method  # type: ignore[method-assign]
         assert await backfill_legacy_owners(session_factory, store, batch_size=2) == 0
 
         # Verify the real server's IsEmpty semantics: missing/null and an empty

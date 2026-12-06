@@ -72,9 +72,12 @@ def _sse_done_event(
                         "document_slug": f"evidence-doc-{thread_id[-8:]}",
                         "page": 1,
                         "context_header": "Passage from Evidence Doc, page 1.",
+                        "erm_state": None,
+                        "erm_multiplier": None,
                         "kind": "text",
                         "asset_key": None,
                         "asset_url": None,
+                        "bounding_box": None,
                     }
                 },
                 "filename": f"evidence-doc-{thread_id[-8:]}.txt",
@@ -263,52 +266,6 @@ def test_get_message_events_replays_done_for_completed_message(client) -> None:
     assert actual_payload["evidence"] == expected_payload["evidence"]
     assert actual_payload["content_parts"] == expected_payload["content_parts"]
     assert actual_payload["error"] is False
-
-
-def test_thread_citation_hydration_excludes_foreign_owned_source(client) -> None:
-    create_response = client.post(
-        "/api/v1/threads", json={"content": "What does this document say?"}
-    )
-    thread_id = create_response.json()["thread"]["id"]
-    message_id = create_response.json()["assistant_message"]["id"]
-    _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
-
-    session_factory = client.app.state.session_factory
-
-    async def _change_owner() -> None:
-        async with session_factory() as session:
-            source = await session.scalar(
-                select(Source).where(
-                    Source.source_key == f"integration:{thread_id[-8:]}"
-                )
-            )
-            assert source is not None
-            source.owner_id = "another-owner"
-            await session.commit()
-
-    client.portal.call(_change_owner)
-
-    history = client.get(f"/api/v1/threads/{thread_id}")
-    assert history.status_code == 200
-    answer = next(
-        message["answer"]
-        for message in history.json()["messages"]
-        if message["role"] == "assistant"
-    )
-    assert answer["evidence"] == []
-
-    with client.stream(
-        "GET",
-        f"/api/v1/threads/{thread_id}/messages/{message_id}/events",
-    ) as replay:
-        replay_body = b"".join(replay.iter_bytes()).decode("utf-8")
-    replay_answer = _parse_sse_done_event(replay_body)
-    assert replay_answer["evidence"] == []
-    replay_segments = replay_answer["segments"]
-    assert isinstance(replay_segments, list) and replay_segments
-    replay_segment = replay_segments[0]
-    assert isinstance(replay_segment, dict)
-    assert replay_segment["evidence_ids"] == []
 
 
 def test_thread_api_filters_foreign_citations_and_reasoning_candidates(
@@ -827,3 +784,34 @@ def test_thread_api_is_scoped_to_demo_owner_and_ignores_owner_input(client) -> N
         ).status_code
         == 404
     )
+
+
+def test_thread_turn_submission_rejects_missing_job_queue_without_orphans(
+    client,
+) -> None:
+    created = client.post("/api/v1/threads", json={"content": "Seed thread"})
+    assert created.status_code == 201
+    seed_thread_id = created.json()["thread"]["id"]
+
+    original_queue = client.app.state.job_queue
+    client.app.state.job_queue = None
+    try:
+        create_fail = client.post("/api/v1/threads", json={"content": "Orphan thread"})
+        assert create_fail.status_code == 503
+
+        append_fail = client.post(
+            f"/api/v1/threads/{seed_thread_id}/messages",
+            json={"content": "Orphan turn"},
+        )
+        assert append_fail.status_code == 503
+    finally:
+        client.app.state.job_queue = original_queue
+
+    async def _assert_no_orphans() -> None:
+        async with client.app.state.session_factory() as session:
+            threads = list(await session.scalars(select(Thread)))
+            messages = list(await session.scalars(select(Message)))
+            assert len(threads) == 1
+            assert len(messages) == 2
+
+    client.portal.call(_assert_no_orphans)

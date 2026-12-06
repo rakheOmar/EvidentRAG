@@ -48,19 +48,6 @@ async def test_publish_rejects_missing_or_negative_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_publish_accepts_positive_ack_confirmation() -> None:
-    publisher = RabbitMQPublisher(
-        broker=Broker(confirmation=Basic.Ack(delivery_tag=1)), exchange="jobs"
-    )
-
-    await publisher.publish(
-        event_type="query.submitted",
-        message_id="event-123",
-        payload={"message_id": "message-456"},
-    )
-
-
-@pytest.mark.asyncio
 async def test_publish_sends_persistent_mandatory_confirmed_message() -> None:
     broker = Broker()
     publisher = RabbitMQPublisher(broker=broker, exchange="jobs")

@@ -4,6 +4,8 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/errors";
+import { getMessageEvidence } from "@/lib/evidence-store";
+import { getMessageSegments } from "@/lib/segments-store";
 import type {
 	EvidentChatMessage,
 	ThreadDetail,
@@ -573,5 +575,692 @@ describe("useEvidentRuntime", () => {
 			});
 		});
 		expect(eventSource.close).not.toHaveBeenCalled();
+	});
+
+	it("ignores stale thread load results after rapid thread switches", async () => {
+		let resolveFirstThread: (detail: ThreadDetail) => void = () => {};
+		fetchThreadMock.mockImplementation((threadId: string) => {
+			if (threadId === "thread-1") {
+				return new Promise<ThreadDetail>((resolve) => {
+					resolveFirstThread = resolve;
+				});
+			}
+			const secondTurn = makeTurnResponse({
+				thread: makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+			});
+			return Promise.resolve({
+				...makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+				messages: [
+					{ ...secondTurn.user_message, thread_id: "thread-2" },
+					{
+						...secondTurn.assistant_message,
+						answer: {
+							content_parts: [{ text: "Second thread answer", type: "text" }],
+							evidence: [],
+							full_text: "Second thread answer",
+							id: "answer-2",
+							message_id: "assistant-2",
+							reasoning_trace: [],
+							segments: [],
+						},
+						id: "assistant-2",
+						status: "completed",
+						thread_id: "thread-2",
+					},
+				],
+			} satisfies ThreadDetail);
+		});
+
+		routeThreadId = "thread-1";
+		const { rerender, result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await waitFor(() => {
+			expect(fetchThreadMock).toHaveBeenCalledWith("thread-1");
+		});
+
+		routeThreadId = "thread-2";
+		rerender();
+
+		await waitFor(() => {
+			expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+				"thread-2",
+			);
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "Second thread answer", type: "text" },
+			]);
+		});
+
+		const firstTurn = makeTurnResponse();
+		await act(async () => {
+			resolveFirstThread({
+				...makeThreadSummary({ id: "thread-1", title: "Thread 1" }),
+				messages: [
+					firstTurn.user_message,
+					{
+						...firstTurn.assistant_message,
+						answer: {
+							content_parts: [{ text: "First thread answer", type: "text" }],
+							evidence: [],
+							full_text: "First thread answer",
+							id: "answer-1",
+							message_id: "assistant-1",
+							reasoning_trace: [],
+							segments: [],
+						},
+						status: "completed",
+					},
+				],
+			});
+			await Promise.resolve();
+		});
+
+		expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+			"thread-2",
+		);
+		expect(result.current.messages[1]?.contentParts).toEqual([
+			{ text: "Second thread answer", type: "text" },
+		]);
+	});
+
+	it("reloads thread-1 when switching thread-1 -> thread-2 -> thread-1 before thread-2 finishes", async () => {
+		let resolveSecondThread: (detail: ThreadDetail) => void = () => {};
+		const firstTurn = makeTurnResponse();
+		const firstDetail: ThreadDetail = {
+			...makeThreadSummary({ id: "thread-1", title: "Thread 1" }),
+			messages: [
+				firstTurn.user_message,
+				{
+					...firstTurn.assistant_message,
+					answer: {
+						content_parts: [{ text: "First thread answer", type: "text" }],
+						evidence: [],
+						full_text: "First thread answer",
+						id: "answer-1",
+						message_id: "assistant-1",
+						reasoning_trace: [],
+						segments: [],
+					},
+					status: "completed",
+				},
+			],
+		};
+
+		fetchThreadMock.mockImplementation((threadId: string) => {
+			if (threadId === "thread-1") {
+				return Promise.resolve(firstDetail);
+			}
+			return new Promise<ThreadDetail>((resolve) => {
+				resolveSecondThread = resolve;
+			});
+		});
+
+		routeThreadId = "thread-1";
+		const { rerender, result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await waitFor(() => {
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "First thread answer", type: "text" },
+			]);
+		});
+
+		routeThreadId = "thread-2";
+		rerender();
+
+		routeThreadId = "thread-1";
+		rerender();
+
+		await waitFor(() => {
+			expect(fetchThreadMock).toHaveBeenCalledTimes(3);
+			expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+				"thread-1",
+			);
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "First thread answer", type: "text" },
+			]);
+		});
+
+		const secondTurn = makeTurnResponse({
+			thread: makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+		});
+		await act(async () => {
+			resolveSecondThread({
+				...makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+				messages: [
+					{ ...secondTurn.user_message, thread_id: "thread-2" },
+					{
+						...secondTurn.assistant_message,
+						answer: {
+							content_parts: [{ text: "Second thread answer", type: "text" }],
+							evidence: [],
+							full_text: "Second thread answer",
+							id: "answer-2",
+							message_id: "assistant-2",
+							reasoning_trace: [],
+							segments: [],
+						},
+						id: "assistant-2",
+						status: "completed",
+						thread_id: "thread-2",
+					},
+				],
+			});
+			await Promise.resolve();
+		});
+
+		expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+			"thread-1",
+		);
+		expect(result.current.messages[1]?.contentParts).toEqual([
+			{ text: "First thread answer", type: "text" },
+		]);
+	});
+
+	it("ignores stale POST completion and closes active stream when switching threads", async () => {
+		let resolveCreate: (response: ThreadTurnResponse) => void = () => {};
+		createThreadMock.mockReturnValue(
+			new Promise<ThreadTurnResponse>((resolve) => {
+				resolveCreate = resolve;
+			}),
+		);
+		const secondTurn = makeTurnResponse({
+			thread: makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+		});
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+			messages: [
+				{ ...secondTurn.user_message, thread_id: "thread-2" },
+				{
+					...secondTurn.assistant_message,
+					answer: {
+						content_parts: [{ text: "Thread 2 loaded", type: "text" }],
+						evidence: [],
+						full_text: "Thread 2 loaded",
+						id: "answer-2",
+						message_id: "assistant-2",
+						reasoning_trace: [],
+						segments: [],
+					},
+					id: "assistant-2",
+					status: "completed",
+					thread_id: "thread-2",
+				},
+			],
+		} satisfies ThreadDetail);
+
+		const { rerender, result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		let pendingPost: Promise<void> | undefined;
+		act(() => {
+			pendingPost = result.current.adapter.onNew(
+				makeAppendMessage("Thread 1 query"),
+			);
+		});
+
+		routeThreadId = "thread-2";
+		rerender();
+
+		await waitFor(() => {
+			expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+				"thread-2",
+			);
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "Thread 2 loaded", type: "text" },
+			]);
+		});
+
+		await act(async () => {
+			resolveCreate(makeTurnResponse());
+			await pendingPost;
+		});
+
+		expect(navigateMock).not.toHaveBeenCalledWith("/chat/thread-1");
+		expect(FakeEventSource.instances).toHaveLength(0);
+		expect(result.current.isRunning).toBe(false);
+		expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+			"thread-2",
+		);
+		expect(result.current.messages[1]?.contentParts).toEqual([
+			{ text: "Thread 2 loaded", type: "text" },
+		]);
+	});
+
+	it("closes active SSE stream when switching to another thread", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		const secondTurn = makeTurnResponse({
+			thread: makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+		});
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+			messages: [
+				{ ...secondTurn.user_message, thread_id: "thread-2" },
+				{
+					...secondTurn.assistant_message,
+					answer: {
+						content_parts: [{ text: "Thread 2 loaded", type: "text" }],
+						evidence: [],
+						full_text: "Thread 2 loaded",
+						id: "answer-2",
+						message_id: "assistant-2",
+						reasoning_trace: [],
+						segments: [],
+					},
+					id: "assistant-2",
+					status: "completed",
+					thread_id: "thread-2",
+				},
+			],
+		} satisfies ThreadDetail);
+
+		const { rerender, result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("What is BERT?"));
+		});
+
+		const firstStream = getFirstEventSource();
+		routeThreadId = "thread-2";
+		rerender();
+
+		await waitFor(() => {
+			expect(firstStream.close).toHaveBeenCalled();
+			expect(result.current.isRunning).toBe(false);
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "Thread 2 loaded", type: "text" },
+			]);
+		});
+
+		act(() => {
+			firstStream.emit("content_parts", {
+				parts: [{ text: "Late stale chunk", type: "text" }],
+			});
+		});
+
+		expect(result.current.messages[1]?.contentParts).toEqual([
+			{ text: "Thread 2 loaded", type: "text" },
+		]);
+	});
+
+	it("ignores async SSE done hydration when cancelled before image hydration completes", async () => {
+		const originalCreateObjectUrl = URL.createObjectURL;
+		Object.defineProperty(URL, "createObjectURL", {
+			configurable: true,
+			value: vi.fn(() => "blob:cancel-race"),
+			writable: true,
+		});
+		let resolveImageFetch: (response: Response) => void = () => {};
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				() =>
+					new Promise<Response>((resolve) => {
+						resolveImageFetch = resolve;
+					}),
+			),
+		);
+
+		try {
+			const turn = makeTurnResponse();
+			createThreadMock.mockResolvedValue({
+				...turn,
+				assistant_message: {
+					...turn.assistant_message,
+					id: "assistant-cancel-race",
+				},
+			});
+
+			const { result } = renderHook(() => useEvidentRuntime(), {
+				wrapper: createWrapper(),
+			});
+
+			await act(async () => {
+				await result.current.adapter.onNew(makeAppendMessage("Show chart"));
+			});
+
+			const eventSource = getFirstEventSource();
+			act(() => {
+				eventSource.emit("done", {
+					content_parts: [
+						{ image: "/api/v1/assets/cancel-race.png", type: "image" },
+						{ text: "Completed answer", type: "text" },
+					],
+					error: false,
+					evidence: [
+						{
+							content: "Evidence text",
+							context_header: null,
+							document_slug: "doc",
+							document_title: "Doc",
+							erm_multiplier: null,
+							erm_state: null,
+							id: "ev-cancel",
+							page: 1,
+						},
+					],
+					full_text: "Completed answer",
+					id: "answer-cancel-race",
+					message_id: "assistant-cancel-race",
+					reasoning_trace: [],
+					segments: [
+						{
+							evidence_ids: ["ev-cancel"],
+							id: "seg-cancel",
+							rating: null,
+							segment_index: 0,
+							text: "Completed answer",
+						},
+					],
+					thread_id: "thread-1",
+				});
+			});
+
+			await act(async () => {
+				await result.current.adapter.onCancel?.();
+			});
+			expect(result.current.isRunning).toBe(false);
+
+			await act(async () => {
+				resolveImageFetch({
+					blob: async () => new Blob(["png"]),
+					ok: true,
+				} as Response);
+				await Promise.resolve();
+				await Promise.resolve();
+			});
+
+			expect(result.current.isRunning).toBe(false);
+			expect(result.current.messages[1]?.status).toBe("running");
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "Starting...", type: "reasoning" },
+			]);
+			expect(getMessageEvidence("assistant-cancel-race")).toBeNull();
+			expect(getMessageSegments("assistant-cancel-race")).toBeNull();
+		} finally {
+			Object.defineProperty(URL, "createObjectURL", {
+				configurable: true,
+				value: originalCreateObjectUrl,
+				writable: true,
+			});
+		}
+	});
+
+	it("ignores async SSE done failure after switching to a new thread", async () => {
+		let rejectImageFetch: (reason?: unknown) => void = () => {};
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				() =>
+					new Promise<Response>((_resolve, reject) => {
+						rejectImageFetch = reject;
+					}),
+			),
+		);
+
+		const firstTurn = makeTurnResponse();
+		createThreadMock.mockResolvedValueOnce({
+			...firstTurn,
+			assistant_message: {
+				...firstTurn.assistant_message,
+				id: "assistant-switch-race",
+			},
+		});
+
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Show chart"));
+		});
+
+		const firstStream = getFirstEventSource();
+		act(() => {
+			firstStream.emit("done", {
+				content_parts: [
+					{ image: "/api/v1/assets/switch-race.png", type: "image" },
+					{ text: "Completed answer", type: "text" },
+				],
+				error: false,
+				evidence: [],
+				full_text: "Completed answer",
+				id: "answer-switch-race",
+				message_id: "assistant-switch-race",
+				reasoning_trace: [],
+				segments: [],
+				thread_id: "thread-1",
+			});
+		});
+
+		act(() => {
+			result.current.adapter.adapters?.threadList?.onSwitchToNewThread?.();
+		});
+
+		let resolveSecondCreate: (response: ThreadTurnResponse) => void = () => {};
+		createThreadMock.mockReturnValueOnce(
+			new Promise<ThreadTurnResponse>((resolve) => {
+				resolveSecondCreate = resolve;
+			}),
+		);
+		let pendingSecond: Promise<void> | undefined;
+		act(() => {
+			pendingSecond = result.current.adapter.onNew(
+				makeAppendMessage("New thread prompt"),
+			);
+		});
+		expect(result.current.isRunning).toBe(true);
+
+		await act(async () => {
+			rejectImageFetch(new Error("Image load failed"));
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(result.current.isRunning).toBe(true);
+		expect(result.current.messages).toHaveLength(2);
+		expect(result.current.messages[0]?.contentParts).toEqual([
+			{ text: "New thread prompt", type: "text" },
+		]);
+
+		await act(async () => {
+			resolveSecondCreate(
+				makeTurnResponse({
+					assistant_message: {
+						...firstTurn.assistant_message,
+						id: "assistant-new-thread",
+						thread_id: "thread-2",
+					},
+					thread: makeThreadSummary({ id: "thread-2", title: "Thread 2" }),
+					user_message: {
+						...firstTurn.user_message,
+						content_text: "New thread prompt",
+						id: "user-new-thread",
+						thread_id: "thread-2",
+					},
+				}),
+			);
+			await pendingSecond;
+		});
+
+		expect(result.current.adapter.adapters?.threadList?.threadId).toBe(
+			"thread-2",
+		);
+		expect(FakeEventSource.instances).toHaveLength(2);
+	});
+
+	it("hydrates answer metadata consistently for both SSE done and loaded history", async () => {
+		const turn = makeTurnResponse();
+		const sharedEvidence = [
+			{
+				content: "Evidence snippet",
+				context_header: "Section 1",
+				document_slug: "bert-paper",
+				document_title: "BERT Paper",
+				erm_multiplier: null,
+				erm_state: null,
+				id: "ev-shared",
+				page: 2,
+			},
+		];
+		const sharedSegments = [
+			{
+				evidence_ids: ["ev-shared"],
+				id: "seg-shared",
+				rating: null,
+				segment_index: 0,
+				text: "Hydrated answer.",
+			},
+		];
+		const sharedTrace = [
+			{
+				hop: 1,
+				intermediate_answer: "Intermediate",
+				sub_query: "Sub-query 1",
+				type: "hop" as const,
+			},
+		];
+		const sharedUsage = {
+			completion_tokens: 12,
+			estimated: false,
+			prompt_tokens: 40,
+			total_tokens: 52,
+		};
+
+		createThreadMock.mockResolvedValue({
+			...turn,
+			assistant_message: {
+				...turn.assistant_message,
+				id: "assistant-sse-hydrated",
+			},
+		});
+
+		const sseHook = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await act(async () => {
+			await sseHook.result.current.adapter.onNew(
+				makeAppendMessage("What is BERT?"),
+			);
+		});
+
+		act(() => {
+			getFirstEventSource().emit("done", {
+				content_parts: [{ text: "Hydrated answer.", type: "text" }],
+				context_usage: sharedUsage,
+				error: false,
+				evidence: sharedEvidence,
+				full_text: "Hydrated answer.",
+				id: "answer-sse",
+				message_id: "assistant-sse-hydrated",
+				reasoning_trace: sharedTrace,
+				segments: sharedSegments,
+				thread_id: "thread-1",
+			});
+		});
+
+		await waitFor(() => {
+			expect(sseHook.result.current.isRunning).toBe(false);
+			expect(sseHook.result.current.messages[1]?.status).toBe("complete");
+		});
+
+		routeThreadId = "thread-history";
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary({ id: "thread-history" }),
+			messages: [
+				{ ...turn.user_message, thread_id: "thread-history" },
+				{
+					...turn.assistant_message,
+					answer: {
+						content_parts: [{ text: "Hydrated answer.", type: "text" }],
+						context_usage: sharedUsage,
+						evidence: sharedEvidence,
+						full_text: "Hydrated answer.",
+						id: "answer-history",
+						message_id: "assistant-history-hydrated",
+						reasoning_trace: sharedTrace,
+						segments: sharedSegments,
+					},
+					id: "assistant-history-hydrated",
+					selected_route: "multi_hop",
+					status: "completed",
+					thread_id: "thread-history",
+				},
+			],
+		} satisfies ThreadDetail);
+
+		const historyHook = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await waitFor(() => {
+			expect(historyHook.result.current.messages[1]?.status).toBe("complete");
+		});
+
+		const sseMessage = sseHook.result.current.messages[1];
+		const historyMessage = historyHook.result.current.messages[1];
+
+		expect(sseMessage?.contentParts).toEqual(historyMessage?.contentParts);
+		expect(sseMessage?.contextUsage).toEqual(sharedUsage);
+		expect(historyMessage?.contextUsage).toEqual(sharedUsage);
+		expect(sseMessage?.hopProgress).toEqual(historyMessage?.hopProgress);
+		expect(sseMessage?.reasoningTrace).toEqual(historyMessage?.reasoningTrace);
+		expect(getMessageEvidence("assistant-sse-hydrated")).toEqual(
+			sharedEvidence,
+		);
+		expect(getMessageEvidence("assistant-history-hydrated")).toEqual(
+			sharedEvidence,
+		);
+		expect(getMessageSegments("assistant-sse-hydrated")).toEqual(
+			sharedSegments,
+		);
+		expect(getMessageSegments("assistant-history-hydrated")).toEqual(
+			sharedSegments,
+		);
+	});
+
+	it("resumes a running persisted thread and stops cleanly when cancelled", async () => {
+		const turn = makeTurnResponse();
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary({ id: "thread-running" }),
+			messages: [
+				{ ...turn.user_message, thread_id: "thread-running" },
+				{
+					...turn.assistant_message,
+					id: "assistant-running",
+					status: "running",
+					thread_id: "thread-running",
+				},
+			],
+		} satisfies ThreadDetail);
+
+		routeThreadId = "thread-running";
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await waitFor(() => {
+			expect(result.current.isRunning).toBe(true);
+			expect(FakeEventSource.instances).toHaveLength(1);
+		});
+
+		const resumedStream = getFirstEventSource();
+		expect(resumedStream.url).toBe(
+			"/api/v1/threads/thread-running/messages/assistant-running/events",
+		);
+
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+
+		expect(resumedStream.close).toHaveBeenCalled();
+		expect(result.current.isRunning).toBe(false);
+		expect(FakeEventSource.instances).toHaveLength(1);
 	});
 });

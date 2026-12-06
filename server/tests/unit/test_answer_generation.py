@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
+from sqlalchemy import Select
 
 from app.application.query_pipeline import answer_generation as answer_module
 from app.application.query_pipeline.answer_generation import AnswerGenerator
+from app.application.query_pipeline.content_parts import answer_content_parts
 from app.application.query_pipeline.errors import AnswerGenerationError
-from app.infrastructure.db.models import Answer, Evidence, Segment
+from app.application.query_pipeline.presentation import (
+    build_done_sse_payload,
+    build_evidence_response,
+    evidence_response_to_content_dict,
+)
+from app.infrastructure.db.models import Answer, Document, Evidence, Segment
 from app.infrastructure.llm.context_manager import ContextManager
 
 
@@ -28,18 +35,32 @@ class _RecordingPublisher:
 
 
 class _AnswerSession:
-    """Minimal session: persistence via add() only, never commit()."""
+    """Minimal session: batch reads via scalars() and persistence via add()."""
 
-    def __init__(self, evidence: list[Evidence] | None = None) -> None:
+    def __init__(
+        self,
+        evidence: list[Evidence] | None = None,
+        *,
+        reverse_scalars: bool = False,
+    ) -> None:
         self.by_id = {row.id: row for row in (evidence or [])}
+        self._reverse_scalars = reverse_scalars
         self.added: list[object] = []
         self.get_calls: list[uuid.UUID] = []
+        self.scalars_statements: list[Select[Any]] = []
 
     async def get(self, model, object_id):
         if model is Evidence:
             self.get_calls.append(object_id)
             return self.by_id.get(object_id)
         return None
+
+    async def scalars(self, statement: Select[Any]):
+        self.scalars_statements.append(statement)
+        rows = list(self.by_id.values())
+        if self._reverse_scalars:
+            rows.reverse()
+        return rows
 
     def add(self, obj: object) -> None:
         self.added.append(obj)
@@ -55,12 +76,28 @@ class _StreamingLLM:
         yield self.responses.pop(0)
 
 
-def _evidence(*, extra: dict | None = None) -> Evidence:
+def _evidence(
+    *,
+    extra: dict | None = None,
+    document_title: str = "Test Paper",
+    document_slug: str = "test-paper",
+    context_header: str = "Section 1",
+    page: int = 1,
+    content: str = "document content",
+) -> Evidence:
+    doc_id = uuid.uuid4()
+    document = Document(
+        id=doc_id,
+        title=document_title,
+        slug=document_slug,
+    )
     return Evidence(
         id=uuid.uuid4(),
-        document_id=uuid.uuid4(),
-        content="document content",
-        page=1,
+        document_id=doc_id,
+        document=document,
+        content=content,
+        context_header=context_header,
+        page=page,
         extra=extra or {},
     )
 
@@ -234,7 +271,8 @@ async def test_missing_evidence_is_skipped_without_aborting_answer() -> None:
         monkeypatch.undo()
 
     assert payload is not None
-    assert session.get_calls == [missing_id, present.id]
+    assert session.get_calls == []
+    assert len(session.scalars_statements) == 1
     assert [ev["id"] for ev in cast(list[dict], payload["evidence"])] == [
         str(present.id)
     ]
@@ -342,3 +380,98 @@ def test_persist_segments_resolves_citation_prefixes_and_ignores_unknown_ids() -
     segments = cast(list[dict[str, object]], payload["segments"])
     assert segments[0]["evidence_ids"] == [eid, eid]
     assert segments[0]["text"] == "Cited."
+
+
+@pytest.mark.asyncio
+async def test_live_generation_batch_loads_with_document_and_matches_replay_fields() -> (
+    None
+):
+    first = _evidence(
+        document_title="First Paper",
+        document_slug="first-paper",
+        context_header="Section 2.1",
+        page=3,
+        content="Visual chart data.",
+        extra={
+            "kind": "visual",
+            "asset_key": "assets/doc/page3.png",
+            "bounding_box": {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.4},
+        },
+    )
+    second = _evidence(
+        document_title="Second Paper",
+        document_slug="second-paper",
+        context_header="Section 4",
+        page=7,
+        content="Text passage.",
+        extra={},
+    )
+    session = _AnswerSession([first, second], reverse_scalars=True)
+    publisher = _RecordingPublisher()
+    llm = _StreamingLLM(
+        f'[{{"text":"Answer text.","evidence_ids":["{first.id}","{second.id}"]}}]'
+    )
+    message = SimpleNamespace(id=uuid.uuid4())
+    thread_id = uuid.uuid4()
+    erm_meta = {
+        first.id: {"erm_state": "boost", "erm_multiplier": 1.45},
+    }
+    generator = AnswerGenerator(llm_client=llm, publish=publisher)
+
+    payload = await generator.generate_and_persist(
+        session,
+        message,
+        "Question?",
+        [first.id, second.id],
+        "SYS",
+        evidence_metadata=erm_meta,
+    )
+
+    assert payload is not None
+    assert session.get_calls == []
+    assert len(session.scalars_statements) == 1
+    stmt = session.scalars_statements[0]
+    assert any(
+        getattr(part, "key", None) == "document"
+        for opt in stmt._with_options
+        for part in getattr(opt, "path", ())
+    )
+
+    live_done = build_done_sse_payload(
+        thread_id=thread_id, message_id=message.id, answer=payload
+    )
+
+    expected_evidence_models = [
+        build_evidence_response(first, metadata=erm_meta[first.id]),
+        build_evidence_response(second, metadata={}),
+    ]
+    expected_evidence_dicts = [
+        evidence_response_to_content_dict(ev) for ev in expected_evidence_models
+    ]
+
+    assert live_done["evidence"] == [
+        ev.model_dump(mode="json") for ev in expected_evidence_models
+    ]
+    assert live_done["content_parts"] == answer_content_parts(
+        "Answer text.", expected_evidence_dicts
+    )
+    live_evidence = cast(list[dict[str, object]], live_done["evidence"])
+    assert [ev["id"] for ev in live_evidence] == [
+        str(first.id),
+        str(second.id),
+    ]
+    source_parts = [
+        part
+        for part in cast(list[dict[str, object]], live_done["content_parts"])
+        if part.get("type") == "source"
+    ]
+    assert source_parts[0]["title"] == "First Paper"
+    assert source_parts[0]["filename"] == "first-paper.txt"
+    assert (
+        cast(dict[str, object], source_parts[0]["providerMetadata"])["evidentrag"]
+        == live_evidence[0]
+    )
+    assert (
+        cast(dict[str, object], source_parts[1]["providerMetadata"])["evidentrag"]
+        == live_evidence[1]
+    )

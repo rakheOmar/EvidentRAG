@@ -13,6 +13,7 @@ from uuid import UUID
 
 from app.core.config import get_settings
 from app.infrastructure.db.outbox import (
+    MAX_FAILED_OUTBOX_LIMIT,
     FailedOutboxEvent,
     find_failed_outbox_event,
     list_failed_outbox_events,
@@ -33,7 +34,12 @@ def _parser() -> argparse.ArgumentParser:
     listing = commands.add_parser(
         "list", help="show failed events, or one event via --event-id"
     )
-    listing.add_argument("--limit", type=int, default=50, choices=range(1, 101))
+    listing.add_argument(
+        "--limit",
+        type=int,
+        default=50,
+        choices=range(1, MAX_FAILED_OUTBOX_LIMIT + 1),
+    )
     listing.add_argument(
         "--event-id", type=UUID, help="look up one failed event beyond the list page"
     )

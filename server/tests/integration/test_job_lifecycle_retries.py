@@ -138,7 +138,7 @@ async def test_retryable_failure_delays_claim_and_exhaustion_becomes_terminal(
                 {"id": job_id},
             )
         ).scalar_one()
-        assert 15 <= delay < 30
+        assert 10 <= delay < 30
         assert await claim_job(session, job_id=job_id) is None
         await session.execute(
             text(

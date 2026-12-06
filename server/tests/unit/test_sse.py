@@ -116,7 +116,7 @@ async def test_redis_pubsub_stream_subscribes_before_terminal_replay() -> None:
         async for event in redis_pubsub_stream(
             FakeRedis(),
             "query:test:events",
-            after_subscribe=replay_terminal,
+            reconcile_state=replay_terminal,
         )
     ]
 
@@ -170,10 +170,101 @@ async def test_open_stream_recovers_terminal_event_missed_by_redis(monkeypatch) 
         return [
             event
             async for event in redis_pubsub_stream(
-                FakeRedis(), "message:test:events", after_subscribe=terminal_state
+                FakeRedis(), "message:test:events", reconcile_state=terminal_state
             )
         ]
 
     events = await asyncio.wait_for(collect(), timeout=0.5)
     assert events == ['event: done\ndata: {"status":"completed"}\n\n']
     assert pubsub.closed
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_stream_respects_custom_terminal_events() -> None:
+    class FakePubSub:
+        async def subscribe(self, channel: str) -> None:
+            pass
+
+        async def listen(self):
+            for message in (
+                {
+                    "type": "message",
+                    "data": '{"event":"done","data":{"step":1}}',
+                },
+                {
+                    "type": "message",
+                    "data": '{"event":"finished","data":{"step":2}}',
+                },
+                {
+                    "type": "message",
+                    "data": '{"event":"trailing","data":{"step":3}}',
+                },
+            ):
+                yield message
+
+        async def unsubscribe(self, channel: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeRedis:
+        def pubsub(self) -> FakePubSub:
+            return FakePubSub()
+
+    events = [
+        event
+        async for event in redis_pubsub_stream(
+            FakeRedis(),
+            "job:test:events",
+            terminal_events=("finished",),
+        )
+    ]
+
+    assert events == [
+        'event: done\ndata: {"step":1}\n\n',
+        'event: finished\ndata: {"step":2}\n\n',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_redis_pubsub_stream_continues_after_non_terminal_reconcile_state() -> (
+    None
+):
+    class FakePubSub:
+        async def subscribe(self, channel: str) -> None:
+            pass
+
+        async def listen(self):
+            yield {
+                "type": "message",
+                "data": '{"event":"closed","data":{"ok":true}}',
+            }
+
+        async def unsubscribe(self, channel: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeRedis:
+        def pubsub(self) -> FakePubSub:
+            return FakePubSub()
+
+    async def initial_snapshot() -> tuple[list[str], bool]:
+        return [sse_event("snapshot", {"count": 1})], False
+
+    events = [
+        event
+        async for event in redis_pubsub_stream(
+            FakeRedis(),
+            "job:test:events",
+            reconcile_state=initial_snapshot,
+            terminal_events=("closed",),
+        )
+    ]
+
+    assert events == [
+        'event: snapshot\ndata: {"count":1}\n\n',
+        'event: closed\ndata: {"ok":true}\n\n',
+    ]

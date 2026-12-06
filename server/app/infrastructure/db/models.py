@@ -79,7 +79,7 @@ class Document(Base):
         Integer, nullable=False, default=1, server_default="1"
     )
     status: Mapped[str] = mapped_column(
-        Text, nullable=False, default="pending", server_default="pending", index=True
+        Text, nullable=False, default="queued", server_default="queued", index=True
     )
     is_current: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false", index=True
@@ -90,6 +90,15 @@ class Document(Base):
     byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingestion_progress: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ingestion_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     warnings: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"
     )
@@ -133,6 +142,22 @@ class Document(Base):
             "source_id",
             unique=True,
             postgresql_where=text("is_current"),
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'queued', 'processing', 'publishing', 'ready', "
+            "'ready_with_warnings', 'failed', 'deleted', 'cancelled')",
+            name="ck_documents_status",
+        ),
+        CheckConstraint(
+            "ingestion_attempts >= 0",
+            name="ck_documents_ingestion_attempts",
+        ),
+        CheckConstraint(
+            "(status NOT IN ('processing', 'publishing') "
+            "AND lease_token IS NULL AND lease_until IS NULL) "
+            "OR (status IN ('processing', 'publishing') "
+            "AND (lease_token IS NULL) = (lease_until IS NULL))",
+            name="ck_documents_lease_state",
         ),
     )
 
@@ -472,5 +497,64 @@ class OutboxEvent(Base):
             "available_at",
             "created_at",
             postgresql_where=text("dispatched_at IS NULL AND failed_at IS NULL"),
+        ),
+    )
+
+
+class JobRecord(Base):
+    __tablename__ = "job_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    job_type: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="queued", server_default="queued"
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default="now()"
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default="now()"
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+            name="ck_job_records_status",
+        ),
+        CheckConstraint(
+            "attempts >= 0 AND max_attempts > 0 AND attempts <= max_attempts",
+            name="ck_job_records_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'running' AND lease_token IS NOT NULL AND lease_until IS NOT NULL) "
+            "OR (status <> 'running' AND lease_token IS NULL AND lease_until IS NULL)",
+            name="ck_job_records_lease_state",
+        ),
+        Index(
+            "ix_job_records_queued",
+            "available_at",
+            "id",
+            postgresql_where=text("status = 'queued'"),
+        ),
+        Index(
+            "ix_job_records_expired_lease",
+            "lease_until",
+            postgresql_where=text("status = 'running'"),
         ),
     )

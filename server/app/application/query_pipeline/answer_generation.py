@@ -4,12 +4,16 @@ import uuid
 from collections.abc import Mapping
 from typing import Protocol
 
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
 from app.application.query_pipeline.content_parts import reasoning_part, text_part
 from app.application.query_pipeline.errors import AnswerGenerationError
 from app.application.query_pipeline.json_stream_parser import (
     JsonStreamParser,
     join_segment_texts,
 )
+from app.application.query_pipeline.presentation import build_live_evidence_dict
 from app.core.telemetry import record_degradation
 from app.infrastructure.db.models import Answer, Evidence, Segment
 from app.infrastructure.llm.context_manager import ContextManager
@@ -62,29 +66,26 @@ class AnswerGenerator:
             return None
 
         parser = JsonStreamParser()
-        evidence_contents: list[str] = []
+        evidence_by_id: dict[uuid.UUID, Evidence] = {}
+        if selected_evidence_ids:
+            rows = await session.scalars(
+                select(Evidence)
+                .options(selectinload(Evidence.document))
+                .where(Evidence.id.in_(selected_evidence_ids))
+            )
+            evidence_by_id = {row.id: row for row in rows}
+
         evidence_payloads: list[dict[str, object]] = []
         for evidence_id in selected_evidence_ids:
-            evidence = await session.get(Evidence, evidence_id)
+            evidence = evidence_by_id.get(evidence_id)
             if evidence is None:
                 record_degradation("missing_evidence", evidence_id=str(evidence_id))
                 continue
-            evidence_contents.append(evidence.content)
-            asset_key = (evidence.extra or {}).get("asset_key")
             evidence_payloads.append(
-                {
-                    "id": str(evidence_id),
-                    "content": evidence.content,
-                    "kind": (evidence.extra or {}).get("kind", "text"),
-                    "asset_key": asset_key,
-                    "asset_url": (
-                        f"/api/v1/documents/{evidence.document_id}/assets/"
-                        f"{str(asset_key).rsplit('/', 1)[-1]}"
-                        if asset_key
-                        else None
-                    ),
-                    **(evidence_metadata or {}).get(evidence_id, {}),
-                }
+                build_live_evidence_dict(
+                    evidence,
+                    metadata=(evidence_metadata or {}).get(evidence_id),
+                )
             )
 
         prompt = system_prompt or self._default_system_prompt
@@ -305,10 +306,11 @@ class AnswerGenerator:
                 str(ev["id"]): {
                     key: value
                     for key, value in ev.items()
-                    if key in {"erm_multiplier", "erm_state"}
+                    if key in {"erm_multiplier", "erm_state"} and value is not None
                 }
                 for ev in evidence_payloads
-                if "erm_state" in ev or "erm_multiplier" in ev
+                if ev.get("erm_state") is not None
+                or ev.get("erm_multiplier") is not None
             },
         }
         return {
