@@ -150,10 +150,40 @@ async def _build_answer_response(
         except ValueError:
             continue
 
-    if referenced_ids:
+    trace_candidate_ids: set[UUID] = set()
+    for item in answer.reasoning_trace or []:
+        if not isinstance(item, dict) or item.get("type") != "retrieval":
+            continue
+        candidates = item.get("candidates")
+        if not isinstance(candidates, list):
+            continue
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            try:
+                trace_candidate_ids.add(UUID(str(candidate["evidence_id"])))
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    thread_owner_id = None
+    if referenced_ids or trace_candidate_ids:
         thread_owner_id = await session.scalar(
             select(Thread.owner_id).where(Thread.id == message.thread_id)
         )
+
+    owned_trace_candidate_ids: set[UUID] = set()
+    if trace_candidate_ids and thread_owner_id is not None:
+        owned_trace_candidate_ids = set(
+            await session.scalars(
+                select(Evidence.id)
+                .join(Evidence.document)
+                .join(Document.source)
+                .where(Evidence.id.in_(trace_candidate_ids))
+                .where(Source.owner_id == thread_owner_id)
+            )
+        )
+
+    if referenced_ids and thread_owner_id is not None:
         evidence_rows = await session.scalars(
             select(Evidence)
             .options(selectinload(Evidence.document))
@@ -235,7 +265,7 @@ async def _build_answer_response(
                 candidate_id = UUID(str(candidate["evidence_id"]))
             except (KeyError, ValueError, TypeError):
                 continue
-            if candidate_id in evidence_by_id:
+            if candidate_id in owned_trace_candidate_ids:
                 safe_candidates.append(candidate)
         reasoning_trace.append({**item, "candidates": safe_candidates})
 

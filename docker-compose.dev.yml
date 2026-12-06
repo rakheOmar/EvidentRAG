@@ -7,6 +7,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
+    ports:
+      - "127.0.0.1:15432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,11 +19,15 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.20.3
+    ports:
+      - "127.0.0.1:16333:6333"
     volumes:
       - qdrant_storage:/qdrant/storage
 
   redis:
     image: redis:7-alpine
+    ports:
+      - "127.0.0.1:16379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

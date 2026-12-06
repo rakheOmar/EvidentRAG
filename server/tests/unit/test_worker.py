@@ -128,7 +128,51 @@ async def test_run_message_pipeline_skips_non_retryable_errors(monkeypatch) -> N
 
     ctx = _runtime_context(rerank_client=object(), arag_router=object())
 
+    log_records: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        worker_module.logger,
+        "info",
+        lambda message, **kwargs: log_records.append((message, kwargs)),
+    )
+
     await worker_module.run_message_pipeline(ctx, uuid.uuid4())
+
+    records = [record for record in log_records if record[0] == "run_message_pipeline"]
+    assert records[0][1]["extra"]["wide_event"]["outcome"] == "terminal"
+
+
+@pytest.mark.asyncio
+async def test_run_document_ingestion_marks_retryable_failure_and_reraises(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+
+    class FakeDocumentIngestionPipeline:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def run(self, document_id: str) -> None:
+            raise RuntimeError("temporary dependency failure")
+
+    monkeypatch.setattr(
+        worker_module, "DocumentIngestionPipeline", FakeDocumentIngestionPipeline
+    )
+    log_records: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        worker_module.logger,
+        "error",
+        lambda message, **kwargs: log_records.append((message, kwargs)),
+    )
+
+    with pytest.raises(RuntimeError, match="temporary dependency failure"):
+        await worker_module.run_document_ingestion(
+            _runtime_context(document_storage=object()), uuid.uuid4()
+        )
+
+    records = [
+        record for record in log_records if record[0] == "run_document_ingestion"
+    ]
+    assert records[0][1]["extra"]["wide_event"]["outcome"] == "retryable_error"
 
 
 @pytest.mark.asyncio

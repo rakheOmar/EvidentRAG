@@ -163,6 +163,32 @@ it is not a safe substitute for a post-ingestion snapshot.
 
 ## Testing
 
+From the repository root, run the server suite against the existing development
+Compose project:
+
+```powershell
+.\scripts\test-dev.ps1
+```
+
+This requires the existing `evidentrag-docker-dev` PostgreSQL, Qdrant and Redis
+containers to be running. It never starts or creates containers or a second Compose
+project. If services are stopped, start those existing containers from the repository
+root with:
+
+```powershell
+docker compose --project-name evidentrag-docker-dev -f docker-compose.dev.yml start postgres qdrant redis
+```
+
+The test runner exposes services on loopback ports for host-run tests, uses a dedicated
+`test_ownership` database, Redis DB 1 and a separate Qdrant collection, and
+creates/removes a temporary database for publication tests. Integration fixtures
+may reset the test database schema, never the app database. RabbitMQ integration
+tests run only when `RABBITMQ_TEST_URL` is set; otherwise they skip. The opt-in
+snapshot round-trip test is also skipped because it starts a separate disposable
+Compose project.
+
+For the fast/offline checks, or when the dev services are unavailable, run:
+
 ```powershell
 # Server, from server/
 uv run basedpyright
@@ -177,9 +203,8 @@ bun run fix
 bun run check
 ```
 
-Integration and end-to-end tests can skip when their disposable services are not
-configured; a passing test command alone does not mean they ran. See
-[`AGENTS.md`](AGENTS.md) for the contributor workflow and
+A plain `uv run pytest` may skip service-dependent tests. See [`AGENTS.md`](AGENTS.md)
+for the contributor workflow and
 [dependency audit instructions](docs/previous-operations-guide.md#dependency-audits).
 
 ## Project structure
@@ -189,7 +214,7 @@ configured; a passing test command alone does not mean they ran. See
 - `docker-compose.dev.yml` — hot-reload development stack
 - `docker-compose.yml` — deployment stack
 - `.env.example` — configuration template
-- `CONTEXT.md` and `docs/` — domain and operational documentation
+- `GLOSSARY.md` and `docs/` — domain and operational documentation
 
 ## License
 

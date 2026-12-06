@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -18,6 +20,7 @@ from app.application.ingestion.pipeline import (
 class _SessionContext:
     def __init__(self, document) -> None:
         self.document = document
+        self.source = SimpleNamespace(owner_id="test-owner", deleted_at=None)
 
     async def __aenter__(self):
         return self
@@ -27,11 +30,20 @@ class _SessionContext:
 
     async def get(self, model, document_id):
         if model.__name__ == "Source":
-            return SimpleNamespace(owner_id="test-owner")
+            return self.source
         return self.document
+
+    async def scalar(self, statement):
+        return self.source
 
     async def scalars(self, statement):
         return [self.document]
+
+    async def refresh(self, document) -> None:
+        pass
+
+    async def execute(self, statement) -> None:
+        pass
 
     async def commit(self) -> None:
         pass
@@ -185,3 +197,226 @@ class _Qdrant:
 
     async def set_document_eligibility(self, document_id: str, eligible: bool) -> None:
         self.eligibility_calls.append((document_id, eligible))
+
+
+@pytest.mark.asyncio
+async def test_abandoned_processing_does_not_destroy_a_live_attempt() -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="processing",
+        is_current=False,
+        updated_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+
+    class Qdrant(_Qdrant):
+        async def delete_document_points(self, document_id: str) -> None:
+            pytest.fail("an unfenced attempt must not delete document points")
+
+    class Storage:
+        def delete_tree(self, key: str) -> None:
+            pytest.fail("an unfenced attempt must not delete document assets")
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: _SessionContext(document),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=Storage(),
+    )
+
+    with pytest.raises(RuntimeError, match="requires coordinated repair"):
+        await pipeline.run(str(document_id))
+
+    assert document.status == "processing"
+    assert qdrant.eligibility_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [timedelta(seconds=1), timedelta(hours=1)])
+async def test_publication_retry_requires_coordinated_repair(age: timedelta) -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="publishing",
+        is_current=False,
+        warnings=[],
+        updated_at=datetime.now(UTC) - age,
+        storage_key="document.pdf",
+    )
+    previous = SimpleNamespace(
+        id=uuid4(), source_id=document.source_id, status="ready", is_current=True
+    )
+
+    class Session(_SessionContext):
+        async def scalars(self, statement):
+            return [previous]
+
+        async def execute(self, statement):
+            pass
+
+    class Qdrant(_Qdrant):
+        def __init__(self) -> None:
+            super().__init__()
+            self.deleted: list[str] = []
+
+        async def delete_document_points(self, document_id: str) -> None:
+            self.deleted.append(document_id)
+
+    class Storage:
+        def delete_tree(self, key: str) -> None:
+            pass
+
+        def path(self, key: str):
+            raise RuntimeError("document unavailable for rebuild")
+
+    qdrant = Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: Session(document),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=Storage(),
+    )
+
+    with pytest.raises(RuntimeError, match="publication requires coordinated repair"):
+        await pipeline.run(str(document_id))
+
+    assert previous.is_current
+    assert not document.is_current
+    assert document.status == "publishing"
+    assert qdrant.deleted == []
+    assert qdrant.eligibility_calls == []
+
+
+@pytest.mark.asyncio
+async def test_ready_redelivery_releases_source_session_before_reconciliation() -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="ready",
+        is_current=True,
+    )
+    open_sessions = 0
+    max_open_sessions = 0
+
+    class TrackingSession(_SessionContext):
+        async def __aenter__(self):
+            nonlocal open_sessions, max_open_sessions
+            open_sessions += 1
+            max_open_sessions = max(max_open_sessions, open_sessions)
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            nonlocal open_sessions
+            open_sessions -= 1
+
+    class Qdrant(_Qdrant):
+        async def set_document_eligibility(
+            self, document_id: str, eligible: bool
+        ) -> None:
+            assert open_sessions == 0
+            await super().set_document_eligibility(document_id, eligible)
+
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: TrackingSession(document),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=Qdrant(),
+        storage=None,
+    )
+
+    await pipeline.run(str(document_id))
+
+    assert max_open_sessions == 1
+
+
+@pytest.mark.asyncio
+async def test_failure_during_publication_still_disables_eligibility(
+    monkeypatch,
+) -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="queued",
+        is_current=False,
+        updated_at=None,
+        storage_key="document.pdf",
+    )
+
+    def fail_extraction(_path):
+        raise ValueError("extraction failed")
+
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._extract_pdf", fail_extraction
+    )
+
+    class Storage:
+        def path(self, key: str) -> Path:
+            return Path("document.pdf")
+
+    qdrant = _Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=lambda: _SessionContext(document),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=Storage(),
+    )
+
+    with pytest.raises(ValueError, match="extraction failed"):
+        await pipeline.run(str(document_id))
+
+    assert (str(document_id), False) in qdrant.eligibility_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True], ids=["error", "cancelled"])
+async def test_failure_before_ingestion_starts_does_not_disable_ready_eligibility(
+    cancelled: bool,
+) -> None:
+    document_id = uuid4()
+    document = SimpleNamespace(
+        id=document_id,
+        source_id=uuid4(),
+        status="ready",
+        is_current=True,
+    )
+
+    class FailingFirstSession(_SessionContext):
+        async def scalar(self, statement):
+            if cancelled:
+                raise asyncio.CancelledError()
+            raise RuntimeError("database unavailable")
+
+    class Factory:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self):
+            self.calls += 1
+            if self.calls == 1:
+                return FailingFirstSession(document)
+            return _SessionContext(document)
+
+    qdrant = _Qdrant()
+    pipeline = DocumentIngestionPipeline(
+        session_factory=Factory(),
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=qdrant,
+        storage=None,
+    )
+
+    with pytest.raises(
+        asyncio.CancelledError if cancelled else RuntimeError,
+        match=None if cancelled else "database unavailable",
+    ):
+        await pipeline.run(str(document_id))
+
+    assert qdrant.eligibility_calls == []

@@ -34,6 +34,8 @@ class _AnswerGraphSession:
         text = str(compiled)
         if "answers" in text:
             return self._answer
+        if "threads.owner_id" in text:
+            return "demo-owner"
         match = _UUID_RE.search(text)
         if match and uuid.UUID(match.group(0)) in self._evidence_by_id:
             return self._evidence_by_id[uuid.UUID(match.group(0))]

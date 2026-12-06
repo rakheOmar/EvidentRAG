@@ -37,6 +37,10 @@ class ExtractedChunk:
     page: int
 
 
+class PublicationRepairRequired(RuntimeError):
+    """Publication cannot be resumed safely without fencing the previous attempt."""
+
+
 def _processing_lease_active(document: object, lease_seconds: int) -> bool:
     updated_at = getattr(document, "updated_at", None)
     if not isinstance(updated_at, datetime):
@@ -205,43 +209,57 @@ class DocumentIngestionPipeline:
             "event": "document_ingestion_completed",
             "document_id": str(identifier),
         }
+        ready_source_id = None
+        publication_in_flight = False
         try:
-            resume_publication = False
             async with self._session_factory() as session:
                 document = await session.get(Document, identifier)
                 if document is None or document.status in {"deleted", "cancelled"}:
                     return
-                source = await session.get(Source, document.source_id)
+                source = await session.scalar(
+                    select(Source)
+                    .where(Source.id == document.source_id)
+                    .with_for_update()
+                )
+                await session.refresh(document)
+                if (
+                    source is not None
+                    and source.deleted_at is not None
+                    or document.status in {"deleted", "cancelled"}
+                ):
+                    return
                 if source is None or not source.owner_id:
                     raise RuntimeError(
                         f"Cannot index document {document.id} without a Source owner"
                     )
                 if document.status in {"ready", "ready_with_warnings"}:
-                    await self._reconcile_source_eligibility(document.source_id)
-                    wide_event["outcome"] = "already_ready"
-                    return
-                if document.status == "processing":
+                    ready_source_id = document.source_id
+                elif document.status == "publishing":
+                    raise PublicationRepairRequired(
+                        f"Document {document.id} publication requires coordinated repair"
+                    )
+                elif document.status == "processing":
                     if _processing_lease_active(
                         document, self._processing_lease_seconds
                     ):
                         wide_event["outcome"] = "already_processing"
                         return
-                    await self._reset_failed_attempt(session, document)
-                if document.status == "publishing":
-                    resume_publication = True
+                    raise PublicationRepairRequired(
+                        f"Document {document.id} processing requires coordinated repair"
+                    )
                 elif document.status == "failed":
                     await self._reset_failed_attempt(session, document)
-                if resume_publication:
-                    wide_event["outcome"] = "resumed_publication"
-                else:
+                if ready_source_id is None:
                     document.status = "processing"
                     document.error_message = None
                     await session.commit()
+                    publication_in_flight = True
 
-            if resume_publication:
-                await self._finalize_publication(identifier)
-                await self._update_progress(identifier, 100)
+            if ready_source_id is not None:
+                await self._reconcile_source_eligibility(ready_source_id)
+                wide_event["outcome"] = "already_ready"
                 return
+
             await self._update_progress(identifier, 10)
             async with self._session_factory() as session:
                 document = await session.get(Document, identifier)
@@ -312,7 +330,19 @@ class DocumentIngestionPipeline:
             vectors.extend(image_vectors)
             async with self._session_factory() as session:
                 document = await session.get(Document, identifier)
-                if document is None or document.status == "deleted":
+                if document is None:
+                    return
+                publication_source = await session.scalar(
+                    select(Source)
+                    .where(Source.id == document.source_id)
+                    .with_for_update()
+                )
+                await session.refresh(document)
+                if (
+                    publication_source is None
+                    or publication_source.deleted_at is not None
+                    or document.status in {"deleted", "cancelled"}
+                ):
                     return
                 rows: list[Evidence] = []
                 for index, (
@@ -385,42 +415,32 @@ class DocumentIngestionPipeline:
                     ]
                 )
             await self._finalize_publication(identifier)
+            publication_in_flight = False
             await self._update_progress(identifier, 100)
             wide_event["outcome"] = "success"
+        except PublicationRepairRequired:
+            wide_event["outcome"] = "publication_repair_required"
+            raise
         except asyncio.CancelledError:
+            if ready_source_id is not None:
+                raise
             error_message = (
                 "Document ingestion was cancelled or exceeded its worker timeout."
             )
-            async with self._session_factory() as session:
-                document = await session.get(Document, identifier)
-                if document is not None and document.status not in {
-                    "ready",
-                    "ready_with_warnings",
-                    "deleted",
-                }:
-                    document.status = "failed"
-                    document.is_current = False
-                    document.error_message = error_message
-                    await session.commit()
-            await self._set_eligibility_best_effort(identifier, False)
+            await self._mark_failed(identifier, error_message)
+            if publication_in_flight:
+                await self._set_eligibility_best_effort(identifier, False)
             await self._update_progress(identifier, 100)
             raise
         except Exception as exc:
             wide_event["outcome"] = "error"
             wide_event["error_type"] = type(exc).__name__
             wide_event["error_message"] = str(exc)
-            await self._set_eligibility_best_effort(identifier, False)
-            async with self._session_factory() as session:
-                document = await session.get(Document, identifier)
-                if document is not None and document.status not in {
-                    "ready",
-                    "ready_with_warnings",
-                    "deleted",
-                }:
-                    document.status = "failed"
-                    document.is_current = False
-                    document.error_message = str(exc)[:2000]
-                    await session.commit()
+            if ready_source_id is not None:
+                raise
+            if publication_in_flight:
+                await self._set_eligibility_best_effort(identifier, False)
+            await self._mark_failed(identifier, str(exc)[:2000])
             await self._update_progress(identifier, 100)
             raise
         finally:
@@ -428,6 +448,27 @@ class DocumentIngestionPipeline:
                 (asyncio.get_running_loop().time() - started_at) * 1000, 2
             )
             enrich_wide_event(ingestion=wide_event)
+
+    async def _mark_failed(self, document_id: uuid.UUID, message: str) -> None:
+        async with self._session_factory() as session:
+            document = await session.get(Document, document_id)
+            if document is None:
+                return
+            source = await session.scalar(
+                select(Source).where(Source.id == document.source_id).with_for_update()
+            )
+            await session.refresh(document)
+            if (
+                source is None
+                or source.deleted_at is not None
+                or document.status
+                in {"ready", "ready_with_warnings", "deleted", "cancelled"}
+            ):
+                return
+            document.status = "failed"
+            document.is_current = False
+            document.error_message = message
+            await session.commit()
 
     async def _reset_failed_attempt(self, session, document: Document) -> None:
         await self._qdrant_store.delete_document_points(str(document.id))
@@ -444,7 +485,18 @@ class DocumentIngestionPipeline:
 
         async with self._session_factory() as session:
             document = await session.get(Document, document_id)
-            if document is None or document.status in {"deleted", "cancelled"}:
+            if document is None:
+                await self._set_eligibility_best_effort(document_id, False)
+                return
+            source = await session.scalar(
+                select(Source).where(Source.id == document.source_id).with_for_update()
+            )
+            await session.refresh(document)
+            if (
+                source is None
+                or source.deleted_at is not None
+                or document.status in {"deleted", "cancelled"}
+            ):
                 await self._set_eligibility_best_effort(document_id, False)
                 return
 
@@ -457,9 +509,14 @@ class DocumentIngestionPipeline:
                     )
                 )
             )
-            for version in previous:
-                version.is_current = False
-            document.is_current = True
+            promote = not any(
+                version.version_number > document.version_number for version in previous
+            )
+            if promote:
+                for version in previous:
+                    version.is_current = False
+                await session.flush()
+            document.is_current = promote
             document.status = "ready_with_warnings" if document.warnings else "ready"
             document.error_message = None
             await session.commit()

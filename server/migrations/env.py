@@ -7,11 +7,11 @@ from sqlalchemy import URL, pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.core.config import get_settings
-from app.infrastructure.db.models import Base
+from app.infrastructure.db.job_lifecycle import job_records
 from app.infrastructure.db.session import build_database_url
 
 config = context.config
-target_metadata = Base.metadata
+target_metadata = job_records.metadata
 
 
 def _database_url() -> URL:

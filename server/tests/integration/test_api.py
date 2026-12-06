@@ -311,14 +311,18 @@ def test_thread_citation_hydration_excludes_foreign_owned_source(client) -> None
     assert replay_segment["evidence_ids"] == []
 
 
-def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -> None:
+def test_thread_api_filters_foreign_citations_and_reasoning_candidates(
+    service_client,
+) -> None:
+    client = service_client
     created = client.post("/api/v1/threads", json={"content": "Question"})
     thread_id = created.json()["thread"]["id"]
     message_id = created.json()["assistant_message"]["id"]
     graph = _create_answer_graph(client, thread_id=thread_id, message_id=message_id)
     foreign_id = uuid.uuid4()
+    fused_id = uuid.uuid4()
 
-    async def _add_foreign_candidate() -> None:
+    async def _add_trace_candidates() -> None:
         async with client.app.state.session_factory() as session:
             answer = await session.scalar(
                 select(Answer).where(Answer.message_id == uuid.UUID(message_id))
@@ -335,18 +339,42 @@ def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -
                 source=source,
                 title="Foreign secret",
                 slug=f"foreign-{thread_id[-8:]}",
-                source_path="/foreign/secret.pdf",
+                source_path=f"/foreign/secret-{thread_id[-8:]}.pdf",
                 content_hash="foreign-doc-hash",
                 page_count=1,
             )
             evidence = Evidence(
                 id=foreign_id,
                 document=document,
-                locator="foreign-secret",
+                locator=f"foreign-secret-{thread_id[-8:]}",
                 content="Foreign secret evidence",
                 content_hash="foreign-evidence-hash",
                 context_header="Foreign secret context",
                 page=1,
+                chunk_index=0,
+                token_count=4,
+            )
+            fused_source = Source(
+                owner_id="demo-owner",
+                source_key=f"fused:{thread_id[-8:]}",
+                title="Fused candidate",
+            )
+            fused_document = Document(
+                source=fused_source,
+                title="Fused candidate",
+                slug=f"fused-{thread_id[-8:]}",
+                source_path=f"/owned/fused-{thread_id[-8:]}.pdf",
+                content_hash="fused-doc-hash",
+                page_count=1,
+            )
+            fused_evidence = Evidence(
+                id=fused_id,
+                document=fused_document,
+                locator=f"fused-candidate-{thread_id[-8:]}",
+                content="Owned fused evidence",
+                content_hash="fused-evidence-hash",
+                context_header="Owned fused context",
+                page=2,
                 chunk_index=0,
                 token_count=4,
             )
@@ -362,16 +390,29 @@ def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -
                             "content": "Owned evidence",
                         },
                         {
+                            "evidence_id": str(fused_id),
+                            "content": "Owned fused evidence",
+                        },
+                        {
                             "evidence_id": str(foreign_id),
                             "content": "Foreign secret evidence",
                         },
                     ],
                 },
             ]
-            session.add_all([source, document, evidence])
+            session.add_all(
+                [
+                    source,
+                    document,
+                    evidence,
+                    fused_source,
+                    fused_document,
+                    fused_evidence,
+                ]
+            )
             await session.commit()
 
-    client.portal.call(_add_foreign_candidate)
+    client.portal.call(_add_trace_candidates)
 
     history = client.get(f"/api/v1/threads/{thread_id}")
     assert history.status_code == 200
@@ -388,7 +429,11 @@ def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -
             "type": "retrieval",
             "label": "Candidates",
             "candidates": [
-                {"evidence_id": graph["evidence_id"], "content": "Owned evidence"}
+                {"evidence_id": graph["evidence_id"], "content": "Owned evidence"},
+                {
+                    "evidence_id": str(fused_id),
+                    "content": "Owned fused evidence",
+                },
             ],
         },
     ]
@@ -406,6 +451,7 @@ def test_thread_api_filters_foreign_citations_and_reasoning_candidates(client) -
     assert replay_answer["reasoning_trace"] == answer["reasoning_trace"]
     assert "Foreign secret" not in json.dumps(replay_answer)
     assert str(foreign_id) not in json.dumps(replay_answer)
+    assert str(fused_id) not in json.dumps(replay_answer["evidence"])
 
 
 def test_thread_owner_uses_overridable_trusted_dependency(client) -> None:

@@ -141,6 +141,9 @@ export function useEvidentRuntime() {
 	const [isRunning, setIsRunning] = useState(false);
 	const [messages, setMessages] = useState<EvidentChatMessage[]>([]);
 	const eventSourceRef = useRef<EventSource | null>(null);
+	const submissionRef = useRef<{ phase: "idle" } | { phase: "submitting" }>({
+		phase: "idle",
+	});
 	const mountedRef = useRef(false);
 	const loadedThreadIdRef = useRef<string | undefined>(undefined);
 	const queryClient = useQueryClient();
@@ -152,6 +155,7 @@ export function useEvidentRuntime() {
 		mountedRef.current = true;
 		return () => {
 			mountedRef.current = false;
+			submissionRef.current = { phase: "idle" };
 			eventSourceRef.current?.close();
 			eventSourceRef.current = null;
 		};
@@ -168,6 +172,8 @@ export function useEvidentRuntime() {
 	}, [historyQuery.error, notify]);
 
 	const onCancel = useCallback(async () => {
+		// This only disconnects the local observer; the server may still finish.
+		submissionRef.current = { phase: "idle" };
 		eventSourceRef.current?.close();
 		eventSourceRef.current = null;
 		setIsRunning(false);
@@ -182,6 +188,7 @@ export function useEvidentRuntime() {
 	);
 
 	const onSwitchToNewThread = useCallback(() => {
+		submissionRef.current = { phase: "idle" };
 		eventSourceRef.current?.close();
 		eventSourceRef.current = null;
 		setCurrentThreadId(undefined);
@@ -264,6 +271,8 @@ export function useEvidentRuntime() {
 			]);
 
 			setIsRunning(true);
+			const submission = { phase: "submitting" } as const;
+			submissionRef.current = submission;
 
 			let response: ThreadTurnResponse;
 			try {
@@ -271,9 +280,10 @@ export function useEvidentRuntime() {
 					? await appendThreadMessage(currentThreadId, queryText)
 					: await createThread(queryText);
 			} catch (error: unknown) {
-				if (!mountedRef.current) {
+				if (!mountedRef.current || submissionRef.current !== submission) {
 					return;
 				}
+				submissionRef.current = { phase: "idle" };
 				const appError = notify(error);
 				if (appError.presentation === "inline") {
 					setMessages((current) =>
@@ -291,9 +301,10 @@ export function useEvidentRuntime() {
 				setIsRunning(false);
 				return;
 			}
-			if (!mountedRef.current) {
+			if (!mountedRef.current || submissionRef.current !== submission) {
 				return;
 			}
+			submissionRef.current = { phase: "idle" };
 
 			setCurrentThreadId(response.thread.id);
 			loadedThreadIdRef.current = response.thread.id;

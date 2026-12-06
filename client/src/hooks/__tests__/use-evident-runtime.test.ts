@@ -241,6 +241,33 @@ describe("useEvidentRuntime", () => {
 		expect(navigateMock).not.toHaveBeenCalled();
 	});
 
+	it("does not reconnect or navigate when a stopped submission resolves", async () => {
+		let resolveQuery: (response: ThreadTurnResponse) => void = () => {};
+		createThreadMock.mockReturnValue(
+			new Promise<ThreadTurnResponse>((resolve) => {
+				resolveQuery = resolve;
+			}),
+		);
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		let pending: Promise<void> | undefined;
+		act(() => {
+			pending = result.current.adapter.onNew(makeAppendMessage("Explain BERT"));
+		});
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+		await act(async () => {
+			resolveQuery(makeTurnResponse());
+			await pending;
+		});
+
+		expect(result.current.isRunning).toBe(false);
+		expect(FakeEventSource.instances).toHaveLength(0);
+		expect(navigateMock).not.toHaveBeenCalled();
+	});
+
 	it("creates a thread and streams assistant completion", async () => {
 		createThreadMock.mockResolvedValue(makeTurnResponse());
 

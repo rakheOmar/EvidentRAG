@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from app.api.sse.sse import redis_pubsub_stream, sse_event
@@ -125,3 +127,53 @@ async def test_redis_pubsub_stream_subscribes_before_terminal_replay() -> None:
         "unsubscribe:query:test:events",
         "close",
     ]
+
+
+@pytest.mark.asyncio
+async def test_open_stream_recovers_terminal_event_missed_by_redis(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.api.sse.sse.TERMINAL_CHECK_INTERVAL_S", 0.01, raising=False
+    )
+
+    class FakePubSub:
+        closed = False
+
+        async def subscribe(self, channel: str) -> None:
+            pass
+
+        async def listen(self):
+            await asyncio.Event().wait()
+            yield {}
+
+        async def unsubscribe(self, channel: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    pubsub = FakePubSub()
+
+    class FakeRedis:
+        def pubsub(self) -> FakePubSub:
+            return pubsub
+
+    checks = 0
+
+    async def terminal_state() -> tuple[list[str], bool]:
+        nonlocal checks
+        checks += 1
+        if checks == 1:
+            return [], False
+        return [sse_event("done", {"status": "completed"})], True
+
+    async def collect() -> list[str]:
+        return [
+            event
+            async for event in redis_pubsub_stream(
+                FakeRedis(), "message:test:events", after_subscribe=terminal_state
+            )
+        ]
+
+    events = await asyncio.wait_for(collect(), timeout=0.5)
+    assert events == ['event: done\ndata: {"status":"completed"}\n\n']
+    assert pubsub.closed

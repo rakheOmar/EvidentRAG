@@ -10,6 +10,7 @@ dependencies = [
     "asyncpg>=0.31.0",
     "docling>=2.117.0",
     "fastapi[standard]>=0.141.1",
+    "faststream[rabbit]==0.7.9",
     "google-genai>=3.6.1",
     "httpx>=0.28.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.44.0",

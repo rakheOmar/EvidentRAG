@@ -9,7 +9,7 @@ A stable identity for knowledge supplied to EvidentRAG. Updating or deleting kno
 _Avoid_: File, asset, resource
 
 **Document Version**:
-An immutable uploaded representation of a Source. Only the current ready Version is eligible for normal retrieval; older Versions remain for provenance and audit.
+An immutable uploaded representation of a Source. Only the current ready Version is eligible for normal retrieval; the newest successfully published upload wins, and a failed newer upload does not block an older successful Version. Older Versions remain for provenance and audit.
 _Avoid_: Replacement file, mutable document
 
 ## Language

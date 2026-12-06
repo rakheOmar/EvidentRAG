@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
+
+TERMINAL_CHECK_INTERVAL_S = 5.0
 
 
 def sse_event(event: str, data: dict) -> str:
@@ -15,6 +19,7 @@ async def redis_pubsub_stream(
 ) -> AsyncIterator[str]:
     pubsub = redis.pubsub()
     await pubsub.subscribe(channel)
+    pending = None
     try:
         if after_subscribe is not None:
             initial_events, terminal = await after_subscribe()
@@ -23,7 +28,35 @@ async def redis_pubsub_stream(
             if terminal:
                 return
 
-        async for message in pubsub.listen():
+        listener = pubsub.listen().__aiter__()
+        deadline = asyncio.get_running_loop().time() + TERMINAL_CHECK_INTERVAL_S
+        while True:
+            if pending is None:
+                pending = asyncio.create_task(anext(listener))
+            if (
+                after_subscribe is not None
+                and asyncio.get_running_loop().time() >= deadline
+            ):
+                events, terminal = await after_subscribe()
+                for event in events:
+                    yield event
+                if terminal:
+                    break
+                deadline = asyncio.get_running_loop().time() + TERMINAL_CHECK_INTERVAL_S
+            timeout = (
+                max(0, deadline - asyncio.get_running_loop().time())
+                if after_subscribe is not None
+                else None
+            )
+            ready, _ = await asyncio.wait({pending}, timeout=timeout)
+            if not ready:
+                continue
+            completed = pending
+            pending = None
+            try:
+                message = completed.result()
+            except StopAsyncIteration:
+                break
             if message.get("type") != "message":
                 continue
 
@@ -38,5 +71,9 @@ async def redis_pubsub_stream(
             if event_name in {"done", "error"}:
                 break
     finally:
+        if pending is not None:
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
+                await pending
         await pubsub.unsubscribe(channel)
         await pubsub.aclose()

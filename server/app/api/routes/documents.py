@@ -319,6 +319,7 @@ async def create_document_retry(
             .options(selectinload(Document.source))
             .join(Source)
             .where(Document.id == document_id, Source.owner_id == owner_id)
+            .with_for_update(of=Document)
         )
         if document is None:
             raise HTTPException(
@@ -353,20 +354,20 @@ async def delete_document(
     document_id: UUID, request: Request, owner_id: str = Depends(get_owner_id)
 ) -> None:
     async with request.app.state.session_factory() as session:
-        document = await session.scalar(
-            select(Document)
-            .options(selectinload(Document.source))
-            .join(Source)
+        source = await session.scalar(
+            select(Source)
+            .join(Document)
             .where(Document.id == document_id, Source.owner_id == owner_id)
+            .with_for_update(of=Source)
         )
-        if document is None:
+        if source is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
             )
-        document.source.deleted_at = datetime.now(UTC)
+        source.deleted_at = datetime.now(UTC)
         versions = list(
             await session.scalars(
-                select(Document).where(Document.source_id == document.source_id)
+                select(Document).where(Document.source_id == source.id)
             )
         )
         for version in versions:
@@ -388,8 +389,8 @@ async def delete_document(
         enrich_wide_event(
             action="document.delete",
             document={
-                "id": str(document.id),
-                "source_id": str(document.source_id),
+                "id": str(document_id),
+                "source_id": str(source.id),
                 "version_count": len(versions),
                 "status": "deleted",
             },

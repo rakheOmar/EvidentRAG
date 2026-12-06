@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from uuid import UUID
 
+import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.infrastructure.db.models import Document, Source
 from app.infrastructure.storage.local import LocalDocumentStorage
@@ -236,6 +238,47 @@ def test_document_retry_and_delete_tombstones_source(client) -> None:
             assert source.deleted_at is not None
 
     client.portal.call(_assert_tombstone)
+
+
+def test_concurrent_document_retries_enqueue_only_once(client) -> None:
+    queue, _, _ = _configure_document_dependencies(client)
+    document_id = str(_upload(client)["document_id"])
+    _set_document_status(client, document_id, "failed")
+    queue.calls.clear()
+
+    async def _retry_concurrently() -> list[int]:
+        async with client.app.state.session_factory() as session:
+            await session.execute(
+                text("""
+                    CREATE FUNCTION delay_document_retry() RETURNS trigger AS $$
+                    BEGIN
+                        IF OLD.status = 'failed' AND NEW.status = 'queued' THEN
+                            PERFORM pg_sleep(0.5);
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql
+                """)
+            )
+            await session.execute(
+                text("""
+                    CREATE TRIGGER delay_document_retry
+                    BEFORE UPDATE ON documents FOR EACH ROW
+                    EXECUTE FUNCTION delay_document_retry()
+                """)
+            )
+            await session.commit()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as api:
+            responses = await asyncio.gather(
+                api.post(f"/api/v1/documents/{document_id}/retries"),
+                api.post(f"/api/v1/documents/{document_id}/retries"),
+            )
+        return sorted(response.status_code for response in responses)
+
+    assert client.portal.call(_retry_concurrently) == [200, 409]
+    assert len(queue.calls) == 1
 
 
 def test_document_asset_serves_requested_png(client, tmp_path) -> None:

@@ -33,7 +33,7 @@ async def test_backfill_resolves_mixed_owners_and_is_safe_across_pages() -> None
 
     db_settings = DatabaseSettings(
         host=os.getenv("TEST_POSTGRES_HOST", "localhost"),
-        port=int(os.getenv("TEST_POSTGRES_PORT", "25432")),
+        port=int(os.getenv("TEST_POSTGRES_PORT", "15432")),
         user=os.getenv("TEST_POSTGRES_USER", "evidentrag_test"),
         password=os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
         db=database_name,

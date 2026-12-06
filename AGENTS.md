@@ -62,7 +62,7 @@ passing test command alone.
 | Check | Command |
 |---|---|
 | Type check | `uv run basedpyright` |
-| Tests | `uv run pytest` |
+| Tests | `pwsh -File ..\scripts\test-dev.ps1` (full service-backed suite; `uv run pytest` for offline tests) |
 | Lint | `uv run ruff check . --fix` |
 | Format | `uv run ruff format .` |
 
@@ -86,4 +86,4 @@ Default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-huma
 
 ### Domain docs
 
-Single-context: `CONTEXT.md` + `docs/adr/` at repo root. See `docs/agents/domain.md`.
+Single-context: `GLOSSARY.md` + `docs/adr/` at repo root. See `docs/agents/domain.md`.

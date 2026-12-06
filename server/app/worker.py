@@ -140,6 +140,7 @@ async def run_message_pipeline(
         "run_message_pipeline",
         {"message_id": str(message_id)},
         trace_context,
+        retryable_failures=True,
     ) as wide_event:
         try:
             pipeline = QueryPipeline(
@@ -154,7 +155,7 @@ async def run_message_pipeline(
             await pipeline.run(message_id)
             wide_event["outcome"] = "success"
         except NonRetryablePipelineError as exc:
-            wide_event["outcome"] = "skipped"
+            wide_event["outcome"] = "terminal"
             wide_event["error_type"] = type(exc).__name__
             wide_event["error_message"] = str(exc)
 
@@ -169,6 +170,7 @@ async def run_document_ingestion(
         "run_document_ingestion",
         {"document_id": document_id},
         trace_context,
+        retryable_failures=True,
     ) as wide_event:
         pipeline = DocumentIngestionPipeline(
             session_factory=ctx["session_factory"],
@@ -187,6 +189,8 @@ def _job_observability(
     job_name: str,
     identity: dict[str, object],
     trace_context: Mapping[str, str] | None,
+    *,
+    retryable_failures: bool = False,
 ) -> Iterator[dict[str, object]]:
     started_at = perf_counter()
     wide_event: dict[str, object] = {"event": job_name, **identity}
@@ -217,7 +221,9 @@ def _job_observability(
             try:
                 yield wide_event
             except Exception as exc:
-                wide_event["outcome"] = "error"
+                wide_event["outcome"] = (
+                    "retryable_error" if retryable_failures else "error"
+                )
                 wide_event["error_type"] = type(exc).__name__
                 wide_event["error_message"] = str(exc)
                 raise
@@ -227,7 +233,7 @@ def _job_observability(
                 )
                 log = (
                     logger.error
-                    if wide_event.get("outcome") == "error"
+                    if wide_event.get("outcome") in {"error", "retryable_error"}
                     else logger.info
                 )
                 log(job_name, extra={"wide_event": wide_event})
