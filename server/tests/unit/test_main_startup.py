@@ -1,16 +1,166 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
 
+import app.infrastructure.messaging.outbox_dispatcher as outbox_module
 import app.main as main_module
 from tests.support.runtime_fakes import ApplicationRuntimeHarness
 from tests.support.settings import build_runtime_settings
 
 app = main_module.app
+
+
+def _durable_settings():
+    base = build_runtime_settings()
+    return replace(
+        base,
+        messaging=replace(base.messaging, durable_query_dispatch=True),
+    )
+
+
+class _FakeDispatchPublisher:
+    def __init__(self) -> None:
+        self.started = False
+        self.closed = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeDispatcher:
+    def __init__(self, dispatched: asyncio.Event) -> None:
+        self._dispatched = dispatched
+        self.calls = 0
+
+    async def dispatch_once(self) -> int:
+        self.calls += 1
+        self._dispatched.set()
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_durable_dispatch_starts_publisher_and_runs_dispatcher(
+    monkeypatch,
+) -> None:
+    dispatched = asyncio.Event()
+    publisher = _FakeDispatchPublisher()
+    dispatcher = _FakeDispatcher(dispatched)
+    monkeypatch.setattr(main_module, "RabbitMQPublisher", lambda **_: publisher)
+    monkeypatch.setattr(main_module, "OutboxDispatcher", lambda **_: dispatcher)
+
+    handle = await main_module.start_outbox_dispatch(
+        session_factory=cast(Any, object()),
+        settings=_durable_settings(),
+        redis=cast(Any, object()),
+    )
+
+    assert handle is not None
+    await asyncio.wait_for(dispatched.wait(), timeout=1)
+    assert publisher.started is True
+    await handle.stop()
+    assert publisher.closed is True
+
+
+class _FlakyDispatcher:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.failed = asyncio.Event()
+        self.release = asyncio.Event()
+        self.succeeded = asyncio.Event()
+
+    async def dispatch_once(self) -> int:
+        self.calls += 1
+        if self.calls == 1:
+            self.failed.set()
+            raise ConnectionError("broker unavailable")
+        if self.calls == 2:
+            await self.release.wait()
+        self.succeeded.set()
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_outbox_dispatch_reports_unavailable_after_a_broker_failure(
+    monkeypatch,
+) -> None:
+    async def reconcile_jobs(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(outbox_module, "reconcile_jobs", reconcile_jobs)
+    dispatcher = _FlakyDispatcher()
+    dispatch = outbox_module.OutboxDispatch(
+        dispatcher=cast(Any, dispatcher),
+        publisher=cast(Any, _FakeDispatchPublisher()),
+        session_factory=cast(Any, object()),
+        redis=cast(Any, object()),
+        poll_seconds=0.01,
+    )
+
+    await dispatch.start()
+    try:
+        await asyncio.wait_for(dispatcher.failed.wait(), timeout=1)
+        assert dispatch.available is False
+        dispatcher.release.set()
+        await asyncio.wait_for(dispatcher.succeeded.wait(), timeout=1)
+        assert dispatch.available is True
+    finally:
+        await dispatch.stop()
+
+
+class _FailingDispatchPublisher:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def start(self) -> None:
+        raise ConnectionError("broker unavailable")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_outbox_dispatch_startup_failure_is_propagated(monkeypatch) -> None:
+    publisher = _FailingDispatchPublisher()
+    monkeypatch.setattr(main_module, "RabbitMQPublisher", lambda **_: publisher)
+    monkeypatch.setattr(
+        main_module, "OutboxDispatcher", lambda **_: _FakeDispatcher(asyncio.Event())
+    )
+
+    with pytest.raises(ConnectionError):
+        await main_module.start_outbox_dispatch(
+            session_factory=cast(Any, object()),
+            settings=_durable_settings(),
+            redis=cast(Any, object()),
+        )
+
+    assert publisher.closed is True
+
+
+@pytest.mark.asyncio
+async def test_outbox_dispatch_is_not_started_unless_durable_mode_enabled(
+    monkeypatch,
+) -> None:
+    created: list[str] = []
+    monkeypatch.setattr(
+        main_module, "RabbitMQPublisher", lambda **_: created.append("publisher")
+    )
+
+    handle = await main_module.start_outbox_dispatch(
+        session_factory=cast(Any, object()),
+        settings=build_runtime_settings(),
+        redis=cast(Any, object()),
+    )
+
+    assert handle is None
+    assert created == []
 
 
 def test_shutdown_continues_after_job_queue_close_failure(monkeypatch) -> None:

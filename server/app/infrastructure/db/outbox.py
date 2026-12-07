@@ -25,6 +25,7 @@ from sqlalchemy import (
     cast as sa_cast,
 )
 from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult, RowMapping
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -170,6 +171,26 @@ async def recover_failed_outbox_event(
     return cast(CursorResult[Any], result).rowcount == 1
 
 
+def _outbox_event_values(
+    *,
+    event_type: str,
+    aggregate_type: str,
+    aggregate_id: UUID,
+    payload: dict,
+    event_id: UUID | None,
+    available_at: datetime | None,
+) -> dict:
+    """Build one row shape for both enqueue paths."""
+    return {
+        "id": event_id or uuid4(),
+        "event_type": event_type,
+        "aggregate_type": aggregate_type,
+        "aggregate_id": aggregate_id,
+        "payload": payload,
+        **({"available_at": available_at} if available_at is not None else {}),
+    }
+
+
 def enqueue_outbox_event(
     session: AsyncSession,
     *,
@@ -182,15 +203,43 @@ def enqueue_outbox_event(
 ) -> OutboxEvent:
     """Add dispatch intent to the caller's transaction; the caller commits it."""
     event = OutboxEvent(
-        id=event_id or uuid4(),
+        **_outbox_event_values(
+            event_type=event_type,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            payload=payload,
+            event_id=event_id,
+            available_at=available_at,
+        )
+    )
+    session.add(event)
+    return event
+
+
+async def enqueue_outbox_event_once(
+    session: AsyncSession,
+    *,
+    event_type: str,
+    aggregate_type: str,
+    aggregate_id: UUID,
+    payload: dict,
+    event_id: UUID,
+    available_at: datetime | None = None,
+) -> None:
+    """Insert dispatch intent idempotently; a repeated event id is a no-op."""
+    values = _outbox_event_values(
         event_type=event_type,
         aggregate_type=aggregate_type,
         aggregate_id=aggregate_id,
         payload=payload,
-        **({"available_at": available_at} if available_at is not None else {}),
+        event_id=event_id,
+        available_at=available_at,
     )
-    session.add(event)
-    return event
+    await session.execute(
+        pg_insert(OutboxEvent)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=[OutboxEvent.id])
+    )
 
 
 async def dispatch_outbox_batch(

@@ -519,6 +519,7 @@ assert not hasattr(app.state, "telemetry")
                 "OTEL_ENABLED": "true",
                 "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
                 "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                "DURABLE_QUERY_DISPATCH": "false",
             },
             check=True,
             timeout=30,

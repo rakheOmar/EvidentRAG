@@ -39,7 +39,14 @@ from app.core.logging import (
     set_wide_event,
 )
 from app.core.telemetry import configure_telemetry, record_degradation
+from app.infrastructure.db.job_lifecycle import JobLease
 from app.infrastructure.db.models import Document, Source
+from app.infrastructure.messaging.outbox_dispatcher import reconcile_jobs
+from app.infrastructure.messaging.rabbitmq_consumer import (
+    RabbitMQConsumerHandlers,
+    RabbitMQConsumerSettings,
+    create_rabbitmq_consumers,
+)
 from app.infrastructure.storage.local import LocalDocumentStorage
 
 settings: Settings | None = None
@@ -84,6 +91,27 @@ async def startup(ctx: dict) -> None:
             ctx["document_storage"] = LocalDocumentStorage(
                 resolved_settings.ingestion.storage_path
             )
+
+            if resolved_settings.messaging.durable_query_dispatch:
+                broker = create_rabbitmq_consumers(
+                    RabbitMQConsumerSettings(
+                        url=resolved_settings.messaging.rabbitmq_url,
+                        exchange=resolved_settings.messaging.exchange,
+                        dead_letter_exchange=(
+                            resolved_settings.messaging.dead_letter_exchange
+                        ),
+                    ),
+                    RabbitMQConsumerHandlers.from_worker_context(ctx),
+                )
+                try:
+                    await broker.start()
+                except BaseException:
+                    try:
+                        await broker.stop()
+                    except Exception:
+                        logger.exception("rabbitmq_consumer_stop_failed")
+                    raise
+                ctx["rabbitmq_broker"] = broker
     except BaseException as exc:
         await teardown_resources(
             runtime=runtime,
@@ -96,6 +124,12 @@ async def startup(ctx: dict) -> None:
 
 async def shutdown(ctx: dict) -> None:
     with wide_event_scope("worker_shutdown", logger):
+        broker = ctx.pop("rabbitmq_broker", None)
+        if broker is not None:
+            try:
+                await broker.stop()
+            except Exception:
+                logger.exception("rabbitmq_consumer_stop_failed")
         await teardown_resources(
             runtime=ctx.get("runtime"),
             telemetry=ctx.get("telemetry"),
@@ -104,9 +138,11 @@ async def shutdown(ctx: dict) -> None:
 
 
 async def run_message_pipeline(
-    ctx: dict,
+    ctx: dict[str, Any],
     message_id,
     trace_context: Mapping[str, str] | None = None,
+    *,
+    lease: JobLease | None = None,
 ) -> None:
     with _job_observability(
         "run_message_pipeline",
@@ -125,16 +161,21 @@ async def run_message_pipeline(
                 llm_client=runtime.llm_client,
                 arag_router=ctx.get("arag_router"),
             )
-            await pipeline.run(message_id)
+            if lease is None:
+                await pipeline.run(message_id)
+            else:
+                await pipeline.run(message_id, lease=lease)
             wide_event["outcome"] = "success"
         except NonRetryablePipelineError as exc:
             wide_event["outcome"] = "terminal"
             wide_event["error_type"] = type(exc).__name__
             wide_event["error_message"] = str(exc)
+            if lease is not None:
+                raise
 
 
 async def run_document_ingestion(
-    ctx: dict,
+    ctx: dict[str, Any],
     document_id,
     trace_context: Mapping[str, str] | None = None,
 ) -> None:
@@ -271,6 +312,14 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
         wide_event["outcome"] = "success"
 
 
+async def reconcile_job_leases(ctx: dict) -> None:
+    if not ctx["settings"].messaging.durable_query_dispatch:
+        return
+    with _job_observability("job_lease_reconciliation", {}, None) as event:
+        await reconcile_jobs(ctx["runtime"].session_factory, redis=ctx["runtime"].redis)
+        event["outcome"] = "success"
+
+
 async def reconcile_document_eligibility(ctx: dict) -> None:
     with _job_observability("document_eligibility_reconciliation", {}, None) as event:
         reconciled = 0
@@ -305,6 +354,12 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
 
 def create_worker_settings(app_settings: Settings | None = None) -> type:
     resolved_settings = app_settings or settings or get_settings()
+    configured_cron_jobs = [
+        cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
+        cron(reconcile_document_eligibility, minute=0, unique=True),
+    ]
+    if resolved_settings.messaging.durable_query_dispatch:
+        configured_cron_jobs.append(cron(reconcile_job_leases, unique=True))
 
     class WorkerSettings:
         functions: ClassVar[list] = [
@@ -315,10 +370,7 @@ def create_worker_settings(app_settings: Settings | None = None) -> type:
                 timeout=resolved_settings.ingestion.job_timeout_seconds,
             ),
         ]
-        cron_jobs: ClassVar[list] = [
-            cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
-            cron(reconcile_document_eligibility, minute=0, unique=True),
-        ]
+        cron_jobs: ClassVar[list] = configured_cron_jobs
         on_startup = staticmethod(startup)
         on_shutdown = staticmethod(shutdown)
         redis_settings = RedisSettings.from_dsn(resolved_settings.redis.url)

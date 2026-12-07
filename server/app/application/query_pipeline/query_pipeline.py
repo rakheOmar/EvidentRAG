@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Literal, cast
@@ -20,16 +20,28 @@ from app.application.query_pipeline.errors import (
     NonRetryablePipelineError,
     NoRelevantEvidenceError,
 )
-from app.application.query_pipeline.presentation import build_done_sse_payload
+from app.application.query_pipeline.presentation import (
+    build_done_sse_payload,
+    build_sse_event,
+)
 from app.application.query_pipeline.retrieval import EvidenceRetriever, load_evidence
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import record_degradation
+from app.infrastructure.db.job_lifecycle import (
+    JobLease,
+    StaleJobAttemptError,
+    renew_job_lease,
+)
 from app.infrastructure.db.models import (
     Message,
     MessageEvidenceCandidate,
     Thread,
 )
 from app.infrastructure.llm.context_manager import ContextManager
+from app.infrastructure.messaging.message_events import (
+    is_message_cancelled,
+    message_events_channel,
+)
 
 MARKDOWN_SEGMENT_INSTRUCTION = (
     'Each object must have a "text" key and an "evidence_ids" key. '
@@ -93,6 +105,8 @@ MAX_SUB_QUERIES = 4
 
 MIN_EVENT_INTERVAL_S = 2.0
 
+HEARTBEAT_MIN_INTERVAL_S = 1.0
+
 CLIENT_ERROR_MESSAGE = "The answer pipeline failed. Please try again."
 
 AGGREGATION_SYSTEM_PROMPT = (
@@ -149,6 +163,8 @@ class QueryPipeline:
         self._conversation = ConversationMemory(llm_client)
         self._arag_router = arag_router
         self._last_publish_at: float | None = None
+        self._lease_active = False
+        self._lease_lost = asyncio.Event()
         self._answer_generator = AnswerGenerator(
             llm_client=llm_client,
             context_manager=getattr(
@@ -158,8 +174,10 @@ class QueryPipeline:
             default_system_prompt=SIMPLE_SYSTEM_PROMPT,
         )
 
-    async def run(self, message_id) -> None:
+    async def run(self, message_id, *, lease: JobLease | None = None) -> None:
         started_at = perf_counter()
+        self._lease_active = lease is not None
+        self._lease_lost.clear()
         wide_event: dict[str, object] = {
             "event": "message_pipeline_run",
             "message_id": str(message_id),
@@ -199,9 +217,22 @@ class QueryPipeline:
             context_prefix = context["context_prefix"]
             conversation_history = context["conversation_history"]
 
+            if lease is not None and not await renew_job_lease(
+                session, lease=lease, lease_seconds=lease.lease_seconds
+            ):
+                await session.rollback()
+                raise StaleJobAttemptError(
+                    f"job attempt {lease.attempt} no longer owns {lease.job_id}"
+                )
+
             assistant_message.status = "running"
             await session.commit()
 
+            heartbeat = (
+                asyncio.create_task(self._renew_lease(lease))
+                if lease is not None
+                else None
+            )
             try:
                 route = "simple"
                 sub_queries: list[str] = []
@@ -282,30 +313,84 @@ class QueryPipeline:
 
                 wide_event["outcome"] = "success"
             except Exception as exc:
-                await self._mark_message_failed(
-                    session,
-                    assistant_message_id,
-                    CLIENT_ERROR_MESSAGE,
+                if self._lease_lost.is_set():
+                    await session.rollback()
+                    raise StaleJobAttemptError(
+                        "job attempt no longer owns the message"
+                    ) from exc
+                retrying = (
+                    lease is not None
+                    and lease.attempt < lease.max_attempts
+                    and not isinstance(exc, NonRetryablePipelineError)
                 )
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    build_done_sse_payload(
-                        thread_id=thread_id_str,
-                        message_id=assistant_message_id_str,
-                        error=True,
-                        error_message=CLIENT_ERROR_MESSAGE,
-                    ),
-                )
+                if retrying and lease is not None:
+                    await session.rollback()
+                    await self._publish(
+                        assistant_message_id,
+                        "content_parts",
+                        {
+                            "parts": [
+                                reasoning_part(
+                                    "Previous attempt failed. "
+                                    f"Retrying ({lease.attempt + 1} of "
+                                    f"{lease.max_attempts})."
+                                )
+                            ]
+                        },
+                        throttle=False,
+                    )
+                    await self._publish(
+                        assistant_message_id,
+                        "content_parts",
+                        {"parts": []},
+                        throttle=False,
+                    )
+                else:
+                    terminal = await self._mark_message_failed(
+                        session,
+                        assistant_message_id,
+                        CLIENT_ERROR_MESSAGE,
+                        lease=lease,
+                    )
+                    if not terminal:
+                        raise StaleJobAttemptError(
+                            f"job attempt no longer owns {assistant_message_id}"
+                        ) from exc
+                    await self._publish(
+                        assistant_message_id,
+                        "done",
+                        build_done_sse_payload(
+                            thread_id=thread_id_str,
+                            message_id=assistant_message_id_str,
+                            error=True,
+                            error_message=CLIENT_ERROR_MESSAGE,
+                        ),
+                    )
                 wide_event["outcome"] = "error"
                 wide_event["error_type"] = type(exc).__name__
                 wide_event["error_message"] = str(exc)
                 raise
             finally:
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await heartbeat
                 wide_event["duration_ms"] = round(
                     (perf_counter() - started_at) * 1000, 2
                 )
                 enrich_wide_event(pipeline=wide_event)
+
+            if lease is not None and (
+                self._lease_lost.is_set()
+                or not await renew_job_lease(
+                    session, lease=lease, lease_seconds=lease.lease_seconds
+                )
+            ):
+                self._lease_lost.set()
+                await session.rollback()
+                raise StaleJobAttemptError(
+                    f"job attempt {lease.attempt} no longer owns {lease.job_id}"
+                )
 
             assistant_message.status = "completed"
             assistant_message.completed_at = assistant_message.updated_at = (
@@ -335,12 +420,19 @@ class QueryPipeline:
         session,
         message_id: uuid.UUID,
         error_message: str,
-    ) -> None:
+        *,
+        lease: JobLease | None = None,
+    ) -> bool:
         await session.rollback()
+
+        if lease is not None and not await renew_job_lease(
+            session, lease=lease, lease_seconds=lease.lease_seconds
+        ):
+            return False
 
         failed_message = await session.get(Message, message_id)
         if failed_message is None:
-            return
+            return False
 
         failed_message.status = "failed"
         failed_message.error_message = error_message
@@ -355,6 +447,8 @@ class QueryPipeline:
                 message_id=str(message_id),
                 outcome="error",
             )
+            return False
+        return True
 
     async def _run_simple_route(
         self,
@@ -802,6 +896,40 @@ class QueryPipeline:
             }
         )
 
+    async def _renew_lease(self, lease: JobLease) -> None:
+        """Renew the job lease while the pipeline runs.
+
+        Each renewal uses its own session: the pipeline session may hold an
+        open transaction, and a lost renewal must stop the attempt instead of
+        letting a superseded worker keep streaming or committing.
+        """
+        remaining = (lease.lease_until - datetime.now(UTC)).total_seconds()
+        interval = max(HEARTBEAT_MIN_INTERVAL_S, remaining / 3)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                async with self._session_factory() as session:
+                    renewed = await renew_job_lease(
+                        session,
+                        lease=lease,
+                        lease_seconds=lease.lease_seconds,
+                    )
+                    await session.commit()
+            except Exception:  # noqa: BLE001 - treat renewal failure as lost ownership
+                self._lease_lost.set()
+                return
+            if not renewed:
+                self._lease_lost.set()
+                return
+            interval = max(HEARTBEAT_MIN_INTERVAL_S, lease.lease_seconds / 3)
+
+    async def _raise_if_attempt_stale(self, message_id) -> None:
+        if self._lease_lost.is_set():
+            raise StaleJobAttemptError("job attempt no longer owns the message")
+        if self._lease_active and await is_message_cancelled(self._redis, message_id):
+            self._lease_lost.set()
+            raise StaleJobAttemptError("message was cancelled")
+
     async def _publish(
         self,
         message_id,
@@ -809,6 +937,7 @@ class QueryPipeline:
         data: Mapping[str, object],
         throttle: bool = True,
     ) -> None:
+        await self._raise_if_attempt_stale(message_id)
         if throttle:
             now = perf_counter()
             if self._last_publish_at is not None:
@@ -816,9 +945,10 @@ class QueryPipeline:
                 if elapsed < MIN_EVENT_INTERVAL_S:
                     await asyncio.sleep(MIN_EVENT_INTERVAL_S - elapsed)
             self._last_publish_at = perf_counter()
+        await self._raise_if_attempt_stale(message_id)
 
-        channel = f"message:{message_id}:events"
-        message = json.dumps({"event": event, "data": data})
+        channel = message_events_channel(message_id)
+        message = build_sse_event(event, data)
         try:
             await self._redis.publish(channel, message)
         except Exception as exc:  # noqa: BLE001 - event publishing is best effort

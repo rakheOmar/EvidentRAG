@@ -17,6 +17,7 @@ import { useEvidentRuntime } from "../use-evident-runtime";
 const appendThreadMessageMock = vi.fn();
 const createThreadMock = vi.fn();
 const fetchThreadMock = vi.fn();
+const stopMessageMock = vi.fn();
 const navigateMock = vi.fn();
 let routeThreadId: string | undefined;
 const useExternalStoreRuntimeMock = vi.fn(
@@ -54,6 +55,7 @@ vi.mock("@/lib/api", () => ({
 		thread: (threadId: string) => ["thread", threadId],
 		threads: ["threads"],
 	},
+	stopMessage: (...args: unknown[]) => stopMessageMock(...args),
 	useThreadHistory: () => useThreadHistoryMock(),
 }));
 
@@ -196,6 +198,7 @@ describe("useEvidentRuntime", () => {
 		createThreadMock.mockReset();
 		fetchThreadMock.mockReset();
 		navigateMock.mockReset();
+		stopMessageMock.mockReset();
 		routeThreadId = undefined;
 		useExternalStoreRuntimeMock.mockClear();
 		useThreadHistoryMock.mockReset();
@@ -268,6 +271,63 @@ describe("useEvidentRuntime", () => {
 		expect(result.current.isRunning).toBe(false);
 		expect(FakeEventSource.instances).toHaveLength(0);
 		expect(navigateMock).not.toHaveBeenCalled();
+	});
+
+	it("stops the running message through the API and marks it cancelled", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		stopMessageMock.mockResolvedValue({
+			id: "assistant-1",
+			status: "cancelled",
+		});
+
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("What is BERT?"));
+		});
+		const eventSource = getFirstEventSource();
+
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+
+		expect(stopMessageMock).toHaveBeenCalledWith("thread-1", "assistant-1");
+		expect(eventSource.close).toHaveBeenCalled();
+		expect(result.current.isRunning).toBe(false);
+		expect(result.current.messages.at(-1)).toMatchObject({
+			id: "assistant-1",
+			status: "cancelled",
+		});
+	});
+
+	it("keeps the running message when stopping fails", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		stopMessageMock.mockRejectedValue(
+			new ApiError("Message has no outstanding work", 409),
+		);
+
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("What is BERT?"));
+		});
+		const eventSource = getFirstEventSource();
+
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+
+		expect(stopMessageMock).toHaveBeenCalledWith("thread-1", "assistant-1");
+		expect(eventSource.close).toHaveBeenCalled();
+		expect(result.current.messages.at(-1)).toMatchObject({
+			id: "assistant-1",
+			status: "running",
+		});
+		expect(result.current.isRunning).toBe(true);
 	});
 
 	it("creates a thread and streams assistant completion", async () => {

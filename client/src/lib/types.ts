@@ -1,6 +1,11 @@
 import type { ThreadAssistantMessagePart } from "@assistant-ui/react";
 
-export type MessageStatus = "pending" | "running" | "completed" | "failed";
+export type MessageStatus =
+	| "pending"
+	| "running"
+	| "completed"
+	| "failed"
+	| "cancelled";
 
 export type QueryRoute =
 	| "simple"
@@ -156,12 +161,24 @@ export interface PendingAnswerResponse {
 	status: string;
 }
 
-export interface DoneEventWithContentParts extends AnswerDetail {
+export interface DoneEvent {
+	cancelled?: boolean;
 	content_parts: ThreadAssistantMessagePart[];
+	context_usage?: ContextUsage | null;
 	error: boolean;
 	error_message?: string;
+	evidence?: Evidence[];
+	full_text?: string;
+	id?: string;
 	message_id: string;
+	reasoning_trace?: ReasoningTraceEntry[];
+	segments?: Segment[];
 	thread_id: string;
+}
+
+export interface StopMessageResponse {
+	id: string;
+	status: MessageStatus;
 }
 
 export interface ContentPartsEvent {
@@ -184,7 +201,7 @@ export interface EvidentChatMessage {
 	reasoningTrace?: ReasoningTraceEntry[];
 	role: "assistant" | "user";
 	route?: QueryRoute;
-	status: "running" | "complete" | "error";
+	status: "running" | "complete" | "cancelled" | "error";
 	subQueries?: string[];
 	threadId?: string | null;
 }

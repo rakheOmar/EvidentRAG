@@ -140,6 +140,17 @@ limits, scheduling, database connections and optional OpenTelemetry; see
 `.env.example`. The development Compose file overrides the internal PostgreSQL,
 Qdrant, Redis and document-storage addresses.
 
+The development stack also includes RabbitMQ. `RABBITMQ_URL` is
+`amqp://guest:guest@localhost:5672/` in `.env.example` and
+`amqp://guest:guest@rabbitmq:5672/` in `.env.docker`; `RABBITMQ_JOB_EXCHANGE` and
+`RABBITMQ_DEAD_LETTER_EXCHANGE` default to `jobs` and `jobs.dead`, and durable
+query dispatch is opt-in and off by default in development
+(`DURABLE_QUERY_DISPATCH=false`); stopping a running message requires durable
+query dispatch, and the ARQ queue is the legacy path. `SERVICE_VERSION`, `COMMIT_SHA`,
+`SERVICE_INSTANCE_ID` and `REGION` are optional runtime metadata for logs and
+OpenTelemetry; when empty, the package version, git short hash, a generated
+instance ID and `unknown` region are used.
+
 ## API
 
 The running server's `/docs` and `/openapi.json` are the authoritative endpoint

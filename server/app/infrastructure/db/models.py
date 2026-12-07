@@ -285,7 +285,7 @@ class Message(Base):
             name="ck_messages_role",
         ),
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed')",
+            "status IN ('pending', 'running', 'completed', 'failed', 'cancelled')",
             name="ck_messages_status",
         ),
         UniqueConstraint("thread_id", "position", name="uq_messages_thread_position"),
@@ -556,5 +556,10 @@ class JobRecord(Base):
             "ix_job_records_expired_lease",
             "lease_until",
             postgresql_where=text("status = 'running'"),
+        ),
+        Index(
+            "ix_job_records_outstanding_message",
+            text("(payload ->> 'message_id')"),
+            postgresql_where=text("status IN ('queued', 'running')"),
         ),
     )

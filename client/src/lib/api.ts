@@ -5,6 +5,7 @@ import type {
 	DocumentListResponse,
 	DocumentRecord,
 	SentenceTraceFeedbackResponse,
+	StopMessageResponse,
 	ThreadDetail,
 	ThreadSummary,
 	ThreadTurnResponse,
@@ -65,6 +66,16 @@ export function appendThreadMessage(
 			headers: { "Content-Type": "application/json" },
 			method: "POST",
 		},
+	);
+}
+
+export function stopMessage(
+	threadId: string,
+	messageId: string,
+): Promise<StopMessageResponse> {
+	return requestJson<StopMessageResponse>(
+		`/api/v1/threads/${threadId}/messages/${messageId}/stop`,
+		{ method: "POST" },
 	);
 }
 

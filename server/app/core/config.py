@@ -105,6 +105,17 @@ class RedisSettings:
 
 
 @dataclass(frozen=True)
+class MessagingSettings:
+    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    exchange: str = "jobs"
+    dead_letter_exchange: str = "jobs.dead"
+    durable_query_dispatch: bool = False
+
+
+_MESSAGING_DEFAULTS = MessagingSettings()
+
+
+@dataclass(frozen=True)
 class IngestionSettings:
     storage_path: str
     max_upload_bytes: int
@@ -137,6 +148,7 @@ class Settings:
     db: DatabaseSettings
     qdrant: QdrantSettings
     redis: RedisSettings
+    messaging: MessagingSettings = field(default_factory=MessagingSettings)
     ingestion: IngestionSettings = field(
         default_factory=lambda: IngestionSettings(
             storage_path="./data/documents",
@@ -220,6 +232,18 @@ def get_settings() -> Settings:
         ),
         redis=RedisSettings(
             url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        ),
+        messaging=MessagingSettings(
+            rabbitmq_url=os.getenv("RABBITMQ_URL", _MESSAGING_DEFAULTS.rabbitmq_url),
+            exchange=os.getenv("RABBITMQ_JOB_EXCHANGE", _MESSAGING_DEFAULTS.exchange),
+            dead_letter_exchange=os.getenv(
+                "RABBITMQ_DEAD_LETTER_EXCHANGE",
+                _MESSAGING_DEFAULTS.dead_letter_exchange,
+            ),
+            durable_query_dispatch=_get_bool(
+                "DURABLE_QUERY_DISPATCH",
+                _MESSAGING_DEFAULTS.durable_query_dispatch,
+            ),
         ),
         ingestion=IngestionSettings(
             storage_path=os.getenv("DOCUMENT_STORAGE_PATH", "./data/documents"),

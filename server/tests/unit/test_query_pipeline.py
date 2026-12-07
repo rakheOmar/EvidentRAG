@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, ClassVar, Protocol, cast
 
@@ -59,6 +60,8 @@ class _FakeSession:
         self.fail_commit_at: int | None = None
         self.commit_attempts = 0
         self.rollback_calls = 0
+        self.renew_rowcount = 1
+        self.renew_calls = 0
         self._needs_rollback = False
         self.expire_identity_after_rollback = False
         self.operations: list[str] = []
@@ -79,7 +82,21 @@ class _FakeSession:
         return None
 
     async def execute(self, statement):
+        if self._is_lease_renewal(statement):
+            self.renew_calls += 1
+            return _FakeExecuteResult([], rowcount=self.renew_rowcount)
         return _FakeExecuteResult(self.execute_values)
+
+    @staticmethod
+    def _is_lease_renewal(statement) -> bool:
+        if not getattr(statement, "is_update", False):
+            return False
+        if getattr(getattr(statement, "table", None), "name", None) != "job_records":
+            return False
+        value_keys = {
+            getattr(key, "key", key) for key in getattr(statement, "_values", {})
+        }
+        return "lease_until" in value_keys
 
     async def commit(self) -> None:
         if self._needs_rollback:
@@ -152,9 +169,36 @@ class _TokenSessionFactory:
 class _FakeRedis:
     def __init__(self) -> None:
         self.published: list[tuple[str, str]] = []
+        self.cancelled_messages: set[str] = set()
+
+    async def exists(self, key: str) -> int:
+        return int(key in self.cancelled_messages)
 
     async def publish(self, channel: str, message: str) -> None:
         self.published.append((channel, message))
+
+
+class _CancellingRedis(_FakeRedis):
+    """Report cancellation once a bounded number of events has been published."""
+
+    def __init__(self, *, cancel_after: int) -> None:
+        super().__init__()
+        self._cancel_after = cancel_after
+
+    async def exists(self, key: str) -> int:
+        return int(len(self.published) >= self._cancel_after)
+
+
+class _DelayedCancelRedis(_FakeRedis):
+    """Report cancellation on the check after the first one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._checks = 0
+
+    async def exists(self, key: str) -> int:
+        self._checks += 1
+        return int(self._checks > 1)
 
 
 class _FragileAssistantMessage:
@@ -641,8 +685,9 @@ async def test_query_pipeline_rolls_back_before_marking_failed() -> None:
 
 
 class _FakeExecuteResult:
-    def __init__(self, values):
+    def __init__(self, values, rowcount: int = 1):
         self._values = values
+        self.rowcount = rowcount
 
     def scalars(self):
         return self
@@ -1377,6 +1422,22 @@ class _FailingStreamLLM:
         raise self.error
 
 
+class _SlowStreamingLLM:
+    """Streams chunks slowly enough for the lease heartbeat to run."""
+
+    def __init__(self, chunks: list[str], delay: float = 0.03) -> None:
+        self.chunks = chunks
+        self.delay = delay
+
+    async def generate(self, messages, model=None) -> str:
+        return "standalone query"
+
+    async def generate_stream(self, messages):
+        for chunk in self.chunks:
+            await asyncio.sleep(self.delay)
+            yield chunk
+
+
 @pytest.mark.asyncio
 async def test_stream_failure_marks_failed_and_publishes_error_done() -> None:
     """A dropped answer stream must reach the client as a failed turn, not a
@@ -1425,6 +1486,425 @@ async def test_stream_failure_marks_failed_and_publishes_error_done() -> None:
             _read_event(redis, index) for index in range(len(redis.published))
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_non_final_durable_attempt_keeps_message_running_and_resets_content() -> (
+    None
+):
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(httpx.ReadError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "failed"
+    assert "failed" not in session.committed_statuses
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    assert not [event for event in events if event["event"] == "done"]
+    content_events = [
+        cast(dict[str, object], event["data"])["parts"]
+        for event in events
+        if event["event"] == "content_parts"
+    ]
+    assert content_events[-2:] == [
+        [{"type": "reasoning", "text": "Previous attempt failed. Retrying (2 of 3)."}],
+        [],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_final_durable_attempt_marks_failed_and_publishes_error_done() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=3,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(httpx.ReadError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+    assert done_data["error_message"] == CLIENT_ERROR_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_superseded_attempt_cannot_publish_terminal_failure() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=3,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "failed"
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    assert not [event for event in events if event["event"] == "done"]
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_error_is_terminal_on_a_non_final_attempt() -> None:
+    from app.application.query_pipeline.errors import NonRetryablePipelineError
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM(
+        '[{"text":"Partial', NonRetryablePipelineError("bad model output")
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "failed"
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+
+
+@pytest.mark.asyncio
+async def test_long_running_attempt_renews_its_lease(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "completed"
+    assert session.renew_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_lease_less_run_ignores_a_previous_attempts_lease_loss() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    pipeline._lease_lost.set()
+
+    await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_lease_renewal_uses_the_leases_own_duration(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    renewals: list[int] = []
+
+    async def fake_renew(_session, *, lease, lease_seconds):
+        renewals.append(lease_seconds)
+        return True
+
+    monkeypatch.setattr(query_pipeline_module, "renew_job_lease", fake_renew)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=45,
+    )
+
+    await pipeline.run(assistant_message.id, lease=lease)
+
+    assert renewals
+    assert set(renewals) == {45}
+
+
+@pytest.mark.asyncio
+async def test_superseded_attempt_stops_before_writing(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "completed"
+    assert "commit:completed" not in session.operations
+    assert not any(isinstance(obj, Answer) for obj in session.added_objects)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_cannot_commit_a_completed_answer() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "completed"
+    assert "commit:completed" not in session.operations
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_does_not_commit_running_state() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert "commit:running" not in session.operations
+
+
+@pytest.mark.asyncio
+async def test_cancelled_message_stops_publishing_after_marker_appears() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _CancellingRedis(cancel_after=1)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    events = [json.loads(message)["event"] for _, message in redis.published]
+    assert events == ["route_selected"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_publish_throttle_prevents_the_event() -> None:
+    from time import perf_counter
+
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _DelayedCancelRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    pipeline._last_publish_at = perf_counter()
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert redis.published == []
 
 
 @pytest.mark.asyncio

@@ -209,6 +209,7 @@ async def test_renew_job_lease_extends_active_lease_and_rejects_stale_or_non_run
             token=uuid4(),
             attempt=lease.attempt,
             lease_until=lease.lease_until,
+            lease_seconds=lease.lease_seconds,
         )
         assert (
             await renew_job_lease(session, lease=stale_lease, lease_seconds=300)

@@ -13,6 +13,7 @@ import {
 	createThread,
 	fetchThread,
 	queryKeys,
+	stopMessage,
 	useThreadHistory,
 } from "@/lib/api";
 import { toDisplayContentParts } from "@/lib/content-parts";
@@ -21,10 +22,9 @@ import { setMessageEvidence } from "@/lib/evidence-store";
 import { convertEvidentMessage } from "@/lib/message-utils";
 import { setMessageSegments } from "@/lib/segments-store";
 import type {
-	AnswerDetail,
 	ContentPartsEvent,
 	ContextUsage,
-	DoneEventWithContentParts,
+	DoneEvent,
 	Evidence,
 	EvidentChatMessage,
 	HopProgressEvent,
@@ -51,6 +51,9 @@ function toAssistantStatus(
 	}
 	if (message.status === "failed") {
 		return "error";
+	}
+	if (message.status === "cancelled") {
+		return "cancelled";
 	}
 	if (message.status === "completed") {
 		return "complete";
@@ -82,12 +85,24 @@ interface HydratedAnswer {
 	segments: Segment[] | undefined;
 }
 
+interface HydratableAnswer {
+	content_parts?: ThreadAssistantMessagePart[];
+	context_usage?: ContextUsage | null;
+	evidence?: Evidence[];
+	full_text?: string;
+	reasoning_trace?: ReasoningTraceEntry[];
+	segments?: Segment[];
+}
+
 async function hydrateAnswerDetail(
-	answer: AnswerDetail,
+	answer: HydratableAnswer,
 ): Promise<HydratedAnswer> {
-	const rawParts = answer.content_parts ?? [
-		{ text: answer.full_text, type: "text" },
-	];
+	const rawParts =
+		answer.content_parts && answer.content_parts.length > 0
+			? answer.content_parts
+			: answer.full_text
+				? [{ text: answer.full_text, type: "text" as const }]
+				: [];
 	const contentParts = await toDisplayContentParts(rawParts);
 	const reasoningTrace = answer.reasoning_trace;
 	return {
@@ -219,6 +234,7 @@ function replacePendingMessages(
 type RunPhase = "idle" | "submitting" | "streaming" | "hydrating";
 
 interface RuntimeLifecycle {
+	activeMessageId: string | undefined;
 	activeThreadId: string | undefined;
 	eventSource: EventSource | null;
 	loadToken: number;
@@ -234,6 +250,7 @@ export function useEvidentRuntime() {
 	const [isRunning, setIsRunning] = useState(false);
 	const [messages, setMessages] = useState<EvidentChatMessage[]>([]);
 	const lifecycleRef = useRef<RuntimeLifecycle>({
+		activeMessageId: undefined,
 		activeThreadId: undefined,
 		eventSource: null,
 		loadToken: 0,
@@ -276,6 +293,7 @@ export function useEvidentRuntime() {
 	const resetThreadState = useCallback(() => {
 		cancelActiveRun();
 		lifecycleRef.current.loadToken += 1;
+		lifecycleRef.current.activeMessageId = undefined;
 		lifecycleRef.current.activeThreadId = undefined;
 		setCurrentThreadId(undefined);
 		setMessages([]);
@@ -302,11 +320,36 @@ export function useEvidentRuntime() {
 	}, [historyQuery.error, notify]);
 
 	const onCancel = useCallback(async () => {
-		// This only disconnects the local observer; the server may still finish.
+		const { activeMessageId, activeThreadId } = lifecycleRef.current;
 		cancelActiveRun();
+		const cancelToken = lifecycleRef.current.runToken;
 		setIsRunning(false);
-		await Promise.resolve();
-	}, [cancelActiveRun]);
+		if (!(activeThreadId && activeMessageId)) {
+			return;
+		}
+		lifecycleRef.current.activeMessageId = undefined;
+		try {
+			await stopMessage(activeThreadId, activeMessageId);
+			if (lifecycleRef.current.mounted) {
+				setMessages((current) =>
+					current.map((entry) =>
+						entry.id === activeMessageId
+							? { ...entry, status: "cancelled" as const }
+							: entry,
+					),
+				);
+			}
+		} catch (error: unknown) {
+			if (
+				lifecycleRef.current.mounted &&
+				lifecycleRef.current.runToken === cancelToken
+			) {
+				// The server may still be running the message: resume watching it.
+				setIsRunning(true);
+				notify(error);
+			}
+		}
+	}, [cancelActiveRun, notify]);
 
 	const setRuntimeMessages = useCallback(
 		(nextMessages: readonly EvidentChatMessage[]) => {
@@ -462,6 +505,7 @@ export function useEvidentRuntime() {
 
 			const assistantMessageId = response.assistant_message.id;
 			const threadId = response.thread.id;
+			lifecycleRef.current.activeMessageId = assistantMessageId;
 			const eventSource = new EventSource(
 				`/api/v1/threads/${threadId}/messages/${assistantMessageId}/events`,
 			);
@@ -570,12 +614,18 @@ export function useEvidentRuntime() {
 					return;
 				}
 				closeEventSource(eventSource);
+				lifecycleRef.current.activeMessageId = undefined;
 				lifecycleRef.current.runPhase = "hydrating";
 
 				(async () => {
-					const payload = JSON.parse(event.data) as DoneEventWithContentParts;
+					const payload = JSON.parse(event.data) as DoneEvent;
 
-					if (payload.error) {
+					if (payload.cancelled) {
+						updateAssistantMessage((entry) => ({
+							...entry,
+							status: "cancelled",
+						}));
+					} else if (payload.error) {
 						updateAssistantMessage((entry) => ({
 							...entry,
 							contentParts: payload.error_message
@@ -605,6 +655,7 @@ export function useEvidentRuntime() {
 						return;
 					}
 					closeEventSource(eventSource);
+					lifecycleRef.current.activeMessageId = undefined;
 					lifecycleRef.current.runPhase = "idle";
 					updateAssistantMessage((entry) => ({
 						...entry,
@@ -655,6 +706,7 @@ export function useEvidentRuntime() {
 
 		const runToken = ++lifecycleRef.current.runToken;
 		lifecycleRef.current.runPhase = "streaming";
+		lifecycleRef.current.activeMessageId = runningMessage.messageId;
 		const eventSource = new EventSource(
 			`/api/v1/threads/${currentThreadId}/messages/${runningMessage.messageId}/events`,
 		);
@@ -664,6 +716,7 @@ export function useEvidentRuntime() {
 				return;
 			}
 			closeEventSource(eventSource);
+			lifecycleRef.current.activeMessageId = undefined;
 			lifecycleRef.current.runPhase = "idle";
 			setIsRunning(false);
 			void loadThread(currentThreadId);

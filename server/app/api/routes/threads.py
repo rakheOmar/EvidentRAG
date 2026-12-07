@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator
-from typing import Literal, cast
+from datetime import UTC, datetime
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import selectinload
 
 from app.api.dependencies import (
@@ -18,6 +20,7 @@ from app.api.dependencies import (
     get_llm_client,
     get_owner_id,
     get_session_factory,
+    get_settings,
 )
 from app.api.schemas.threads import (
     AnswerResponse,
@@ -33,12 +36,19 @@ from app.api.schemas.threads import (
 from app.api.sse.sse import redis_pubsub_stream, sse_event
 from app.application.query_pipeline.content_parts import answer_content_parts
 from app.application.query_pipeline.presentation import (
+    build_done_sse_event,
     build_done_sse_payload,
     build_evidence_response,
     evidence_response_to_content_dict,
 )
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
+from app.infrastructure.db.job_lifecycle import (
+    cancel_job,
+    create_job,
+    find_outstanding_job,
+)
+from app.infrastructure.db.job_payloads import query_job_payload
 from app.infrastructure.db.models import (
     Answer,
     Evidence,
@@ -46,6 +56,10 @@ from app.infrastructure.db.models import (
     Thread,
 )
 from app.infrastructure.db.scopes import owned_evidence_ids, owned_evidence_stmt
+from app.infrastructure.messaging.message_events import (
+    mark_message_cancelled,
+    message_events_channel,
+)
 
 router = APIRouter(prefix="/api/v1/threads", tags=["threads"])
 
@@ -379,6 +393,16 @@ async def _replay_terminal_message_event(
         if message is None or message.role != "assistant":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+        if message.status == "cancelled":
+            return sse_event(
+                "done",
+                build_done_sse_payload(
+                    thread_id=thread_id,
+                    message_id=message.id,
+                    cancelled=True,
+                ),
+            )
+
         if message.status == "failed":
             return sse_event(
                 "done",
@@ -421,7 +445,7 @@ async def _message_events_stream(
             replayed_event is not None,
         )
 
-    channel = f"message:{message_id}:events"
+    channel = message_events_channel(message_id)
     async for event in redis_pubsub_stream(
         redis,
         channel,
@@ -469,6 +493,10 @@ async def _create_turn(
     return user_message, assistant_message
 
 
+def _durable_dispatch_enabled(request: Request) -> bool:
+    return get_settings(request).messaging.durable_query_dispatch
+
+
 async def _submit_thread_turn(
     request: Request,
     *,
@@ -478,7 +506,14 @@ async def _submit_thread_turn(
     action: str,
 ) -> ThreadTurnResponse:
     job_queue = get_job_queue(request)
-    if job_queue is None:
+    durable_dispatch = _durable_dispatch_enabled(request)
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if (job_queue is None and not durable_dispatch) or (
+        durable_dispatch and not durable_available
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Message processing is unavailable"},
@@ -500,6 +535,18 @@ async def _submit_thread_turn(
         user_message, assistant_message = await _create_turn(
             session, thread=thread, content=content
         )
+        trace_context = inject_job_context()
+        if durable_dispatch:
+            await create_job(
+                session,
+                job_type="query",
+                payload=dict(
+                    query_job_payload(
+                        message_id=assistant_message.id,
+                        trace_context=trace_context,
+                    )
+                ),
+            )
         await session.commit()
         await session.refresh(thread)
         await session.refresh(user_message)
@@ -512,11 +559,12 @@ async def _submit_thread_turn(
             owner_id=owner_id,
         )
 
-    await job_queue.enqueue_job(
-        "run_message_pipeline",
-        str(turn_response.assistant_message.id),
-        inject_job_context(),
-    )
+    if not durable_dispatch and job_queue is not None:
+        await job_queue.enqueue_job(
+            "run_message_pipeline",
+            str(turn_response.assistant_message.id),
+            trace_context,
+        )
     enrich_wide_event(
         action=action,
         thread={
@@ -637,6 +685,103 @@ async def append_message(
         thread_id=thread_id,
         action="thread.message.create",
     )
+
+
+@router.post(
+    "/{thread_id}/messages/{message_id}/stop",
+    response_model=MessageResponse,
+)
+async def stop_message(
+    thread_id: UUID,
+    message_id: UUID,
+    request: Request,
+    session_factory: SessionFactoryDep,
+    owner_id: str = Depends(get_owner_id),
+) -> MessageResponse:
+    if not _durable_dispatch_enabled(request):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"message": "Stopping a message requires durable query dispatch"},
+        )
+
+    async with session_factory() as session:
+        await _owned_thread(session, thread_id, owner_id)
+        message = await session.scalar(
+            select(Message).where(
+                Message.id == message_id, Message.thread_id == thread_id
+            )
+        )
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"message": "Message not found"},
+            )
+        if message.role != "assistant":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Only assistant messages can be stopped"},
+            )
+        if message.status not in ("pending", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
+
+        job = await find_outstanding_job(session, message_id=message.id)
+        if job is None or not await cancel_job(session, job_id=job.id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
+
+        cancelled = await session.execute(
+            update(Message)
+            .where(
+                Message.id == message.id,
+                Message.status.in_(("pending", "running")),
+            )
+            .values(
+                status="cancelled",
+                completed_at=datetime.now(UTC),
+                error_message=None,
+            )
+        )
+        if cast(CursorResult[Any], cancelled).rowcount != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
+        await session.commit()
+        await session.refresh(message)
+        response = await _build_message_response(
+            session, message, owner_id=owner_id, answer=None
+        )
+
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await mark_message_cancelled(redis, message.id)
+            await redis.publish(
+                message_events_channel(message.id),
+                build_done_sse_event(
+                    thread_id=thread_id,
+                    message_id=message.id,
+                    cancelled=True,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - event publishing is best effort
+            record_degradation(
+                "message_event_publish",
+                message_id=str(message.id),
+                published_event="done",
+                error_type=type(exc).__name__,
+            )
+
+    enrich_wide_event(
+        action="thread.message.stop",
+        thread={"id": str(thread_id), "message_id": str(message_id)},
+    )
+    return response
 
 
 @router.get("/{thread_id}/messages/{message_id}/events")

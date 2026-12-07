@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from typing import Literal, cast
 from uuid import UUID
@@ -61,6 +62,11 @@ def build_live_evidence_dict(
     )
 
 
+def build_sse_event(event: str, data: Mapping[str, object]) -> str:
+    """Serialize one SSE pub/sub message in the shape the stream consumes."""
+    return json.dumps({"event": event, "data": data})
+
+
 def build_done_sse_payload(
     *,
     thread_id: UUID | str,
@@ -68,12 +74,20 @@ def build_done_sse_payload(
     answer: AnswerResponse | Mapping[str, object] | None = None,
     error: bool = False,
     error_message: str | None = None,
+    cancelled: bool = False,
 ) -> dict[str, object]:
     """Build the terminal ``done`` SSE event payload for live and replayed turns."""
     base: dict[str, object] = {
         "thread_id": str(thread_id),
         "message_id": str(message_id),
     }
+    if cancelled:
+        return {
+            **base,
+            "content_parts": [],
+            "error": False,
+            "cancelled": True,
+        }
     if error or error_message is not None:
         return {
             **base,
@@ -106,3 +120,26 @@ def build_done_sse_payload(
         "id": answer["id"],
         "error": False,
     }
+
+
+def build_done_sse_event(
+    *,
+    thread_id: UUID | str,
+    message_id: UUID | str,
+    answer: AnswerResponse | Mapping[str, object] | None = None,
+    error: bool = False,
+    error_message: str | None = None,
+    cancelled: bool = False,
+) -> str:
+    """Build the terminal ``done`` SSE message for live, replayed, and reconciled turns."""
+    return build_sse_event(
+        "done",
+        build_done_sse_payload(
+            thread_id=thread_id,
+            message_id=message_id,
+            answer=answer,
+            error=error,
+            error_message=error_message,
+            cancelled=cancelled,
+        ),
+    )

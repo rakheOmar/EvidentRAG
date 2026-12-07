@@ -8,6 +8,8 @@ from contextlib import asynccontextmanager
 from arq.connections import ArqRedis
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.errors import (
     http_exception_handler,
@@ -34,12 +36,46 @@ from app.core.logging import configure_logging
 from app.core.telemetry import configure_telemetry
 from app.frontend import mount_frontend
 from app.infrastructure.db.migrations import upgrade_database
+from app.infrastructure.messaging.outbox_dispatcher import (
+    OutboxDispatch,
+    OutboxDispatcher,
+)
+from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
 from app.infrastructure.storage.local import LocalDocumentStorage
 from app.seed.seed_demo_data import seed_demo_data
 
 settings: Settings | None = None
 
 logger = logging.getLogger(__name__)
+
+
+async def start_outbox_dispatch(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    redis: Redis,
+) -> OutboxDispatch | None:
+    if not settings.messaging.durable_query_dispatch:
+        return None
+    publisher = RabbitMQPublisher(
+        exchange=settings.messaging.exchange,
+        url=settings.messaging.rabbitmq_url,
+    )
+    dispatch = OutboxDispatch(
+        dispatcher=OutboxDispatcher(
+            session_factory=session_factory, publisher=publisher
+        ),
+        publisher=publisher,
+        session_factory=session_factory,
+        redis=redis,
+    )
+    try:
+        await dispatch.start()
+    except Exception:
+        await publisher.close()
+        raise
+    return dispatch
+
 
 _LIFESPAN_STATE_KEYS = (
     "settings",
@@ -53,6 +89,7 @@ _LIFESPAN_STATE_KEYS = (
     "rerank_client",
     "redis",
     "job_queue",
+    "outbox_dispatch",
     "document_storage",
     "telemetry",
 )
@@ -87,6 +124,7 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
         app.state.telemetry = configure_telemetry(app, resolved_settings)
 
     job_queue: ArqRedis | None = None
+    outbox_dispatch: OutboxDispatch | None = None
     runtime: Runtime | None = None
     try:
         with wide_event_scope(
@@ -132,6 +170,18 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             await runtime.qdrant_store.ensure_collection()
             startup_event["qdrant_collection_ready"] = True
 
+            try:
+                outbox_dispatch = await start_outbox_dispatch(
+                    session_factory=runtime.session_factory,
+                    settings=resolved_settings,
+                    redis=runtime.redis,
+                )
+            except Exception:
+                logger.exception("outbox_dispatch_unavailable")
+                outbox_dispatch = None
+            app.state.outbox_dispatch = outbox_dispatch
+            startup_event["outbox_dispatch_started"] = outbox_dispatch is not None
+
             if resolved_settings.embeddings.seed_demo_data:
                 seeded_count = await seed_demo_data(
                     session_factory=runtime.session_factory,
@@ -154,6 +204,9 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
                         shutdown_event["job_queue_closed"] = True
 
                     extra_cleanups.append(shutdown_queue)
+
+                if outbox_dispatch is not None:
+                    extra_cleanups.append(outbox_dispatch.stop)
 
                 def mark_runtime_closed() -> None:
                     shutdown_event["redis_closed"] = True

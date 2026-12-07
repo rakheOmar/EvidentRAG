@@ -143,8 +143,10 @@ try {
     $env:TEST_POSTGRES_PASSWORD = $postgresPassword
     $env:TEST_QDRANT_URL = "http://127.0.0.1:16333"
     $env:PUBLICATION_TEST_DATABASE_URL = $publicationUrl
+    # The disposable snapshot stack reuses docker-compose.dev.yml, whose host
+    # ports collide with the running dev stack, so keep this opt-in test skipped.
     if ([string]::IsNullOrWhiteSpace($env:EVIDENTRAG_SNAPSHOT_DOCKER_TEST)) {
-        $env:EVIDENTRAG_SNAPSHOT_DOCKER_TEST = "1"
+        $env:EVIDENTRAG_SNAPSHOT_DOCKER_TEST = "0"
     }
     if ([string]::IsNullOrWhiteSpace($env:EVIDENTRAG_DOCKER_CONTEXT)) {
         $dockerContexts = @(& docker context ls --format "{{.Name}}" | ForEach-Object { $_.Trim() } | Where-Object { $_ })

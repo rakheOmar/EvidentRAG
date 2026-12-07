@@ -234,7 +234,11 @@ def test_job_record_table_columns_match_schema() -> None:
         "ck_job_records_lease_state",
     }
     indexes = {str(index.name): index for index in table.indexes}
-    assert set(indexes) == {"ix_job_records_queued", "ix_job_records_expired_lease"}
+    assert set(indexes) == {
+        "ix_job_records_queued",
+        "ix_job_records_expired_lease",
+        "ix_job_records_outstanding_message",
+    }
     assert [col.name for col in indexes["ix_job_records_queued"].columns] == [
         "available_at",
         "id",
@@ -242,6 +246,13 @@ def test_job_record_table_columns_match_schema() -> None:
     assert [col.name for col in indexes["ix_job_records_expired_lease"].columns] == [
         "lease_until"
     ]
+    outstanding = indexes["ix_job_records_outstanding_message"]
+    assert [str(expression) for expression in outstanding.expressions] == [
+        "(payload ->> 'message_id')"
+    ]
+    assert str(outstanding.dialect_options["postgresql"]["where"]) == (
+        "status IN ('queued', 'running')"
+    )
 
 
 def test_create_engine_uses_correct_url() -> None:

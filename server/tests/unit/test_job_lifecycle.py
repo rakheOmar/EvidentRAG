@@ -127,7 +127,9 @@ async def test_create_job_and_outbox_share_caller_transaction_and_stable_ids() -
 
 @pytest.mark.asyncio
 async def test_current_lease_can_fail_terminally_with_truncated_diagnostic() -> None:
-    lease = JobLease(uuid4(), uuid4(), 3, datetime(2026, 12, 6, tzinfo=UTC))
+    lease = JobLease(
+        uuid4(), uuid4(), 3, datetime(2026, 12, 6, tzinfo=UTC), lease_seconds=60
+    )
     session = LifecycleSession(
         [
             Result(
@@ -162,7 +164,9 @@ async def test_current_lease_can_fail_terminally_with_truncated_diagnostic() -> 
 
 @pytest.mark.asyncio
 async def test_renew_job_lease_returns_rowcount_and_fences_via_db_clock() -> None:
-    lease = JobLease(uuid4(), uuid4(), 1, datetime(2026, 12, 6, tzinfo=UTC))
+    lease = JobLease(
+        uuid4(), uuid4(), 1, datetime(2026, 12, 6, tzinfo=UTC), lease_seconds=60
+    )
     session = LifecycleSession([Result(rowcount=1), Result(rowcount=0)])
 
     assert (
@@ -192,7 +196,9 @@ async def test_renew_job_lease_returns_rowcount_and_fences_via_db_clock() -> Non
 @pytest.mark.asyncio
 async def test_job_lifecycle_validates_inputs() -> None:
     session = cast(AsyncSession, LifecycleSession())
-    lease = JobLease(uuid4(), uuid4(), 1, datetime(2026, 12, 6, tzinfo=UTC))
+    lease = JobLease(
+        uuid4(), uuid4(), 1, datetime(2026, 12, 6, tzinfo=UTC), lease_seconds=60
+    )
 
     with pytest.raises(ValueError, match="job_type"):
         await create_job(session, job_type="", payload={})

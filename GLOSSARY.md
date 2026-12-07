@@ -145,3 +145,25 @@ _Avoid_: Answer model, main LLM
 **Utility LLM**:
 Gemini 2.5 Flash — used for ARAG Router classification, CCH context headers, and image captioning. Prioritizes speed and cost over peak quality.
 _Avoid_: Fast model, helper LLM
+
+### Durable dispatch
+
+**Job**:
+A durable unit of background work created in the same database transaction as the user-visible request that needs it. Its lifecycle is queued → running → completed/failed/cancelled, and it survives process restarts.
+_Avoid_: Task, ARQ job, queue item
+
+**Attempt**:
+One execution of a Job under a Lease. Attempts increment on every claim and are bounded by the Job's maximum, making retries identifiable and finite.
+_Avoid_: Run, try, execution
+
+**Lease**:
+Time-boxed, token-guarded ownership of a running Attempt. The holder renews it to keep writing results; an expired or superseded Lease fences the old Attempt out.
+_Avoid_: Lock, claim, ownership token
+
+**Durable Dispatch**:
+The delivery path that persists a Job and its Outbox Delivery in one transaction, publishes through RabbitMQ with publisher confirms, and acknowledges a delivery only after durable terminal state. ARQ remains an explicit fallback.
+_Avoid_: Queue mode, RabbitMQ path
+
+**Outbox Delivery**:
+A persisted intent to publish one Job message. It is marked dispatched only after the broker confirms acceptance, so a crash between commit and publish is recovered by redispatch.
+_Avoid_: Message, event, publish record

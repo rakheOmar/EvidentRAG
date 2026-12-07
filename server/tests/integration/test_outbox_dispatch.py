@@ -9,11 +9,12 @@ from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID, uuid4
 
+import aio_pika
 import pytest
-from sqlalchemy import MetaData, Table, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from aio_pika import ExchangeType
+from sqlalchemy import Table, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.config import DatabaseSettings
 from app.infrastructure.db.models import OutboxEvent
 from app.infrastructure.db.outbox import (
     DefinitivePublishError,
@@ -23,54 +24,19 @@ from app.infrastructure.db.outbox import (
     list_failed_outbox_events,
     recover_failed_outbox_event,
 )
-from app.infrastructure.db.session import build_database_url
+from app.infrastructure.messaging.outbox_dispatcher import OutboxDispatcher
+from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
+from tests.support.postgres_schema import postgres_schema_session_factory
 
 
 @pytest.fixture
 async def outbox_database() -> AsyncIterator[async_sessionmaker]:
-    database_name = os.getenv("TEST_POSTGRES_DB")
-    if database_name is None:
-        pytest.skip(
-            "set TEST_POSTGRES_DB=test_ownership to run PostgreSQL integration tests"
-        )
-    if database_name != "test_ownership":
-        pytest.fail(
-            "outbox integration tests only permit TEST_POSTGRES_DB=test_ownership"
-        )
-    if os.getenv("TEST_POSTGRES_HOST", "127.0.0.1") != "127.0.0.1":
-        pytest.fail("outbox integration tests only permit PostgreSQL at 127.0.0.1")
-    if os.getenv("TEST_POSTGRES_PORT", "15432") != "15432":
-        pytest.fail("outbox integration tests only permit PostgreSQL port 15432")
-
-    schema = f"outbox_dispatch_{uuid4().hex}"
-    settings = DatabaseSettings(
-        host="127.0.0.1",
-        port=int(os.getenv("TEST_POSTGRES_PORT", "15432")),
-        user=os.getenv("TEST_POSTGRES_USER", "evidentrag_test"),
-        password=os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
-        db="test_ownership",
-    )
-    admin_engine = create_async_engine(build_database_url(settings))
-    async with admin_engine.begin() as connection:
-        await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_async_engine(
-        build_database_url(settings),
-        connect_args={"server_settings": {"search_path": schema}},
-    )
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
-    try:
-        async with engine.begin() as connection:
-            metadata = MetaData()
-            outbox_table = cast(Table, OutboxEvent.__table__).to_metadata(
-                metadata, schema=schema
-            )
-            await connection.run_sync(lambda conn: outbox_table.create(conn))
+    async with postgres_schema_session_factory(
+        purpose="outbox integration tests",
+        prefix="outbox_dispatch",
+        tables=[cast(Table, OutboxEvent.__table__)],
+    ) as session_factory:
         yield session_factory
-    finally:
-        await engine.dispose()
-        async with admin_engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        await admin_engine.dispose()
 
 
 class RecordingPublisher:
@@ -377,6 +343,68 @@ async def test_expired_lease_is_reclaimed_and_confirmed_publication_is_persisted
     assert publisher.published[0][0] == "query.submitted"
     assert publisher.published[0][1] == str(event_id)
     assert (await _event(outbox_database, event_id)).dispatched_at is not None
+
+
+@pytest.mark.integration
+async def test_outbox_dispatcher_publishes_confirmed_event_and_marks_it_dispatched(
+    outbox_database: async_sessionmaker, rabbitmq_test_url: str
+) -> None:
+    connection = await aio_pika.connect_robust(rabbitmq_test_url)
+    channel = await connection.channel()
+    exchange = await channel.declare_exchange(
+        f"dispatcher-itest-{uuid4().hex}", ExchangeType.TOPIC, durable=True
+    )
+    queue = await channel.declare_queue(f"dispatcher-itest-{uuid4().hex}", durable=True)
+    await queue.bind(exchange, "query.submitted")
+    publisher = RabbitMQPublisher(exchange=exchange.name, url=rabbitmq_test_url)
+    await publisher.start()
+    try:
+        event_id = await _insert_event(outbox_database)
+        dispatcher = OutboxDispatcher(
+            session_factory=outbox_database, publisher=publisher
+        )
+
+        delivered = await dispatcher.dispatch_once()
+
+        assert delivered == 1
+        message = await queue.get(timeout=5, fail=True)
+        assert message.message_id == str(event_id)
+        await message.ack()
+        assert (await _event(outbox_database, event_id)).dispatched_at is not None
+    finally:
+        await publisher.close()
+        await queue.delete()
+        await exchange.delete()
+        await connection.close()
+
+
+@pytest.mark.integration
+async def test_outbox_dispatcher_leaves_rejected_event_undispatched(
+    outbox_database: async_sessionmaker, rabbitmq_test_url: str
+) -> None:
+    connection = await aio_pika.connect_robust(rabbitmq_test_url)
+    channel = await connection.channel()
+    exchange = await channel.declare_exchange(
+        f"dispatcher-itest-{uuid4().hex}", ExchangeType.TOPIC, durable=True
+    )
+    publisher = RabbitMQPublisher(exchange=exchange.name, url=rabbitmq_test_url)
+    await publisher.start()
+    try:
+        event_id = await _insert_event(outbox_database)
+        dispatcher = OutboxDispatcher(
+            session_factory=outbox_database, publisher=publisher
+        )
+
+        delivered = await dispatcher.dispatch_once()
+
+        assert delivered == 0
+        event = await _event(outbox_database, event_id)
+        assert event.dispatched_at is None
+        assert event.retry_count == 1
+    finally:
+        await publisher.close()
+        await exchange.delete()
+        await connection.close()
 
 
 @pytest.mark.integration

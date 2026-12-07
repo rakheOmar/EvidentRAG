@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -81,6 +83,43 @@ async def test_run_message_pipeline_builds_pipeline_from_ctx_and_runs_message(
         "arag_router": ctx["arag_router"],
     }
     assert captured["message_id"] == message_id
+
+
+@pytest.mark.asyncio
+async def test_run_message_pipeline_reraises_terminal_error_for_durable_attempt(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from app.application.query_pipeline.query_pipeline import NonRetryablePipelineError
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    leases: list[object] = []
+
+    class FailingQueryPipeline:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def run(self, _message_id, *, lease=None) -> None:
+            leases.append(lease)
+            raise NonRetryablePipelineError("terminal")
+
+    monkeypatch.setattr(worker_module, "QueryPipeline", FailingQueryPipeline)
+    ctx = _runtime_context()
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await worker_module.run_message_pipeline(ctx, uuid.uuid4(), lease=lease)
+
+    await worker_module.run_message_pipeline(ctx, uuid.uuid4())
+
+    assert leases == [lease, None]
 
 
 @pytest.mark.asyncio
@@ -305,6 +344,121 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     ]
     await worker_module.shutdown(ctx)
     assert "embedding_closed" in runtime.lifecycle
+
+
+class _FakeConsumerBroker:
+    def __init__(self, *, start_error: Exception | None = None) -> None:
+        self.started = False
+        self.stopped = False
+        self._start_error = start_error
+
+    async def start(self) -> None:
+        self.started = True
+        if self._start_error is not None:
+            raise self._start_error
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+@pytest.mark.asyncio
+async def test_worker_reconciles_leases_when_durable_dispatch_is_enabled(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    durable_settings = replace(
+        base, messaging=replace(base.messaging, durable_query_dispatch=True)
+    )
+    reconciled: list[object] = []
+
+    async def fake_reconcile_jobs(session_factory: object, *, redis: object) -> None:
+        reconciled.append((session_factory, redis))
+
+    monkeypatch.setattr(worker_module, "reconcile_jobs", fake_reconcile_jobs)
+    ctx = _runtime_context(settings=durable_settings)
+
+    await worker_module.reconcile_job_leases(ctx)
+    await worker_module.reconcile_job_leases(_runtime_context(settings=base))
+
+    runtime = cast(Any, ctx["runtime"])
+    assert reconciled == [(runtime.session_factory, runtime.redis)]
+
+
+def test_worker_schedules_lease_reconciliation_only_in_durable_mode() -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    durable_settings = replace(
+        base, messaging=replace(base.messaging, durable_query_dispatch=True)
+    )
+
+    def cron_coroutines(settings) -> list[object]:
+        return [
+            job.coroutine
+            for job in worker_module.create_worker_settings(settings).cron_jobs
+        ]
+
+    assert worker_module.reconcile_job_leases in cron_coroutines(durable_settings)
+    assert worker_module.reconcile_job_leases not in cron_coroutines(base)
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_starts_and_stops_consumers_in_durable_mode(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    durable_settings = replace(
+        base, messaging=replace(base.messaging, durable_query_dispatch=True)
+    )
+    runtime = ApplicationRuntimeHarness(settings=durable_settings)
+    runtime.patch_worker(monkeypatch, worker_module)
+    broker = _FakeConsumerBroker()
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda _settings, _handlers: broker,
+    )
+
+    ctx: dict[str, object] = {}
+    await worker_module.startup(ctx)
+
+    assert broker.started is True
+    await worker_module.shutdown(ctx)
+    assert broker.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_stops_partially_started_consumers(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    durable_settings = replace(
+        base, messaging=replace(base.messaging, durable_query_dispatch=True)
+    )
+    runtime = ApplicationRuntimeHarness(settings=durable_settings)
+    runtime.patch_worker(monkeypatch, worker_module)
+    broker = _FakeConsumerBroker(start_error=ConnectionError("broker unavailable"))
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda _settings, _handlers: broker,
+    )
+
+    with pytest.raises(ConnectionError):
+        await worker_module.startup({})
+
+    assert broker.started is True
+    assert broker.stopped is True
 
 
 @pytest.mark.asyncio

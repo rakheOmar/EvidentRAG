@@ -30,6 +30,7 @@ from app.infrastructure.db.models import (
     Segment,
     Thread,
 )
+from tests.support.settings import build_runtime_settings
 
 
 class _FakeSession:
@@ -191,6 +192,7 @@ async def test_create_thread_enqueues_message_pipeline_job_when_queue_is_configu
                     session_factory=session_factory,
                     job_queue=job_queue,
                     llm_client=_FakeLLMClient(),
+                    settings=build_runtime_settings(),
                 )
             )
         ),
@@ -230,6 +232,7 @@ async def test_append_message_enqueues_job_without_extra_refetch_roundtrip() -> 
                 state=SimpleNamespace(
                     session_factory=session_factory,
                     job_queue=job_queue,
+                    settings=build_runtime_settings(),
                 )
             )
         ),
@@ -272,6 +275,7 @@ async def test_submit_thread_turn_rejects_missing_job_queue_before_commit() -> N
                     session_factory=session_factory,
                     job_queue=None,
                     llm_client=_FakeLLMClient(),
+                    settings=build_runtime_settings(),
                 )
             )
         ),
@@ -341,6 +345,49 @@ async def test_replay_terminal_message_event_enforces_owner_and_uses_shared_done
     assert replayed is not None
     assert '"error":true' in replayed
     assert '"error_message":"Pipeline failed"' in replayed
+
+
+@pytest.mark.asyncio
+async def test_replay_cancelled_message_emits_one_terminal_cancelled_done_event() -> (
+    None
+):
+    thread = Thread(
+        id=uuid.uuid4(),
+        owner_id="owner-a",
+        title="Owned",
+        summary="",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
+    )
+    cancelled_message = Message(
+        id=uuid.uuid4(),
+        thread_id=thread.id,
+        position=1,
+        role="assistant",
+        content_text="",
+        status="cancelled",
+        completed_at=datetime.now(UTC),
+        sub_queries=[],
+    )
+    session = _FakeSession(threads=[thread])
+    session.messages.append(cancelled_message)
+    request = cast(
+        Request,
+        SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(session_factory=_FakeSessionFactory(session))
+            )
+        ),
+    )
+
+    replayed = await _replay_terminal_message_event(
+        request, thread.id, cancelled_message.id, owner_id="owner-a"
+    )
+
+    assert replayed is not None
+    assert replayed.count("event: done") == 1
+    assert '"cancelled":true' in replayed
+    assert '"error":false' in replayed
 
 
 @pytest.mark.asyncio

@@ -189,7 +189,7 @@ async def test_reconciler_finalizes_expired_exhausted_lease_without_claim(
             ),
             {"id": job_id, "token": token},
         )
-        assert await reconcile_exhausted_leases(session, limit=1) == 1
+        assert len(await reconcile_exhausted_leases(session, limit=1)) == 1
         await session.commit()
 
     async with retry_database() as session:

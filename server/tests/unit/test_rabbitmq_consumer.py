@@ -170,8 +170,14 @@ async def test_consumer_rejects_malformed_payload_without_running_worker() -> No
 
 @pytest.mark.asyncio
 async def test_consumer_can_bind_existing_worker_entry_points(monkeypatch) -> None:
-    from app import worker as worker_module
+    import sys
+
+    import app.worker  # noqa: F401 - ensure the module is loaded
     from app.infrastructure.messaging.rabbitmq_consumer import RabbitMQConsumerHandlers
+
+    # Resolve through sys.modules: other tests may reimport app.worker, leaving
+    # the package attribute pointing at a different module object.
+    worker_module = sys.modules["app.worker"]
 
     calls: list[tuple[str, str]] = []
 

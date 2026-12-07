@@ -25,12 +25,17 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
+from app.infrastructure.db.job_payloads import message_id_column
 from app.infrastructure.db.models import JobRecord
 from app.infrastructure.db.outbox import MAX_STORED_ERROR_LENGTH, enqueue_outbox_event
 from app.infrastructure.messaging.contracts import build_job_delivery_envelope
 
 DEFAULT_BASE_BACKOFF_SECONDS = 30
 DEFAULT_MAX_BACKOFF_SECONDS = 3600
+
+
+class StaleJobAttemptError(RuntimeError):
+    """The attempt no longer holds the job lease and must not write results."""
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,28 @@ class JobLease:
     token: UUID
     attempt: int
     lease_until: datetime
+    lease_seconds: int
+    max_attempts: int = 3
+
+
+@dataclass(frozen=True)
+class LeaseRecovery:
+    """Outcome of reconciling one expired attempt."""
+
+    requeued: int
+    finalized: int
+
+    @property
+    def recovered(self) -> bool:
+        return bool(self.requeued or self.finalized)
+
+
+@dataclass(frozen=True)
+class FinalizedJob:
+    """A running job whose final attempt expired and was marked failed."""
+
+    id: UUID
+    payload: dict
 
 
 def _active_lease_where(lease: JobLease) -> ColumnElement[bool]:
@@ -95,7 +122,7 @@ def _equal_jitter_available_at(
 
 async def _finalize_exhausted_leases(
     session: AsyncSession, *, where_clause: ColumnElement[bool]
-) -> int:
+) -> list[FinalizedJob]:
     result = await session.execute(
         update(JobRecord)
         .where(where_clause)
@@ -107,9 +134,9 @@ async def _finalize_exhausted_leases(
                 JobRecord.last_error, "lease expired after final attempt"
             ),
         )
-        .returning(JobRecord.id)
+        .returning(JobRecord.id, JobRecord.payload)
     )
-    return len(result.scalars().all())
+    return [FinalizedJob(id=row.id, payload=row.payload) for row in result]
 
 
 async def create_job(
@@ -186,6 +213,7 @@ async def claim_job(
             JobRecord.lease_token,
             JobRecord.attempts,
             JobRecord.lease_until,
+            JobRecord.max_attempts,
         )
     )
     row = result.mappings().first()
@@ -196,6 +224,8 @@ async def claim_job(
         token=row["lease_token"],
         attempt=row["attempts"],
         lease_until=row["lease_until"],
+        lease_seconds=lease_seconds,
+        max_attempts=row["max_attempts"],
     )
 
 
@@ -276,7 +306,44 @@ async def fail_job(
     return True
 
 
-async def reconcile_exhausted_leases(session: AsyncSession, *, limit: int = 100) -> int:
+async def _requeue_expired_leases(
+    session: AsyncSession,
+    *,
+    where_clause: ColumnElement[bool],
+    base_backoff_seconds: int,
+    max_backoff_seconds: int,
+) -> int:
+    result = await session.execute(
+        update(JobRecord)
+        .where(where_clause)
+        .values(
+            status="queued",
+            available_at=_equal_jitter_available_at(
+                attempts_expr=JobRecord.attempts,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+            ),
+            lease_token=None,
+            lease_until=None,
+            last_error=func.coalesce(JobRecord.last_error, "lease expired"),
+        )
+        .returning(
+            JobRecord.id,
+            JobRecord.job_type,
+            JobRecord.payload,
+            JobRecord.attempts,
+            JobRecord.available_at,
+        )
+    )
+    rows = result.mappings().all()
+    for row in rows:
+        _enqueue_retry_delivery(session, row)
+    return len(rows)
+
+
+async def reconcile_exhausted_leases(
+    session: AsyncSession, *, limit: int = 100
+) -> list[FinalizedJob]:
     """Finalize expired final attempts; call periodically, independent of broker delivery."""
     if limit < 1:
         raise ValueError("limit must be positive")
@@ -312,32 +379,36 @@ async def reconcile_expired_leases(
         .with_for_update(skip_locked=True)
         .cte("expired")
     )
-    result = await session.execute(
-        update(JobRecord)
-        .where(JobRecord.id == expired.c.id)
-        .values(
-            status="queued",
-            available_at=_equal_jitter_available_at(
-                attempts_expr=JobRecord.attempts,
-                base_backoff_seconds=base_backoff_seconds,
-                max_backoff_seconds=max_backoff_seconds,
-            ),
-            lease_token=None,
-            lease_until=None,
-            last_error=func.coalesce(JobRecord.last_error, "lease expired"),
-        )
-        .returning(
-            JobRecord.id,
-            JobRecord.job_type,
-            JobRecord.payload,
-            JobRecord.attempts,
-            JobRecord.available_at,
-        )
+    return await _requeue_expired_leases(
+        session,
+        where_clause=JobRecord.id == expired.c.id,
+        base_backoff_seconds=base_backoff_seconds,
+        max_backoff_seconds=max_backoff_seconds,
     )
-    rows = result.mappings().all()
-    for row in rows:
-        _enqueue_retry_delivery(session, row)
-    return len(rows)
+
+
+async def reconcile_job(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    base_backoff_seconds: int = DEFAULT_BASE_BACKOFF_SECONDS,
+    max_backoff_seconds: int = DEFAULT_MAX_BACKOFF_SECONDS,
+) -> LeaseRecovery:
+    """Recover one expired running attempt: requeue it or finalize it if exhausted."""
+    _validate_backoff(base_backoff_seconds, max_backoff_seconds)
+    finalized = await _finalize_exhausted_leases(
+        session,
+        where_clause=and_(JobRecord.id == job_id, _expired_lease_where(exhausted=True)),
+    )
+    requeued = await _requeue_expired_leases(
+        session,
+        where_clause=and_(
+            JobRecord.id == job_id, _expired_lease_where(exhausted=False)
+        ),
+        base_backoff_seconds=base_backoff_seconds,
+        max_backoff_seconds=max_backoff_seconds,
+    )
+    return LeaseRecovery(requeued=requeued, finalized=len(finalized))
 
 
 def _enqueue_retry_delivery(session: AsyncSession, row: Any) -> None:
@@ -369,3 +440,24 @@ async def cancel_job(session: AsyncSession, *, job_id: UUID) -> bool:
         .values(status="cancelled", lease_token=None, lease_until=None)
     )
     return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def find_outstanding_job(
+    session: AsyncSession, *, message_id: UUID
+) -> JobRecord | None:
+    """Return the queued or running query job for a message, if one exists.
+
+    ``payload->>'message_id'`` is the durable identity the consumer already
+    relies on, so it stays the single source of truth instead of a parallel
+    mapping that could drift. A partial expression index keeps this lookup cheap.
+    """
+    return await session.scalar(
+        select(JobRecord)
+        .where(
+            JobRecord.job_type == "query",
+            message_id_column() == str(message_id),
+            JobRecord.status.in_(("queued", "running")),
+        )
+        .order_by(JobRecord.created_at.desc())
+        .limit(1)
+    )

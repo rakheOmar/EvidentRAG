@@ -440,7 +440,9 @@ def test_disposable_dev_stack_round_trip(tmp_path: Path):
 
     if os.environ.get("EVIDENTRAG_SNAPSHOT_DOCKER_TEST") != "1":
         pytest.skip(
-            "set EVIDENTRAG_SNAPSHOT_DOCKER_TEST=1 for disposable Docker round trip"
+            "set EVIDENTRAG_SNAPSHOT_DOCKER_TEST=1 for the disposable Docker round trip; "
+            "it is skipped by default because the disposable stack binds the same host "
+            "ports as the dev stack"
         )
     project = "snapshot-test-" + uuid.uuid4().hex[:12]
     context = os.environ.get("EVIDENTRAG_DOCKER_CONTEXT", "desktop-linux")

@@ -3,10 +3,11 @@ from __future__ import annotations
 import pytest
 
 from app.core.config import get_settings
-from tests.conftest import (
-    _destructive_schema_reset_enabled,
-    _integration_settings,
-    _is_disposable_database,
+from tests.conftest import _integration_settings
+from tests.support.settings import (
+    destructive_schema_reset_enabled,
+    is_disposable_database,
+    is_loopback_host,
 )
 
 settings = get_settings()
@@ -25,7 +26,7 @@ settings = get_settings()
 def test_disposable_database_name_requires_a_test_segment(
     database_name: str, expected: bool
 ) -> None:
-    assert _is_disposable_database(database_name) is expected
+    assert is_disposable_database(database_name) is expected
 
 
 @pytest.mark.parametrize(
@@ -41,7 +42,23 @@ def test_destructive_schema_reset_requires_explicit_true(
 ) -> None:
     monkeypatch.setenv("TEST_ALLOW_DESTRUCTIVE_SCHEMA_RESET", value)
 
-    assert _destructive_schema_reset_enabled() is expected
+    assert destructive_schema_reset_enabled() is expected
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        pytest.param("127.0.0.1", True, id="ipv4-loopback"),
+        pytest.param("localhost", True, id="localhost"),
+        pytest.param("::1", True, id="ipv6-loopback"),
+        pytest.param("10.0.0.5", False, id="remote-address"),
+        pytest.param("db.internal", False, id="remote-name"),
+    ],
+)
+def test_destructive_schema_reset_requires_a_loopback_host(
+    host: str, expected: bool
+) -> None:
+    assert is_loopback_host(host) is expected
 
 
 def test_integration_settings_use_the_explicit_test_database(monkeypatch) -> None:
