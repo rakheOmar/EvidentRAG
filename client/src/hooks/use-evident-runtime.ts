@@ -241,6 +241,7 @@ interface RuntimeLifecycle {
 	mounted: boolean;
 	runPhase: RunPhase;
 	runToken: number;
+	cancelledSubmissionTokens: Set<number>;
 }
 
 export function useEvidentRuntime() {
@@ -257,6 +258,7 @@ export function useEvidentRuntime() {
 		mounted: false,
 		runPhase: "idle",
 		runToken: 0,
+		cancelledSubmissionTokens: new Set(),
 	});
 	const queryClient = useQueryClient();
 	const { notify } = useErrorFeedback();
@@ -321,6 +323,11 @@ export function useEvidentRuntime() {
 
 	const onCancel = useCallback(async () => {
 		const { activeMessageId, activeThreadId } = lifecycleRef.current;
+		if (lifecycleRef.current.runPhase === "submitting") {
+			lifecycleRef.current.cancelledSubmissionTokens.add(
+				lifecycleRef.current.runToken,
+			);
+		}
 		cancelActiveRun();
 		const cancelToken = lifecycleRef.current.runToken;
 		setIsRunning(false);
@@ -470,6 +477,7 @@ export function useEvidentRuntime() {
 					: await createThread(queryText);
 			} catch (error: unknown) {
 				if (!isRunCurrent(runToken)) {
+					lifecycleRef.current.cancelledSubmissionTokens.delete(runToken);
 					return;
 				}
 				lifecycleRef.current.runPhase = "idle";
@@ -491,6 +499,51 @@ export function useEvidentRuntime() {
 				return;
 			}
 			if (!isRunCurrent(runToken)) {
+				if (lifecycleRef.current.cancelledSubmissionTokens.delete(runToken)) {
+					void stopMessage(response.thread.id, response.assistant_message.id)
+						.then((stopResponse) => {
+							if (!lifecycleRef.current.mounted) {
+								return;
+							}
+							const confirmedCancelled = stopResponse.status === "cancelled";
+							setMessages((current) =>
+								current.map((entry) =>
+									entry.id === optimisticAssistantId
+										? {
+												...entry,
+												contentParts: !confirmedCancelled
+													? [
+															{
+																text: `Cancellation was not confirmed (server status: ${stopResponse.status}).`,
+																type: "text",
+															},
+														]
+													: entry.contentParts,
+												status: confirmedCancelled ? "cancelled" : "error",
+											}
+										: entry,
+								),
+							);
+						})
+						.catch((error: unknown) => {
+							if (!lifecycleRef.current.mounted) {
+								return;
+							}
+							setMessages((current) =>
+								current.map((entry) =>
+									entry.id === optimisticAssistantId
+										? {
+												...entry,
+												contentParts: [
+													{ text: asAppError(error).message, type: "text" },
+												],
+												status: "error",
+											}
+										: entry,
+								),
+							);
+						});
+				}
 				return;
 			}
 

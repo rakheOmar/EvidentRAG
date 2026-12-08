@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import replace
 from typing import Any, cast
 
@@ -75,6 +76,44 @@ async def test_durable_dispatch_starts_publisher_and_runs_dispatcher(
     assert publisher.started is True
     await handle.stop()
     assert publisher.closed is True
+
+
+def test_lifespan_retries_outbox_dispatch_after_startup_failure(monkeypatch) -> None:
+    runtime = ApplicationRuntimeHarness(settings=_durable_settings())
+    runtime.patch_main(monkeypatch, main_module)
+    calls = 0
+    ready = threading.Event()
+
+    class _RetryHandle:
+        async def stop(self) -> None:
+            return None
+
+    handle = _RetryHandle()
+
+    async def flaky_start(**_kwargs: Any):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ConnectionError("broker unavailable")
+        ready.set()
+        return handle
+
+    monkeypatch.setattr(main_module, "start_outbox_dispatch", flaky_start)
+    monkeypatch.setattr(
+        main_module, "OUTBOX_DISPATCH_RETRY_SECONDS", 0.01, raising=False
+    )
+    configured_app = main_module.create_app(_durable_settings())
+
+    with TestClient(configured_app):
+        assert configured_app.state.outbox_dispatch is None
+        assert ready.wait(1)
+        for _ in range(100):
+            if configured_app.state.outbox_dispatch is handle:
+                break
+            threading.Event().wait(0.01)
+        assert configured_app.state.outbox_dispatch is handle
+
+    assert calls >= 2
 
 
 @pytest.mark.asyncio
@@ -169,6 +208,43 @@ async def test_outbox_dispatch_startup_failure_is_propagated(monkeypatch) -> Non
             settings=_durable_settings(),
             redis=cast(Any, object()),
         )
+
+    assert publisher.closed is True
+
+
+@pytest.mark.asyncio
+async def test_outbox_dispatch_startup_cancellation_closes_publisher(
+    monkeypatch,
+) -> None:
+    class _CancellablePublisher:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.closed = False
+
+        async def start(self) -> None:
+            self.started.set()
+            await asyncio.Event().wait()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    publisher = _CancellablePublisher()
+    monkeypatch.setattr(main_module, "RabbitMQPublisher", lambda **_: publisher)
+    monkeypatch.setattr(
+        main_module, "OutboxDispatcher", lambda **_: _FakeDispatcher(asyncio.Event())
+    )
+
+    startup = asyncio.create_task(
+        main_module.start_outbox_dispatch(
+            session_factory=cast(Any, object()),
+            settings=_durable_settings(),
+            redis=cast(Any, object()),
+        )
+    )
+    await publisher.started.wait()
+    startup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await startup
 
     assert publisher.closed is True
 

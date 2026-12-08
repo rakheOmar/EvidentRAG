@@ -246,7 +246,11 @@ describe("useEvidentRuntime", () => {
 		expect(navigateMock).not.toHaveBeenCalled();
 	});
 
-	it("does not reconnect or navigate when a stopped submission resolves", async () => {
+	it("stops a submission accepted after cancellation without reconnecting", async () => {
+		stopMessageMock.mockResolvedValue({
+			id: "assistant-1",
+			status: "cancelled",
+		});
 		let resolveQuery: (response: ThreadTurnResponse) => void = () => {};
 		createThreadMock.mockReturnValue(
 			new Promise<ThreadTurnResponse>((resolve) => {
@@ -268,9 +272,115 @@ describe("useEvidentRuntime", () => {
 			await pending;
 		});
 
+		await waitFor(() => {
+			expect(stopMessageMock).toHaveBeenCalledWith("thread-1", "assistant-1");
+			expect(result.current.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				status: "cancelled",
+			});
+		});
 		expect(result.current.isRunning).toBe(false);
 		expect(FakeEventSource.instances).toHaveLength(0);
 		expect(navigateMock).not.toHaveBeenCalled();
+	});
+
+	it("shows an unconfirmed cancellation when stopping a late accepted message fails", async () => {
+		stopMessageMock.mockRejectedValue(
+			new Error("409: message already running"),
+		);
+		let resolveQuery: (response: ThreadTurnResponse) => void = () => {};
+		createThreadMock.mockReturnValue(
+			new Promise<ThreadTurnResponse>((resolve) => {
+				resolveQuery = resolve;
+			}),
+		);
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		let pending: Promise<void> | undefined;
+		act(() => {
+			pending = result.current.adapter.onNew(makeAppendMessage("Explain BERT"));
+		});
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+		await act(async () => {
+			resolveQuery(makeTurnResponse());
+			await pending;
+		});
+
+		await waitFor(() =>
+			expect(result.current.messages.at(-1)).toMatchObject({
+				contentParts: [
+					{
+						text: "409: message already running",
+						type: "text",
+					},
+				],
+				role: "assistant",
+				status: "error",
+			}),
+		);
+		expect(result.current.isRunning).toBe(false);
+		expect(FakeEventSource.instances).toHaveLength(0);
+	});
+
+	it("reconciles only the cancelled submission when a newer run is active", async () => {
+		stopMessageMock.mockResolvedValue({
+			id: "assistant-1",
+			status: "cancelled",
+		});
+		let resolveFirstQuery: (response: ThreadTurnResponse) => void = () => {};
+		const firstQuery = new Promise<ThreadTurnResponse>((resolve) => {
+			resolveFirstQuery = resolve;
+		});
+		const secondResponse = makeTurnResponse({
+			assistant_message: {
+				...makeTurnResponse().assistant_message,
+				id: "assistant-2",
+			},
+			user_message: {
+				...makeTurnResponse().user_message,
+				id: "user-2",
+			},
+		});
+		createThreadMock
+			.mockReturnValueOnce(firstQuery)
+			.mockResolvedValueOnce(secondResponse);
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		let firstPending: Promise<void> | undefined;
+		act(() => {
+			firstPending = result.current.adapter.onNew(makeAppendMessage("First"));
+		});
+		const firstOptimisticAssistantId = result.current.messages.find(
+			(message) => message.role === "assistant",
+		)?.id;
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Second"));
+		});
+		await act(async () => {
+			resolveFirstQuery(makeTurnResponse());
+			await firstPending;
+		});
+
+		await waitFor(() =>
+			expect(result.current.messages).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						id: firstOptimisticAssistantId,
+						status: "cancelled",
+					}),
+					expect.objectContaining({ id: "assistant-2", status: "running" }),
+				]),
+			),
+		);
+		expect(result.current.isRunning).toBe(true);
+		expect(FakeEventSource.instances).toHaveLength(1);
 	});
 
 	it("stops the running message through the API and marks it cancelled", async () => {

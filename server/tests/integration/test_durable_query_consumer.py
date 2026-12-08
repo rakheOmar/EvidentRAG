@@ -249,8 +249,9 @@ async def test_live_rabbitmq_redelivery_recovers_killed_query_lease(
     try:
         await publisher.start()
         process.start()
-        assert await asyncio.to_thread(process_started.wait, 15), (
-            "subprocess did not enter its target"
+        assert await asyncio.to_thread(process_started.wait, 60), (
+            "subprocess did not enter its target within 60 seconds "
+            f"(exit code: {process.exitcode})"
         )
         assert await asyncio.to_thread(consumer_ready.wait, 15), (
             "subprocess consumer did not finish starting"

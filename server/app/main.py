@@ -47,6 +47,7 @@ from app.seed.seed_demo_data import seed_demo_data
 settings: Settings | None = None
 
 logger = logging.getLogger(__name__)
+OUTBOX_DISPATCH_RETRY_SECONDS = 1.0
 
 
 async def start_outbox_dispatch(
@@ -74,9 +75,17 @@ async def start_outbox_dispatch(
     )
     try:
         await dispatch.start()
-    except Exception:
-        await publisher.close()
+    except asyncio.CancelledError:
+        try:
+            await publisher.close()
+        except Exception:
+            logger.exception("outbox_publisher_close_failed_during_cancellation")
         raise
+    except Exception:  # noqa: BLE001
+        try:
+            await publisher.close()
+        finally:
+            raise
     return dispatch
 
 
@@ -128,6 +137,7 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
 
     job_queue: ArqRedis | None = None
     outbox_dispatch: OutboxDispatch | None = None
+    outbox_dispatch_retry: asyncio.Task[None] | None = None
     runtime: Runtime | None = None
     try:
         with wide_event_scope(
@@ -185,6 +195,32 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             app.state.outbox_dispatch = outbox_dispatch
             startup_event["outbox_dispatch_started"] = outbox_dispatch is not None
 
+            if outbox_dispatch is None and (
+                resolved_settings.messaging.durable_query_dispatch
+                or resolved_settings.messaging.durable_ingestion_dispatch
+            ):
+
+                async def retry_outbox_dispatch() -> None:
+                    nonlocal outbox_dispatch
+                    while outbox_dispatch is None:
+                        await asyncio.sleep(OUTBOX_DISPATCH_RETRY_SECONDS)
+                        try:
+                            outbox_dispatch = await start_outbox_dispatch(
+                                session_factory=runtime.session_factory,
+                                settings=resolved_settings,
+                                redis=runtime.redis,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("outbox_dispatch_retry_unavailable")
+                        else:
+                            app.state.outbox_dispatch = outbox_dispatch
+
+                outbox_dispatch_retry = asyncio.create_task(
+                    retry_outbox_dispatch(), name="outbox-dispatch-startup-retry"
+                )
+
             if resolved_settings.embeddings.seed_demo_data:
                 seeded_count = await seed_demo_data(
                     session_factory=runtime.session_factory,
@@ -207,6 +243,16 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
                         shutdown_event["job_queue_closed"] = True
 
                     extra_cleanups.append(shutdown_queue)
+
+                if outbox_dispatch_retry is not None:
+
+                    async def stop_outbox_dispatch_retry() -> None:
+                        outbox_dispatch_retry.cancel()
+                        await asyncio.gather(
+                            outbox_dispatch_retry, return_exceptions=True
+                        )
+
+                    extra_cleanups.append(stop_outbox_dispatch_retry)
 
                 if outbox_dispatch is not None:
                     extra_cleanups.append(outbox_dispatch.stop)

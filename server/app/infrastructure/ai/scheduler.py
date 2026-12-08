@@ -164,12 +164,75 @@ class AIRequestScheduler:
             semaphore = asyncio.Semaphore(_concurrency_for(bucket, self._settings))
             self._semaphores[bucket] = semaphore
 
-        await semaphore.acquire()
         reservation: tuple[str, str] | None = None
         heartbeat: asyncio.Task[None] | None = None
+        local_slot_acquired = False
+        reservation_enabled = _reservation_limit_for(bucket, self._settings) != 0
+        reservation_deadline: float | None = None
+        rate_deadline = monotonic() + self._settings.retry_window_seconds
         try:
-            await self._acquire_distributed(bucket)
-            reservation = await self._acquire_reservation(bucket)
+            while True:
+                # Only attempt a reservation while holding a local slot. On
+                # contention, immediately give the slot back before retrying.
+                if not semaphore.locked():
+                    # A zero retry window disables waiting, not an available
+                    # permit. Avoid wait_for's scheduling overhead on this path.
+                    await semaphore.acquire()
+                else:
+                    local_wait_deadline = (
+                        monotonic() + self._settings.retry_window_seconds
+                    )
+                    remaining = local_wait_deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out waiting for AI admission: {bucket}"
+                        )
+                    try:
+                        await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
+                    except TimeoutError as exc:
+                        raise TimeoutError(
+                            f"Timed out waiting for AI admission: {bucket}"
+                        ) from exc
+                local_slot_acquired = True
+                reservation = await self._acquire_reservation(bucket)
+                if reservation is not None or not reservation_enabled:
+                    if await self._acquire_distributed(bucket):
+                        break
+                    # RPM contention can outlast the reservation TTL. Release
+                    # both permits before waiting, then re-enter admission.
+                    if heartbeat is not None:
+                        heartbeat.cancel()
+                        try:
+                            await heartbeat
+                        except asyncio.CancelledError:
+                            pass
+                        heartbeat = None
+                    if reservation is not None:
+                        await self._release_reservation(reservation)
+                        reservation = None
+                    semaphore.release()
+                    local_slot_acquired = False
+                    remaining = rate_deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out waiting for AI rate limit: {bucket}"
+                        )
+                    await self._wait_for_rate_window(bucket, remaining)
+                    continue
+                semaphore.release()
+                local_slot_acquired = False
+                if reservation_deadline is None:
+                    reservation_deadline = (
+                        monotonic() + self._settings.retry_window_seconds
+                    )
+                remaining = reservation_deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for AI reservation: {bucket}"
+                    )
+                await asyncio.sleep(
+                    min(self._settings.reservation_ttl_seconds / 4, 1.0, remaining)
+                )
             if reservation is not None:
                 heartbeat = asyncio.create_task(
                     self._renew_reservation(reservation, asyncio.current_task())
@@ -186,7 +249,8 @@ class AIRequestScheduler:
                 if reservation is not None:
                     await self._release_reservation(reservation)
             finally:
-                semaphore.release()
+                if local_slot_acquired:
+                    semaphore.release()
 
     async def _acquire_reservation(self, bucket: str) -> tuple[str, str] | None:
         limit = _reservation_limit_for(bucket, self._settings)
@@ -201,28 +265,19 @@ class AIRequestScheduler:
         workload = current_provider_workload()
         member = f"{'q' if workload == 'query' else 'w'}:{token}"
         ttl_ms = max(1, round(self._settings.reservation_ttl_seconds * 1000))
-        deadline = monotonic() + self._settings.retry_window_seconds
-        while True:
-            acquired = await cast(Any, self._redis).eval(
-                _RESERVE_SCRIPT,
-                2,
-                key,
-                f"{key}:config",
-                member,
-                ttl_ms,
-                limit,
-                workload,
-                _query_reservation_limit_for(bucket, self._settings),
-                f"{limit}:{_query_reservation_limit_for(bucket, self._settings)}",
-            )
-            if acquired:
-                return key, member
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"Timed out waiting for AI reservation: {bucket}")
-            await asyncio.sleep(
-                min(self._settings.reservation_ttl_seconds / 4, 1.0, remaining)
-            )
+        acquired = await cast(Any, self._redis).eval(
+            _RESERVE_SCRIPT,
+            2,
+            key,
+            f"{key}:config",
+            member,
+            ttl_ms,
+            limit,
+            workload,
+            _query_reservation_limit_for(bucket, self._settings),
+            f"{limit}:{_query_reservation_limit_for(bucket, self._settings)}",
+        )
+        return (key, member) if acquired else None
 
     async def _renew_reservation(
         self, reservation: tuple[str, str], owner: asyncio.Task[object] | None
@@ -259,25 +314,30 @@ class AIRequestScheduler:
             _RELEASE_SCRIPT, 2, key, f"{key}:config", token
         )
 
-    async def _acquire_distributed(self, bucket: str) -> None:
+    async def _acquire_distributed(self, bucket: str) -> bool:
         if self._redis is None:
-            return
+            return True
 
         limit = _requests_per_minute_for(bucket, self._settings)
         if limit <= 0:
-            return
+            return True
 
-        while True:
-            key = f"evidentrag:ai-rate:{bucket}:{int(time() // 60)}"
-            count = await self._redis.incr(key)
-            if count == 1:
-                await self._redis.expire(key, 120)
-            if count <= limit:
-                return
+        key = f"evidentrag:ai-rate:{bucket}:{int(time() // 60)}"
+        count = await self._redis.incr(key)
+        if count == 1:
+            await self._redis.expire(key, 120)
+        if count <= limit:
+            return True
 
-            await self._redis.decr(key)
-            ttl = await self._redis.ttl(key)
-            await asyncio.sleep(max(0.1, min(float(ttl if ttl > 0 else 1), 5.0)))
+        await self._redis.decr(key)
+        return False
+
+    async def _wait_for_rate_window(self, bucket: str, remaining: float) -> None:
+        key = f"evidentrag:ai-rate:{bucket}:{int(time() // 60)}"
+        ttl = await cast(Any, self._redis).ttl(key)
+        await asyncio.sleep(
+            min(remaining, max(0.1, min(float(ttl if ttl > 0 else 1), 5.0)))
+        )
 
 
 def _retry_delay(exc: httpx.HTTPStatusError, attempt: int, remaining: float) -> float:
