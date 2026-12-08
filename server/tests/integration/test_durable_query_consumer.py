@@ -18,7 +18,7 @@ from aio_pika import ExchangeType
 from faststream.rabbit import RabbitMessage
 from redis.asyncio import Redis
 from sqlalchemy import Table, func, select, update
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from starlette.requests import Request
 
 from app.api.dependencies import get_owner_id
@@ -54,6 +54,7 @@ from app.infrastructure.messaging.rabbitmq_consumer import (
 from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
 from app.main import create_app
 from app.worker import run_document_ingestion, run_message_pipeline
+from tests.support.crash_consumer_process import crash_consumer_process
 from tests.support.postgres_schema import postgres_schema_session_factory
 
 
@@ -206,69 +207,6 @@ def _query_envelope(job_id: UUID, message_id: UUID) -> dict[str, Any]:
     return envelope
 
 
-async def _run_crash_consumer(
-    database_url: str,
-    schema: str,
-    settings: RabbitMQConsumerSettings,
-    consumer_ready: Any,
-    worker_started: Any,
-) -> None:
-    engine = create_async_engine(
-        database_url, connect_args={"server_settings": {"search_path": schema}}
-    )
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
-
-    async def blocked_worker(
-        _context: dict[str, Any],
-        _identity: str,
-        _trace_context: dict[str, str] | None,
-        *,
-        lease: JobLease | None = None,
-    ) -> None:
-        assert lease is not None
-        worker_started.set()
-        await asyncio.Future()
-
-    async def unused_ingestion_worker(
-        _context: dict[str, Any],
-        _identity: str,
-        _trace_context: dict[str, str] | None,
-        *,
-        lease: JobLease | None = None,
-    ) -> None:
-        raise AssertionError(f"unexpected ingestion delivery: {lease}")
-
-    handlers = RabbitMQConsumerHandlers(
-        context={},
-        session_factory=session_factory,
-        durable=True,
-        query_worker=blocked_worker,
-        ingestion_worker=unused_ingestion_worker,
-    )
-    consumer = create_rabbitmq_consumers(settings, handlers)
-    try:
-        await consumer.start()
-        consumer_ready.set()
-        await asyncio.Event().wait()
-    finally:
-        await consumer.stop()
-        await engine.dispose()
-
-
-def _crash_consumer_process(
-    database_url: str,
-    schema: str,
-    settings: RabbitMQConsumerSettings,
-    consumer_ready: Any,
-    worker_started: Any,
-) -> None:
-    asyncio.run(
-        _run_crash_consumer(
-            database_url, schema, settings, consumer_ready, worker_started
-        )
-    )
-
-
 @pytest.mark.integration
 async def test_live_rabbitmq_redelivery_recovers_killed_query_lease(
     job_database: async_sessionmaker, rabbitmq_test_url: str
@@ -290,11 +228,19 @@ async def test_live_rabbitmq_redelivery_recovers_killed_query_lease(
         ingestion_queue=f"{exchange}.ingestion",
     )
     process_context = multiprocessing.get_context("spawn")
+    process_started = process_context.Event()
     consumer_ready = process_context.Event()
     worker_started = process_context.Event()
     process = process_context.Process(
-        target=_crash_consumer_process,
-        args=(database_url, schema, settings, consumer_ready, worker_started),
+        target=crash_consumer_process,
+        args=(
+            database_url,
+            schema,
+            settings,
+            process_started,
+            consumer_ready,
+            worker_started,
+        ),
     )
     publisher = RabbitMQPublisher(exchange=exchange, url=rabbitmq_test_url)
     redelivery_connection: aio_pika.abc.AbstractRobustConnection | None = None
@@ -303,6 +249,9 @@ async def test_live_rabbitmq_redelivery_recovers_killed_query_lease(
     try:
         await publisher.start()
         process.start()
+        assert await asyncio.to_thread(process_started.wait, 15), (
+            "subprocess did not enter its target"
+        )
         assert await asyncio.to_thread(consumer_ready.wait, 15), (
             "subprocess consumer did not finish starting"
         )
@@ -1033,6 +982,120 @@ async def test_query_consumer_acks_only_after_terminal_state_is_durable(
 
     assert message.acked
     assert ack_observed["status"] == "completed"
+
+
+@pytest.mark.integration
+async def test_redelivery_completes_job_after_message_answer_was_committed(
+    job_database: async_sessionmaker,
+) -> None:
+    """A crash after answer commit must not turn a successful message into failure."""
+
+    thread_id = uuid4()
+    user_message_id = uuid4()
+    message_id = uuid4()
+    answer_text = "Committed before the worker exited."
+    async with job_database() as session:
+        thread = Thread(id=thread_id, owner_id="owner", title="thread", summary="")
+        user_message = Message(
+            id=user_message_id,
+            thread_id=thread_id,
+            position=0,
+            role="user",
+            content_text="What happened?",
+            status="completed",
+        )
+        assistant = Message(
+            id=message_id,
+            thread_id=thread_id,
+            reply_to_message_id=user_message_id,
+            position=1,
+            role="assistant",
+            content_text="",
+            status="completed",
+            completed_at=datetime.now(UTC),
+        )
+        session.add_all(
+            [
+                thread,
+                user_message,
+                assistant,
+                Answer(message_id=message_id, full_text=answer_text),
+            ]
+        )
+        await session.flush()
+        job_id = await create_job(
+            session,
+            job_type="query",
+            payload={"message_id": str(message_id)},
+            max_attempts=3,
+        )
+        first_lease = await claim_job(session, job_id=job_id, lease_seconds=1)
+        assert first_lease is not None
+        await session.commit()
+    await _expire_lease(job_database, job_id)
+
+    class RedisStub:
+        async def exists(self, _key: str) -> int:
+            return 0
+
+        async def publish(self, _channel: str, _event: str) -> None:
+            return None
+
+    class UnexpectedGeneration:
+        async def generate(self, _messages: list[dict[str, str]]) -> str:
+            raise AssertionError("completed message was sent to answer generation")
+
+        async def generate_stream(
+            self, _messages: list[dict[str, str]]
+        ) -> AsyncIterator[str]:
+            raise AssertionError("completed message was sent to answer generation")
+            yield ""
+
+    runtime = SimpleNamespace(
+        session_factory=job_database,
+        redis=RedisStub(),
+        embedding_client=None,
+        qdrant_store=None,
+        rerank_client=None,
+        llm_client=UnexpectedGeneration(),
+    )
+    handlers = _handlers(
+        job_database,
+        cast(RecordingWorker, run_message_pipeline),
+        context={"runtime": runtime},
+    )
+    expired_delivery = RecordingMessage()
+    await handlers.handle_query(
+        _query_envelope(job_id, message_id), cast(RabbitMessage, expired_delivery)
+    )
+    assert expired_delivery.acked
+    # The reconciler persists backoff; advance it so the next delivery is claimable.
+    async with job_database() as session:
+        await session.execute(
+            update(JobRecord)
+            .where(JobRecord.id == job_id)
+            .values(available_at=func.now() - timedelta(seconds=1))
+        )
+        await session.commit()
+    message = RecordingMessage()
+    await handlers.handle_query(
+        _query_envelope(job_id, message_id), cast(RabbitMessage, message)
+    )
+
+    async with job_database() as session:
+        job = await session.get(JobRecord, job_id)
+        assistant = await session.get(Message, message_id)
+        answer = await session.scalar(
+            select(Answer).where(Answer.message_id == message_id)
+        )
+    assert message.acked
+    assert job is not None and job.status == "completed" and job.attempts == 2, (
+        job.status if job else None,
+        job.last_error if job else None,
+        assistant.status if assistant else None,
+    )
+    assert assistant is not None and assistant.status == "completed"
+    assert answer is not None and answer.full_text == answer_text
 
 
 @pytest.mark.integration

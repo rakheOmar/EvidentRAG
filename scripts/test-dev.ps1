@@ -120,7 +120,29 @@ try {
     if ([string]::IsNullOrWhiteSpace($rabbitmqHostPort)) {
         throw "RabbitMQ is running, but its published AMQP port could not be resolved."
     }
-    $env:RABBITMQ_TEST_URL = "amqp://guest:guest@$rabbitmqHostPort/"
+    # Use the same authenticated URL configured for the application instead of
+    # assuming the broker's default guest account survives a local restore.
+    $composeConfigJson = Get-ComposeValue @("config", "--format", "json")
+    $composeConfig = $composeConfigJson | ConvertFrom-Json
+    $applicationRabbitmqUrl = [string]$composeConfig.services.backend.environment.RABBITMQ_URL
+    if ([string]::IsNullOrWhiteSpace($applicationRabbitmqUrl)) {
+        throw "The development Compose application RabbitMQ URL could not be resolved."
+    }
+    try {
+        $applicationRabbitmqUri = [uri]$applicationRabbitmqUrl
+        $rabbitmqPort = [int](($rabbitmqHostPort -split ":")[-1])
+        if ($applicationRabbitmqUri.Scheme -notin @("amqp", "amqps") -or
+            [string]::IsNullOrWhiteSpace($applicationRabbitmqUri.UserInfo) -or
+            $rabbitmqPort -le 0) {
+            throw "invalid broker URL or port"
+        }
+        $rabbitmqTestUri = [System.UriBuilder]::new($applicationRabbitmqUri)
+        $rabbitmqTestUri.Host = "127.0.0.1"
+        $rabbitmqTestUri.Port = $rabbitmqPort
+        $env:RABBITMQ_TEST_URL = $rabbitmqTestUri.Uri.AbsoluteUri
+    } catch {
+        throw "The development Compose application RabbitMQ URL or published port is invalid."
+    }
 
     $postgresUser = Get-ComposeValue @("exec", "-T", "postgres", "printenv", "POSTGRES_USER")
     $postgresPassword = Get-ComposeValue @("exec", "-T", "postgres", "printenv", "POSTGRES_PASSWORD")

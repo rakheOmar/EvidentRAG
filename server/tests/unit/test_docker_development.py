@@ -116,6 +116,15 @@ def test_development_stack_is_isolated_and_shares_document_storage():
         services
     )
     assert services["qdrant"]["image"] == "qdrant/qdrant:v1.20.3"
+    assert services["worker"]["command"] == [
+        "uv",
+        "run",
+        "--no-sync",
+        "watchfiles",
+        "--target-type",
+        "command",
+        "python -m app.worker",
+    ]
     for service in ("backend", "worker"):
         mounts = services[service]["volumes"]
         assert any(

@@ -111,7 +111,14 @@ services:
   worker:
     build:
       context: ./server
-    command: ["uv", "run", "--no-sync", "watchfiles", "python", "-m", "app.worker"]
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - --target-type
+      - command
+      - python -m app.worker
     env_file:
       - path: .env.docker
         required: false

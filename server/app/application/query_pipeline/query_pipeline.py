@@ -199,6 +199,13 @@ class QueryPipeline:
                     f"Assistant message not found: {message_id}"
                 )
 
+            # The message completion is committed with the answer. A worker can
+            # die before the enclosing durable Job is completed, so redelivery
+            # must treat that committed result as success rather than rerunning
+            # the pipeline (which could conflict with the answer's unique key).
+            if assistant_message.status == "completed":
+                return
+
             assistant_message_id = assistant_message.id
             assistant_message_id_str = str(assistant_message_id)
             thread_id_str = str(assistant_message.thread_id)

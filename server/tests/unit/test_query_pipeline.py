@@ -571,6 +571,29 @@ async def test_query_pipeline_run_marks_running_then_completed_and_publishes_eve
 
 
 @pytest.mark.asyncio
+async def test_completed_message_replay_does_not_run_query_again() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    assistant_message.status = "completed"
+    assistant_message.completed_at = datetime.now(UTC)
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+    )
+
+    await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "completed"
+    assert session.committed_statuses == []
+    assert redis.published == []
+
+
+@pytest.mark.asyncio
 async def test_query_pipeline_answers_conversation_route_from_thread_memory() -> None:
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
