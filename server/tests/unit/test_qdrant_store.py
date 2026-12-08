@@ -315,15 +315,45 @@ async def test_has_document_points_verifies_exact_point_ids_and_count(
 
     mock_client.count.return_value = SimpleNamespace(count=2)
     mock_client.retrieve.return_value = [
-        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}),
-        SimpleNamespace(id="p2", payload={"document_id": "doc-1"}),
+        SimpleNamespace(
+            id="p1",
+            payload={"document_id": "doc-1"},
+            vector={"dense": [1.0] * settings.vector_dimensions},
+        ),
+        SimpleNamespace(
+            id="p2",
+            payload={"document_id": "doc-1"},
+            vector={"dense": [1.0] * settings.vector_dimensions},
+        ),
     ]
     assert await store.has_document_points("doc-1", ["p1", "p2"]) is True
 
+    invalid_vectors = (
+        None,
+        [],
+        [1.0],
+        [1.0] * (settings.vector_dimensions - 1),
+        ["not-a-number"] * settings.vector_dimensions,
+        [float("nan")] * settings.vector_dimensions,
+    )
+    for invalid_dense in invalid_vectors:
+        mock_client.count.return_value = SimpleNamespace(count=1)
+        mock_client.retrieve.return_value = [
+            SimpleNamespace(
+                id="p1",
+                payload={"document_id": "doc-1"},
+                vector={"dense": invalid_dense},
+            ),
+        ]
+        assert await store.has_document_points("doc-1", ["p1"]) is False
+
+    assert mock_client.retrieve.await_args.kwargs["with_vectors"] == ["dense"]
+
+    mock_client.count.return_value = SimpleNamespace(count=1)
     mock_client.retrieve.return_value = [
-        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}),
+        SimpleNamespace(id="p1", payload={"document_id": "doc-1"}, vector=None),
     ]
-    assert await store.has_document_points("doc-1", ["p1", "p2"]) is False
+    assert await store.has_document_points("doc-1", ["p1"]) is False
 
     mock_client.count.return_value = SimpleNamespace(count=3)
     mock_client.retrieve.return_value = [
@@ -337,3 +367,20 @@ async def test_has_document_points_verifies_exact_point_ids_and_count(
 
     mock_client.count.return_value = SimpleNamespace(count=1)
     assert await store.has_document_points("doc-1", []) is False
+
+
+async def test_has_document_points_rejects_duplicate_expected_ids(
+    settings: QdrantSettings,
+) -> None:
+    mock_client = AsyncMock()
+    store = QdrantStore(settings=settings, client=mock_client)
+    mock_client.count.return_value = SimpleNamespace(count=2)
+    mock_client.retrieve.return_value = [
+        SimpleNamespace(
+            id="p1",
+            payload={"document_id": "doc-1"},
+            vector={"dense": [1.0] * settings.vector_dimensions},
+        ),
+    ]
+
+    assert await store.has_document_points("doc-1", ["p1", "p1"]) is False

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -239,6 +240,16 @@ class QdrantStore:
             wait=True,
         )
 
+    async def delete_evidence_points(self, evidence_ids: Sequence[str]) -> None:
+        """Delete only the supplied evidence points, never a later attempt's points."""
+        if not evidence_ids:
+            return
+        await self._client.delete(
+            self._collection,
+            points_selector=list(evidence_ids),
+            wait=True,
+        )
+
     async def has_document_points(
         self,
         document_id: str,
@@ -246,9 +257,11 @@ class QdrantStore:
         *,
         batch_size: int = 256,
     ) -> bool:
-        """Verify Qdrant holds the exact expected point IDs for a document."""
+        """Verify exact point IDs and their required dense vectors."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
+        if len(set(expected_point_ids)) != len(expected_point_ids):
+            return False
         doc_filter = Filter(
             must=[
                 FieldCondition(
@@ -271,16 +284,28 @@ class QdrantStore:
                 self._collection,
                 ids=batch,
                 with_payload=True,
-                with_vectors=False,
+                with_vectors=[DENSE_VECTOR_NAME],
             )
             found_ids = {
                 str(point.id)
                 for point in points
                 if (point.payload or {}).get(PAYLOAD_DOCUMENT_ID) == document_id
+                and isinstance(point.vector, dict)
+                and self._is_valid_dense_vector(point.vector.get(DENSE_VECTOR_NAME))
             }
             if len(found_ids) != len(set(batch)):
                 return False
         return True
+
+    def _is_valid_dense_vector(self, vector: object) -> bool:
+        """Check returned dense-vector shape, not whether Qdrant can search it."""
+        return (
+            isinstance(vector, list)
+            and len(vector) == self._vector_dimensions
+            and all(
+                type(value) in (int, float) and math.isfinite(value) for value in vector
+            )
+        )
 
     async def close(self) -> None:
         close = getattr(self._client, "close", None)

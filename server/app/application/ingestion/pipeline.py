@@ -5,13 +5,14 @@ import base64
 import hashlib
 import io
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.application.documents.lifecycle import (
     LEASED_DOCUMENT_STATUSES,
@@ -41,6 +42,14 @@ class ExtractedChunk:
     content: str
     context_header: str
     page: int
+
+
+class DocumentAttemptActiveError(RuntimeError):
+    """The document is still fenced by another ingestion attempt."""
+
+
+class DocumentLeaseLostError(RuntimeError):
+    """This attempt no longer owns an unexpired document lease."""
 
 
 def _processing_lease_active(document: object, lease_seconds: int) -> bool:
@@ -202,7 +211,7 @@ class DocumentIngestionPipeline:
     def _lease_deadline(self) -> datetime:
         return datetime.now(UTC) + timedelta(seconds=self._processing_lease_seconds)
 
-    async def run(self, document_id: str) -> None:
+    async def run(self, document_id: str, *, defer_if_active: bool = False) -> None:
         identifier = uuid.UUID(document_id)
         started_at = asyncio.get_running_loop().time()
         wide_event: dict[str, object] = {
@@ -226,9 +235,17 @@ class DocumentIngestionPipeline:
                 return
             if action == "active:processing":
                 wide_event["outcome"] = "already_processing"
+                if defer_if_active:
+                    raise DocumentAttemptActiveError(
+                        f"Document {identifier} is already processing"
+                    )
                 return
             if action == "active:publishing":
                 wide_event["outcome"] = "already_publishing"
+                if defer_if_active:
+                    raise DocumentAttemptActiveError(
+                        f"Document {identifier} is already publishing"
+                    )
                 return
             if action == "reconcile_ready":
                 ready_source_id = source_id
@@ -242,8 +259,12 @@ class DocumentIngestionPipeline:
             publication_in_flight = True
 
             if action == "verify_publishing":
-                if await self._verify_publishing_artifacts(
-                    identifier, existing_evidence_ids
+                if await self._with_document_lease(
+                    identifier,
+                    lease_token,
+                    self._verify_publishing_artifacts(
+                        identifier, existing_evidence_ids
+                    ),
                 ):
                     promoted_source_id = await self._finalize_publication(
                         identifier, lease_token=lease_token
@@ -279,20 +300,30 @@ class DocumentIngestionPipeline:
                     return
                 path = self._storage.path(document.storage_key)
 
-            chunks, visuals, page_count, warnings = await asyncio.to_thread(
-                _extract_pdf, path
+            chunks, visuals, page_count, warnings = await self._with_document_lease(
+                identifier,
+                lease_token,
+                asyncio.to_thread(_extract_pdf, path),
             )
             await self._update_progress(identifier, 45, lease_token=lease_token)
             embedding_inputs = [
                 f"{chunk.context_header}\n\n{chunk.content}" for chunk in chunks
             ]
             vectors = (
-                await self._embedding_client.embed_texts_async(embedding_inputs)
+                await self._with_document_lease(
+                    identifier,
+                    lease_token,
+                    self._embedding_client.embed_texts_async(embedding_inputs),
+                )
                 if embedding_inputs
                 else []
             )
-            caption_results = await asyncio.gather(
-                *(self._caption_image(visual.content) for visual in visuals)
+            caption_results = await self._with_document_lease(
+                identifier,
+                lease_token,
+                asyncio.gather(
+                    *(self._caption_image(visual.content) for visual in visuals)
+                ),
             )
             if any(caption is None for caption in caption_results):
                 warnings.append(
@@ -304,8 +335,12 @@ class DocumentIngestionPipeline:
             image_vectors: list[list[float]] = []
             if visuals:
                 try:
-                    image_vectors = await self._embedding_client.embed_images_async(
-                        [visual.content for visual in visuals]
+                    image_vectors = await self._with_document_lease(
+                        identifier,
+                        lease_token,
+                        self._embedding_client.embed_images_async(
+                            [visual.content for visual in visuals]
+                        ),
                     )
                 except Exception as exc:
                     response = getattr(exc, "response", None)
@@ -319,8 +354,10 @@ class DocumentIngestionPipeline:
                         error_type=type(exc).__name__,
                         status_code=status_code,
                     )
-                    image_vectors = await self._embedding_client.embed_texts_async(
-                        captions
+                    image_vectors = await self._with_document_lease(
+                        identifier,
+                        lease_token,
+                        self._embedding_client.embed_texts_async(captions),
                     )
             evidence_items: list[
                 tuple[str, str, int, ExtractedVisual | None, int | None]
@@ -355,7 +392,11 @@ class DocumentIngestionPipeline:
                 wide_event["outcome"] = "fenced"
                 return
             if records:
-                await self._qdrant_store.upsert_evidence(records)
+                await self._with_document_lease(
+                    identifier,
+                    lease_token,
+                    self._qdrant_store.upsert_evidence(records),
+                )
             promoted_source_id = await self._finalize_publication(
                 identifier, lease_token=lease_token
             )
@@ -395,6 +436,69 @@ class DocumentIngestionPipeline:
                 (asyncio.get_running_loop().time() - started_at) * 1000, 2
             )
             enrich_wide_event(ingestion=wide_event)
+
+    async def _with_document_lease(self, document_id, lease_token, operation):
+        """Renew the document fence around external work.
+
+        Cancelling the awaitable is best-effort: a provider or remote store may
+        already have accepted the request and continue it remotely. Database
+        writes and publication remain protected by the document token/lease.
+        """
+        operation_task = asyncio.ensure_future(operation)
+
+        async def renew() -> None:
+            interval = max(0.1, self._processing_lease_seconds / 3)
+            while True:
+                await asyncio.sleep(interval)
+                async with self._session_factory() as session:
+                    now = datetime.now(UTC)
+                    result = await session.execute(
+                        update(Document)
+                        .where(
+                            Document.id == document_id,
+                            Document.lease_token == lease_token,
+                            Document.status.in_(LEASED_DOCUMENT_STATUSES),
+                            Document.lease_until > now,
+                        )
+                        .values(lease_until=self._lease_deadline())
+                    )
+                    await session.commit()
+                if result.rowcount != 1:
+                    raise DocumentLeaseLostError(
+                        f"Document {document_id} lease ownership was lost"
+                    )
+
+        renewal_task = asyncio.create_task(renew())
+        primary_error: BaseException | None = None
+        try:
+            done, _ = await asyncio.wait(
+                {operation_task, renewal_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if renewal_task in done:
+                renewal_task.result()
+                raise DocumentLeaseLostError(
+                    f"Document {document_id} lease renewal stopped unexpectedly"
+                )
+            return await operation_task
+        except BaseException as exc:
+            primary_error = exc
+            if not operation_task.done():
+                operation_task.cancel()
+            # Always retrieve the task result. Cleanup errors must not replace
+            # the operation/renewal/caller exception that caused this exit.
+            with suppress(BaseException):
+                await operation_task
+            raise
+        finally:
+            if not renewal_task.done():
+                renewal_task.cancel()
+            try:
+                await renewal_task
+            except asyncio.CancelledError:
+                pass
+            except BaseException:
+                if primary_error is None:
+                    raise
 
     async def _claim_attempt(
         self, identifier: uuid.UUID
@@ -529,8 +633,12 @@ class DocumentIngestionPipeline:
                 return False
         return True
 
-    async def _delete_attempt_storage_and_points(self, document_id: uuid.UUID) -> None:
-        await self._qdrant_store.delete_document_points(str(document_id))
+    async def _delete_attempt_storage_and_points(
+        self, document_id: uuid.UUID, evidence_ids: list[uuid.UUID]
+    ) -> None:
+        await self._qdrant_store.delete_evidence_points(
+            [str(evidence_id) for evidence_id in evidence_ids]
+        )
         if self._storage is not None:
             self._storage.delete_tree(f"assets/{document_id}")
 
@@ -554,6 +662,8 @@ class DocumentIngestionPipeline:
             or source.deleted_at is not None
             or document.status != expected_status
             or getattr(document, "lease_token", None) != lease_token
+            or document.lease_until is None
+            or document.lease_until <= datetime.now(UTC)
         ):
             return None
         return document
@@ -574,10 +684,19 @@ class DocumentIngestionPipeline:
             )
             if document is None:
                 return False
+            evidence_ids = list(
+                await session.scalars(
+                    select(Evidence.id).where(Evidence.document_id == document_id)
+                )
+            )
             document.lease_until = self._lease_deadline()
             await session.commit()
 
-        await self._delete_attempt_storage_and_points(document_id)
+        await self._with_document_lease(
+            document_id,
+            lease_token,
+            self._delete_attempt_storage_and_points(document_id, evidence_ids),
+        )
 
         async with self._session_factory() as session:
             document = await self._load_fenced_document(
@@ -620,6 +739,8 @@ class DocumentIngestionPipeline:
                 or publication_source.deleted_at is not None
                 or document.status != "processing"
                 or getattr(document, "lease_token", None) != lease_token
+                or document.lease_until is None
+                or document.lease_until <= datetime.now(UTC)
             ):
                 return None
             rows: list[Evidence] = []
@@ -705,9 +826,10 @@ class DocumentIngestionPipeline:
                 in (*READY_DOCUMENT_STATUSES, *TERMINAL_DELETED_STATUSES)
             ):
                 return False
-            if (
-                lease_token is not None
-                and getattr(document, "lease_token", None) != lease_token
+            if lease_token is not None and (
+                getattr(document, "lease_token", None) != lease_token
+                or document.lease_until is None
+                or document.lease_until <= datetime.now(UTC)
             ):
                 return False
             document.status = "failed"
@@ -750,6 +872,8 @@ class DocumentIngestionPipeline:
             if lease_token is not None and (
                 document.status != "publishing"
                 or getattr(document, "lease_token", None) != lease_token
+                or document.lease_until is None
+                or document.lease_until <= datetime.now(UTC)
             ):
                 return None
 
@@ -821,6 +945,8 @@ class DocumentIngestionPipeline:
                     or source.deleted_at is not None
                     or document.status not in LEASED_DOCUMENT_STATUSES
                     or getattr(document, "lease_token", None) != lease_token
+                    or document.lease_until is None
+                    or document.lease_until <= datetime.now(UTC)
                 ):
                     return
                 document.lease_until = self._lease_deadline()

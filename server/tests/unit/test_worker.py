@@ -372,6 +372,9 @@ async def test_worker_reconciles_leases_when_durable_dispatch_is_enabled(
     durable_settings = replace(
         base, messaging=replace(base.messaging, durable_query_dispatch=True)
     )
+    ingestion_settings = replace(
+        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
+    )
     reconciled: list[object] = []
 
     async def fake_reconcile_jobs(session_factory: object, *, redis: object) -> None:
@@ -379,12 +382,18 @@ async def test_worker_reconciles_leases_when_durable_dispatch_is_enabled(
 
     monkeypatch.setattr(worker_module, "reconcile_jobs", fake_reconcile_jobs)
     ctx = _runtime_context(settings=durable_settings)
+    ingestion_ctx = _runtime_context(settings=ingestion_settings)
 
     await worker_module.reconcile_job_leases(ctx)
+    await worker_module.reconcile_job_leases(ingestion_ctx)
     await worker_module.reconcile_job_leases(_runtime_context(settings=base))
 
     runtime = cast(Any, ctx["runtime"])
-    assert reconciled == [(runtime.session_factory, runtime.redis)]
+    ingestion_runtime = cast(Any, ingestion_ctx["runtime"])
+    assert reconciled == [
+        (runtime.session_factory, runtime.redis),
+        (ingestion_runtime.session_factory, ingestion_runtime.redis),
+    ]
 
 
 def test_worker_schedules_lease_reconciliation_only_in_durable_mode() -> None:
@@ -395,6 +404,9 @@ def test_worker_schedules_lease_reconciliation_only_in_durable_mode() -> None:
     durable_settings = replace(
         base, messaging=replace(base.messaging, durable_query_dispatch=True)
     )
+    ingestion_settings = replace(
+        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
+    )
 
     def cron_coroutines(settings) -> list[object]:
         return [
@@ -403,7 +415,41 @@ def test_worker_schedules_lease_reconciliation_only_in_durable_mode() -> None:
         ]
 
     assert worker_module.reconcile_job_leases in cron_coroutines(durable_settings)
+    assert worker_module.reconcile_job_leases in cron_coroutines(ingestion_settings)
     assert worker_module.reconcile_job_leases not in cron_coroutines(base)
+
+
+def test_standalone_schedule_preserves_maintenance_cadence_and_durable_gate() -> None:
+    from datetime import UTC, datetime
+
+    from app.infrastructure.messaging.scheduler import _due_actions
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    durable = replace(
+        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
+    )
+    base_ctx = {"settings": base}
+    durable_ctx = {"settings": durable}
+
+    at_hourly_boundary = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+    assert [name for name, _ in _due_actions(base_ctx, at_hourly_boundary)] == [
+        "document_eligibility_reconciliation"
+    ]
+    assert [name for name, _ in _due_actions(durable_ctx, at_hourly_boundary)] == [
+        "document_eligibility_reconciliation",
+        "job_lease_reconciliation",
+    ]
+    assert [
+        name
+        for name, _ in _due_actions(
+            durable_ctx, datetime(2026, 12, 8, 3, 0, tzinfo=UTC)
+        )
+    ] == [
+        "document_eligibility_reconciliation",
+        "deleted_document_cleanup",
+        "job_lease_reconciliation",
+    ]
 
 
 @pytest.mark.asyncio
@@ -478,6 +524,126 @@ async def test_worker_startup_cancellation_closes_embedding_client(monkeypatch) 
 
     assert "embedding_closed" in runtime.lifecycle
     assert "telemetry_shutdown" in runtime.lifecycle
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_signal_fallback_triggers_orderly_shutdown(
+    monkeypatch,
+) -> None:
+    import signal
+
+    from app import worker as worker_module
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "add_signal_handler",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(NotImplementedError()),
+    )
+    previous_handlers = {
+        signal.SIGTERM: object(),
+        signal.SIGINT: object(),
+    }
+    installed_handlers = {}
+    signal_calls = []
+
+    def fake_signal(signum, handler):
+        signal_calls.append((signum, handler))
+        if signum in installed_handlers:
+            installed_handlers[signum] = handler
+            return previous_handlers[signum]
+        installed_handlers[signum] = handler
+        return previous_handlers[signum]
+
+    monkeypatch.setattr(worker_module.signal, "signal", fake_signal)
+
+    lifecycle = []
+    ready = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def fake_startup(_ctx):
+        lifecycle.append("startup")
+
+    async def fake_shutdown(_ctx):
+        lifecycle.append("shutdown")
+
+    async def fake_scheduler(_ctx):
+        lifecycle.append("scheduler_started")
+        ready.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            lifecycle.append("scheduler_stopped")
+            stopped.set()
+
+    monkeypatch.setattr(worker_module, "startup", fake_startup)
+    monkeypatch.setattr(worker_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(
+        "app.infrastructure.messaging.scheduler.run_scheduled_maintenance",
+        fake_scheduler,
+    )
+
+    runtime = asyncio.create_task(worker_module.run_worker_runtime())
+    await ready.wait()
+    installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+    await asyncio.wait_for(runtime, timeout=1)
+
+    assert lifecycle == [
+        "startup",
+        "scheduler_started",
+        "scheduler_stopped",
+        "shutdown",
+    ]
+    assert stopped.is_set()
+    assert [signum for signum, _ in signal_calls] == [
+        signal.SIGTERM,
+        signal.SIGINT,
+        signal.SIGINT,
+        signal.SIGTERM,
+    ]
+    assert signal_calls[-2][1] is previous_handlers[signal.SIGINT]
+    assert signal_calls[-1][1] is previous_handlers[signal.SIGTERM]
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_scheduler_failure_still_shuts_down_and_restores_signals(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+
+    lifecycle = []
+
+    async def fake_startup(_ctx):
+        lifecycle.append("startup")
+
+    async def fake_shutdown(_ctx):
+        lifecycle.append("shutdown")
+        raise RuntimeError("shutdown failure")
+
+    async def failing_scheduler(_ctx):
+        lifecycle.append("scheduler")
+        raise ValueError("scheduler failure")
+
+    def restore_handlers():
+        lifecycle.append("restore_signals")
+
+    monkeypatch.setattr(worker_module, "startup", fake_startup)
+    monkeypatch.setattr(worker_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(
+        worker_module,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, _event: restore_handlers,
+    )
+    monkeypatch.setattr(
+        "app.infrastructure.messaging.scheduler.run_scheduled_maintenance",
+        failing_scheduler,
+    )
+
+    with pytest.raises(ValueError, match="scheduler failure") as raised:
+        await worker_module.run_worker_runtime()
+
+    assert lifecycle == ["startup", "scheduler", "shutdown", "restore_signals"]
+    assert any("shutdown failure" in note for note in raised.value.__notes__)
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,14 @@ def _durable_settings():
     )
 
 
+def _durable_ingestion_settings():
+    base = build_runtime_settings()
+    return replace(
+        base,
+        messaging=replace(base.messaging, durable_ingestion_dispatch=True),
+    )
+
+
 class _FakeDispatchPublisher:
     def __init__(self) -> None:
         self.started = False
@@ -59,6 +67,27 @@ async def test_durable_dispatch_starts_publisher_and_runs_dispatcher(
     handle = await main_module.start_outbox_dispatch(
         session_factory=cast(Any, object()),
         settings=_durable_settings(),
+        redis=cast(Any, object()),
+    )
+
+    assert handle is not None
+    await asyncio.wait_for(dispatched.wait(), timeout=1)
+    assert publisher.started is True
+    await handle.stop()
+    assert publisher.closed is True
+
+
+@pytest.mark.asyncio
+async def test_durable_ingestion_alone_starts_outbox_dispatch(monkeypatch) -> None:
+    dispatched = asyncio.Event()
+    publisher = _FakeDispatchPublisher()
+    dispatcher = _FakeDispatcher(dispatched)
+    monkeypatch.setattr(main_module, "RabbitMQPublisher", lambda **_: publisher)
+    monkeypatch.setattr(main_module, "OutboxDispatcher", lambda **_: dispatcher)
+
+    handle = await main_module.start_outbox_dispatch(
+        session_factory=cast(Any, object()),
+        settings=_durable_ingestion_settings(),
         redis=cast(Any, object()),
     )
 

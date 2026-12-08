@@ -19,6 +19,9 @@ def test_deployment_credentials_follow_compose_interpolation(tmp_path: Path):
         "POSTGRES_USER": "shell_user",
         "POSTGRES_PASSWORD": "shell_password",
         "POSTGRES_DB": "shell_db",
+        "RABBITMQ_USER": "unit_user",
+        "RABBITMQ_PASSWORD": "unit@password",
+        "RABBITMQ_URL": "amqp://unit_user:unit%40password@rabbitmq:5672/",
     }
     result = subprocess.run(
         [
@@ -44,6 +47,16 @@ def test_deployment_credentials_follow_compose_interpolation(tmp_path: Path):
         assert services["postgres"]["environment"][key] == env[key]
         for service in ("backend", "worker"):
             assert services[service]["environment"][key] == env[key]
+    assert (
+        services["rabbitmq"]["environment"]["RABBITMQ_DEFAULT_USER"]
+        == env["RABBITMQ_USER"]
+    )
+    assert (
+        services["rabbitmq"]["environment"]["RABBITMQ_DEFAULT_PASS"]
+        == env["RABBITMQ_PASSWORD"]
+    )
+    for service in ("backend", "worker"):
+        assert services[service]["environment"]["RABBITMQ_URL"] == env["RABBITMQ_URL"]
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="Docker CLI required")

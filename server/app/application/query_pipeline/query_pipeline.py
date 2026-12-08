@@ -26,6 +26,7 @@ from app.application.query_pipeline.presentation import (
 )
 from app.application.query_pipeline.retrieval import EvidenceRetriever, load_evidence
 from app.core.logging import enrich_wide_event
+from app.core.provider_workload import query_provider_workload
 from app.core.telemetry import record_degradation
 from app.infrastructure.db.job_lifecycle import (
     JobLease,
@@ -175,6 +176,10 @@ class QueryPipeline:
         )
 
     async def run(self, message_id, *, lease: JobLease | None = None) -> None:
+        with query_provider_workload():
+            await self._run(message_id, lease=lease)
+
+    async def _run(self, message_id, *, lease: JobLease | None = None) -> None:
         started_at = perf_counter()
         self._lease_active = lease is not None
         self._lease_lost.clear()
@@ -193,47 +198,49 @@ class QueryPipeline:
                 raise NonRetryablePipelineError(
                     f"Assistant message not found: {message_id}"
                 )
-            if assistant_message.reply_to_message_id is None:
-                raise NonRetryablePipelineError(
-                    f"Assistant message missing user turn: {assistant_message.id}"
-                )
 
-            user_message = await session.get(
-                Message, assistant_message.reply_to_message_id
-            )
-            thread = await session.get(Thread, assistant_message.thread_id)
-            if user_message is None or thread is None:
-                raise NonRetryablePipelineError(
-                    f"Thread context not found for message: {message_id}"
-                )
             assistant_message_id = assistant_message.id
             assistant_message_id_str = str(assistant_message_id)
-            thread_id_str = str(thread.id)
-
-            context = await self._conversation.build_context(
-                session, thread, user_message
-            )
-            effective_query_text = context["effective_query_text"]
-            context_prefix = context["context_prefix"]
-            conversation_history = context["conversation_history"]
-
-            if lease is not None and not await renew_job_lease(
-                session, lease=lease, lease_seconds=lease.lease_seconds
-            ):
-                await session.rollback()
-                raise StaleJobAttemptError(
-                    f"job attempt {lease.attempt} no longer owns {lease.job_id}"
-                )
-
-            assistant_message.status = "running"
-            await session.commit()
-
-            heartbeat = (
-                asyncio.create_task(self._renew_lease(lease))
-                if lease is not None
-                else None
-            )
+            thread_id_str = str(assistant_message.thread_id)
+            heartbeat: asyncio.Task[None] | None = None
             try:
+                if assistant_message.reply_to_message_id is None:
+                    raise NonRetryablePipelineError(
+                        f"Assistant message missing user turn: {assistant_message.id}"
+                    )
+
+                user_message = await session.get(
+                    Message, assistant_message.reply_to_message_id
+                )
+                thread = await session.get(Thread, assistant_message.thread_id)
+                if user_message is None or thread is None:
+                    raise NonRetryablePipelineError(
+                        f"Thread context not found for message: {message_id}"
+                    )
+
+                context = await self._conversation.build_context(
+                    session, thread, user_message
+                )
+                effective_query_text = context["effective_query_text"]
+                context_prefix = context["context_prefix"]
+                conversation_history = context["conversation_history"]
+
+                if lease is not None and not await renew_job_lease(
+                    session, lease=lease, lease_seconds=lease.lease_seconds
+                ):
+                    self._lease_lost.set()
+                    raise StaleJobAttemptError(
+                        f"job attempt {lease.attempt} no longer owns {lease.job_id}"
+                    )
+
+                assistant_message.status = "running"
+                await session.commit()
+
+                heartbeat = (
+                    asyncio.create_task(self._renew_lease(lease))
+                    if lease is not None
+                    else None
+                )
                 route = "simple"
                 sub_queries: list[str] = []
                 if self._arag_router is not None:
@@ -312,6 +319,9 @@ class QueryPipeline:
                     )
 
                 wide_event["outcome"] = "success"
+            except StaleJobAttemptError:
+                await session.rollback()
+                raise
             except Exception as exc:
                 if self._lease_lost.is_set():
                     await session.rollback()

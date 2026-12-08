@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import signal
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -16,7 +18,10 @@ from opentelemetry.trace import SpanKind
 from sqlalchemy import select
 
 from app.application.documents.lifecycle import document_is_retrievable
-from app.application.ingestion.pipeline import DocumentIngestionPipeline
+from app.application.ingestion.pipeline import (
+    DocumentAttemptActiveError,
+    DocumentIngestionPipeline,
+)
 from app.application.query_pipeline.arag_router import AragRouter
 from app.application.query_pipeline.query_pipeline import (
     NonRetryablePipelineError,
@@ -39,7 +44,11 @@ from app.core.logging import (
     set_wide_event,
 )
 from app.core.telemetry import configure_telemetry, record_degradation
-from app.infrastructure.db.job_lifecycle import JobLease
+from app.infrastructure.db.job_lifecycle import (
+    JobLease,
+    StaleJobAttemptError,
+    renew_job_lease,
+)
 from app.infrastructure.db.models import Document, Source
 from app.infrastructure.messaging.outbox_dispatcher import reconcile_jobs
 from app.infrastructure.messaging.rabbitmq_consumer import (
@@ -92,7 +101,10 @@ async def startup(ctx: dict) -> None:
                 resolved_settings.ingestion.storage_path
             )
 
-            if resolved_settings.messaging.durable_query_dispatch:
+            if (
+                resolved_settings.messaging.durable_query_dispatch
+                or resolved_settings.messaging.durable_ingestion_dispatch
+            ):
                 broker = create_rabbitmq_consumers(
                     RabbitMQConsumerSettings(
                         url=resolved_settings.messaging.rabbitmq_url,
@@ -178,6 +190,8 @@ async def run_document_ingestion(
     ctx: dict[str, Any],
     document_id,
     trace_context: Mapping[str, str] | None = None,
+    *,
+    lease: JobLease | None = None,
 ) -> None:
     document_id = str(document_id)
     with _job_observability(
@@ -196,7 +210,58 @@ async def run_document_ingestion(
             storage=ctx["document_storage"],
             processing_lease_seconds=resolved_settings.ingestion.job_timeout_seconds,
         )
-        await pipeline.run(document_id)
+        if lease is None:
+            await pipeline.run(document_id)
+        else:
+
+            async def renew() -> None:
+                interval = max(1, lease.lease_seconds // 3)
+                while True:
+                    await asyncio.sleep(interval)
+                    async with runtime.session_factory() as session:
+                        active = await renew_job_lease(
+                            session, lease=lease, lease_seconds=lease.lease_seconds
+                        )
+                        await session.commit()
+                    if not active:
+                        raise StaleJobAttemptError("ingestion job lease was lost")
+
+            renewal = asyncio.create_task(renew())
+            ingestion = asyncio.create_task(
+                pipeline.run(document_id, defer_if_active=True)
+            )
+            primary_error: BaseException | None = None
+            try:
+                done, _ = await asyncio.wait(
+                    {renewal, ingestion}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if renewal in done:
+                    renewal.result()
+                try:
+                    await ingestion
+                except DocumentAttemptActiveError as exc:
+                    raise StaleJobAttemptError(
+                        "document is still owned by an active ingestion attempt"
+                    ) from exc
+            except BaseException as exc:
+                primary_error = exc
+                if not ingestion.done():
+                    ingestion.cancel()
+                # The pipeline performs token-fenced cleanup on cancellation.
+                # Await it before returning so no local stage task is orphaned.
+                with suppress(BaseException):
+                    await ingestion
+                raise
+            finally:
+                if not renewal.done():
+                    renewal.cancel()
+                try:
+                    await renewal
+                except asyncio.CancelledError:
+                    pass
+                except BaseException:
+                    if primary_error is None:
+                        raise
         wide_event["outcome"] = "success"
 
 
@@ -313,7 +378,8 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
 
 
 async def reconcile_job_leases(ctx: dict) -> None:
-    if not ctx["settings"].messaging.durable_query_dispatch:
+    messaging = ctx["settings"].messaging
+    if not (messaging.durable_query_dispatch or messaging.durable_ingestion_dispatch):
         return
     with _job_observability("job_lease_reconciliation", {}, None) as event:
         await reconcile_jobs(ctx["runtime"].session_factory, redis=ctx["runtime"].redis)
@@ -352,13 +418,131 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
         event["outcome"] = "degraded" if failures else "success"
 
 
+def _install_shutdown_signal_handlers(
+    loop: asyncio.AbstractEventLoop, stop_event: asyncio.Event
+) -> Any:
+    """Install SIGTERM/SIGINT handlers, falling back on Windows signal APIs."""
+    registrations: list[tuple[str, signal.Signals, Any]] = []
+
+    def request_shutdown(*_args: Any) -> None:
+        loop.call_soon_threadsafe(stop_event.set)
+
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(signum, stop_event.set)
+                registrations.append(("loop", signum, None))
+            except (NotImplementedError, RuntimeError):
+                previous = signal.signal(signum, request_shutdown)
+                registrations.append(("signal", signum, previous))
+    except BaseException:
+        _restore_shutdown_signal_handlers(loop, registrations)
+        raise
+
+    def restore() -> None:
+        _restore_shutdown_signal_handlers(loop, registrations)
+
+    return restore
+
+
+def _restore_shutdown_signal_handlers(
+    loop: asyncio.AbstractEventLoop,
+    registrations: list[tuple[str, signal.Signals, Any]],
+) -> None:
+    for kind, signum, previous in reversed(registrations):
+        try:
+            if kind == "loop":
+                loop.remove_signal_handler(signum)
+            else:
+                signal.signal(signum, previous)
+        except (NotImplementedError, RuntimeError, ValueError):
+            logger.warning(
+                "worker_signal_handler_restore_failed", extra={"signal": signum.name}
+            )
+
+
+async def run_worker_runtime() -> None:
+    """Run durable consumers until SIGTERM/SIGINT, then stop them gracefully."""
+    from app.infrastructure.messaging.scheduler import run_scheduled_maintenance
+
+    ctx: dict[str, Any] = {}
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    restore_signal_handlers = _install_shutdown_signal_handlers(loop, stop_event)
+    scheduler: asyncio.Task[None] | None = None
+    stop_waiter: asyncio.Task[bool] | None = None
+    started = False
+    primary_error: BaseException | None = None
+    primary_traceback = None
+    try:
+        await startup(ctx)
+        started = True
+        scheduler = asyncio.create_task(run_scheduled_maintenance(ctx))
+        stop_waiter = asyncio.create_task(stop_event.wait())
+        done, _ = await asyncio.wait(
+            {scheduler, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if scheduler in done:
+            await scheduler
+            raise RuntimeError("scheduled maintenance exited unexpectedly")
+    except BaseException as exc:  # noqa: BLE001 - shutdown must run on cancellation too
+        primary_error = exc
+        primary_traceback = exc.__traceback__
+    finally:
+        if stop_waiter is not None:
+            stop_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await stop_waiter
+        if scheduler is not None:
+            if not scheduler.done():
+                scheduler.cancel()
+            try:
+                await scheduler
+            except asyncio.CancelledError:
+                pass
+            except BaseException as exc:  # noqa: BLE001 - preserve primary failure
+                if primary_error is None:
+                    primary_error = exc
+                    primary_traceback = exc.__traceback__
+                else:
+                    primary_error.add_note(f"scheduler cleanup also failed: {exc!r}")
+        if started:
+            try:
+                await shutdown(ctx)
+            except BaseException as exc:  # noqa: BLE001 - preserve primary failure
+                if primary_error is None:
+                    primary_error = exc
+                    primary_traceback = exc.__traceback__
+                else:
+                    primary_error.add_note(f"worker shutdown also failed: {exc!r}")
+        try:
+            restore_signal_handlers()
+        except BaseException as exc:  # noqa: BLE001 - always restore signal handlers
+            if primary_error is None:
+                primary_error = exc
+                primary_traceback = exc.__traceback__
+            else:
+                primary_error.add_note(
+                    f"signal handler restoration also failed: {exc!r}"
+                )
+    if primary_error is not None:
+        raise primary_error.with_traceback(primary_traceback)
+
+
+def main() -> None:
+    asyncio.run(run_worker_runtime())
+
+
 def create_worker_settings(app_settings: Settings | None = None) -> type:
     resolved_settings = app_settings or settings or get_settings()
     configured_cron_jobs = [
         cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
         cron(reconcile_document_eligibility, minute=0, unique=True),
     ]
-    if resolved_settings.messaging.durable_query_dispatch:
+    if (
+        resolved_settings.messaging.durable_query_dispatch
+        or resolved_settings.messaging.durable_ingestion_dispatch
+    ):
         configured_cron_jobs.append(cron(reconcile_job_leases, unique=True))
 
     class WorkerSettings:
@@ -392,3 +576,7 @@ def __getattr__(name: str) -> Any:
     if name == "WorkerSettings":
         return create_worker_settings()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if __name__ == "__main__":
+    main()

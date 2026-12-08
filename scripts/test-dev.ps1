@@ -69,9 +69,13 @@ foreach ($name in $environmentNames) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 
-$publicationDatabase = "test_publication_$([guid]::NewGuid().ToString('N'))"
+$runId = [guid]::NewGuid().ToString('N')
+$testDatabase = "test_run_$runId"
+$publicationDatabase = "test_publication_$runId"
+$testDatabaseCreated = $false
 $publicationDatabaseCreated = $false
 $pytestExitCode = 1
+$cleanupFailed = $false
 
 try {
     $requiredServices = @("postgres", "qdrant", "redis", "rabbitmq")
@@ -120,14 +124,12 @@ try {
 
     $postgresUser = Get-ComposeValue @("exec", "-T", "postgres", "printenv", "POSTGRES_USER")
     $postgresPassword = Get-ComposeValue @("exec", "-T", "postgres", "printenv", "POSTGRES_PASSWORD")
-    $existingTestDatabase = Get-ComposeValue @(
-        "exec", "-T", "postgres", "psql", "-U", $postgresUser,
-        "-d", "postgres", "-tAc",
-        "SELECT 1 FROM pg_database WHERE datname = 'test_ownership'"
-    )
-    if ($existingTestDatabase -ne "1") {
-        Invoke-Compose @("exec", "-T", "postgres", "createdb", "-U", $postgresUser, "test_ownership")
+    # Each invocation owns both databases; never reset or drop the shared dev DB.
+    if ($testDatabase -notmatch '^test_run_[0-9a-f]{32}$') {
+        throw "Refusing to create unexpected test database name: $testDatabase"
     }
+    Invoke-Compose @("exec", "-T", "postgres", "createdb", "-U", $postgresUser, $testDatabase)
+    $testDatabaseCreated = $true
     Invoke-Compose @("exec", "-T", "postgres", "createdb", "-U", $postgresUser, $publicationDatabase)
     $publicationDatabaseCreated = $true
 
@@ -136,7 +138,7 @@ try {
     $publicationUrl = "postgresql+asyncpg://${encodedUser}:${encodedPassword}@127.0.0.1:15432/${publicationDatabase}"
 
     $env:TEST_ALLOW_DESTRUCTIVE_SCHEMA_RESET = "true"
-    $env:TEST_POSTGRES_DB = "test_ownership"
+    $env:TEST_POSTGRES_DB = $testDatabase
     $env:TEST_POSTGRES_HOST = "127.0.0.1"
     $env:TEST_POSTGRES_PORT = "15432"
     $env:TEST_POSTGRES_USER = $postgresUser
@@ -192,12 +194,13 @@ try {
     $env:POSTGRES_PORT = "15432"
     $env:POSTGRES_USER = $postgresUser
     $env:POSTGRES_PASSWORD = $postgresPassword
-    $env:POSTGRES_DB = "test_ownership"
+    $env:POSTGRES_DB = $testDatabase
     $env:QDRANT_URL = "http://127.0.0.1:16333"
     $env:EVIDENCE_COLLECTION_NAME = "evidentrag_test_evidence"
     $env:REDIS_URL = "redis://127.0.0.1:16379/1"
     $env:OTEL_ENABLED = "false"
 
+    Write-Host "Running service tests in disposable PostgreSQL database $testDatabase"
     Push-Location (Join-Path $repoRoot "server")
     try {
         & uv run pytest @PytestArgs
@@ -209,15 +212,33 @@ try {
     Write-Host "Test setup or run failed: $_" -ForegroundColor Red
     $pytestExitCode = 1
 } finally {
+    if ($testDatabaseCreated) {
+        try {
+            if ($testDatabase -notmatch '^test_run_[0-9a-f]{32}$') {
+                throw "Refusing to remove unexpected test database name: $testDatabase"
+            }
+            Invoke-Compose @("exec", "-T", "postgres", "dropdb", "-U", $postgresUser, "--if-exists", "--force", $testDatabase)
+        } catch {
+            $cleanupFailed = $true
+            Write-Warning "Could not remove temporary database ${testDatabase}: $_"
+        }
+    }
     if ($publicationDatabaseCreated) {
         try {
-            Invoke-Compose @("exec", "-T", "postgres", "dropdb", "-U", $postgresUser, "--if-exists", $publicationDatabase)
+            if ($publicationDatabase -notmatch '^test_publication_[0-9a-f]{32}$') {
+                throw "Refusing to remove unexpected publication database name: $publicationDatabase"
+            }
+            Invoke-Compose @("exec", "-T", "postgres", "dropdb", "-U", $postgresUser, "--if-exists", "--force", $publicationDatabase)
         } catch {
+            $cleanupFailed = $true
             Write-Warning "Could not remove temporary database ${publicationDatabase}: $_"
         }
     }
     foreach ($name in $environmentNames) {
         [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], "Process")
+    }
+    if ($cleanupFailed) {
+        $pytestExitCode = 1
     }
 }
 

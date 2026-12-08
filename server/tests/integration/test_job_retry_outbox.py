@@ -16,13 +16,15 @@ from app.infrastructure.db.job_lifecycle import (
     reconcile_expired_leases,
 )
 from app.infrastructure.db.session import build_database_url
+from tests.support.settings import is_disposable_database
 
 
 @pytest.fixture
 async def retry_outbox_database() -> AsyncIterator[async_sessionmaker]:
-    if os.getenv("TEST_POSTGRES_DB") != "test_ownership":
+    database_name = os.getenv("TEST_POSTGRES_DB", "")
+    if not is_disposable_database(database_name):
         pytest.skip(
-            "set TEST_POSTGRES_DB=test_ownership to run PostgreSQL integration tests"
+            "set TEST_POSTGRES_DB to a disposable database to run PostgreSQL integration tests"
         )
     schema = f"job_retry_outbox_{uuid4().hex}"
     settings = DatabaseSettings(
@@ -30,7 +32,7 @@ async def retry_outbox_database() -> AsyncIterator[async_sessionmaker]:
         port=int(os.getenv("TEST_POSTGRES_PORT", "15432")),
         user=os.getenv("TEST_POSTGRES_USER", "evidentrag_test"),
         password=os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
-        db="test_ownership",
+        db=database_name,
     )
     admin = create_async_engine(build_database_url(settings))
     async with admin.begin() as conn:
@@ -46,6 +48,7 @@ async def retry_outbox_database() -> AsyncIterator[async_sessionmaker]:
                 text("""
                 CREATE TABLE job_records (
                     id uuid PRIMARY KEY, job_type text NOT NULL, payload jsonb NOT NULL,
+                    owner_id text,
                     status text NOT NULL, attempts integer NOT NULL,
                     max_attempts integer NOT NULL, available_at timestamptz NOT NULL DEFAULT now(),
                     lease_token uuid, lease_until timestamptz, last_error text,

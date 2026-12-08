@@ -13,13 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.core.config import DatabaseSettings
 from app.infrastructure.db.session import build_database_url
+from tests.support.settings import is_disposable_database
 
 
 @pytest.mark.integration
 async def test_retry_migration_adds_available_at_and_updates_queue_index() -> None:
-    if os.getenv("TEST_POSTGRES_DB") != "test_ownership":
+    database_name = os.getenv("TEST_POSTGRES_DB", "")
+    if not is_disposable_database(database_name):
         pytest.skip(
-            "set TEST_POSTGRES_DB=test_ownership to run PostgreSQL integration tests"
+            "set TEST_POSTGRES_DB to a disposable database to run PostgreSQL integration tests"
         )
     if os.getenv("TEST_POSTGRES_HOST", "127.0.0.1") != "127.0.0.1":
         pytest.fail("job lifecycle migration test only permits PostgreSQL at 127.0.0.1")
@@ -32,7 +34,7 @@ async def test_retry_migration_adds_available_at_and_updates_queue_index() -> No
         port=int(os.getenv("TEST_POSTGRES_PORT", "15432")),
         user=os.getenv("TEST_POSTGRES_USER", "evidentrag_test"),
         password=os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
-        db="test_ownership",
+        db=database_name,
     )
     url = build_database_url(settings)
     admin_engine = create_async_engine(url)

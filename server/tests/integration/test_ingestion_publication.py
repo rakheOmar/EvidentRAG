@@ -2,26 +2,482 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import aio_pika
 import httpx
 import pytest
 import pytest_asyncio
+from aio_pika import ExchangeType
 from fastapi import FastAPI
 from qdrant_client import AsyncQdrantClient
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.application.ingestion.pipeline as ingestion_pipeline
 from app.api.routes.documents import router
-from app.application.ingestion.pipeline import DocumentIngestionPipeline, ExtractedChunk
-from app.core.config import QdrantSettings
-from app.infrastructure.db.models import Base, Document, Evidence
-from app.infrastructure.qdrant.client import QdrantStore
+from app.application.ingestion.pipeline import (
+    DocumentAttemptActiveError,
+    DocumentIngestionPipeline,
+    DocumentLeaseLostError,
+    ExtractedChunk,
+)
+from app.core.config import QdrantSettings, get_settings
+from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+from app.infrastructure.db.models import (
+    Base,
+    Document,
+    Evidence,
+    JobRecord,
+    OutboxEvent,
+    Source,
+)
+from app.infrastructure.messaging.outbox_dispatcher import (
+    OutboxDispatcher,
+    reconcile_jobs,
+)
+from app.infrastructure.messaging.rabbitmq_consumer import (
+    RabbitMQConsumerHandlers,
+    RabbitMQConsumerSettings,
+    create_rabbitmq_consumers,
+)
+from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
+from app.infrastructure.qdrant.client import EvidenceVectorRecord, QdrantStore
 from app.infrastructure.storage.local import LocalDocumentStorage
+from app.worker import run_document_ingestion
 
 pytestmark = pytest.mark.integration
+
+
+async def _dispatch_specific_outbox_event(
+    dispatcher: OutboxDispatcher,
+    session_factory: async_sessionmaker[AsyncSession],
+    event_id: UUID,
+) -> None:
+    """Drain earlier pending events until this test's event is confirmed."""
+    for _ in range(100):
+        async with session_factory() as session:
+            event = await session.get(OutboxEvent, event_id)
+            assert event is not None
+            if event.dispatched_at is not None:
+                return
+            assert event.failed_at is None, "test outbox event was terminally rejected"
+        if await dispatcher.dispatch_once() == 0:
+            break
+    pytest.fail(f"outbox event {event_id} was not dispatched")
+
+
+@pytest.mark.asyncio
+async def test_exhausted_durable_job_fails_expired_document_without_changing_current(
+    publication_app,
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("current.pdf", b"%PDF-current", "application/pdf")},
+    )
+    assert first.status_code == 201, first.text
+    await pipeline.run(first.json()["id"])
+    first_id = UUID(first.json()["id"])
+
+    app = client._transport.app
+    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    app.state.settings.messaging.durable_ingestion_dispatch = True
+    replacement = await client.post(
+        "/api/v1/documents",
+        data={"source_key": first.json()["source_key"]},
+        files={"file": ("replacement.pdf", b"%PDF-replacement", "application/pdf")},
+    )
+    assert replacement.status_code == 201, replacement.text
+    replacement_id = UUID(replacement.json()["id"])
+    async with pipeline._session_factory() as session:
+        document = await session.get(Document, replacement_id)
+        job = await session.scalar(
+            select(JobRecord).where(
+                JobRecord.payload["document_id"].astext == str(replacement_id)
+            )
+        )
+        assert document is not None and job is not None
+        document.status = "publishing"
+        document.lease_token = uuid4()
+        document.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        job.status = "running"
+        job.attempts = job.max_attempts
+        job.lease_token = uuid4()
+        job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+    await reconcile_jobs(pipeline._session_factory)
+    async with pipeline._session_factory() as session:
+        old = await session.get(Document, first_id)
+        failed = await session.get(Document, replacement_id)
+        job = await session.scalar(
+            select(JobRecord).where(
+                JobRecord.payload["document_id"].astext == str(replacement_id)
+            )
+        )
+        assert old is not None and old.status == "ready" and old.is_current
+        assert failed is not None and failed.status == "failed"
+        assert not failed.is_current and failed.lease_token is None
+        assert job is not None and job.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_exhausted_job_is_revisited_after_document_lease_expires(
+    publication_app,
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("current.pdf", b"%PDF-current", "application/pdf")},
+    )
+    assert first.status_code == 201, first.text
+    await pipeline.run(first.json()["id"])
+    first_id = UUID(first.json()["id"])
+
+    app = client._transport.app
+    app.state.settings.messaging.durable_ingestion_dispatch = True
+    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    replacement = await client.post(
+        "/api/v1/documents",
+        data={"source_key": first.json()["source_key"]},
+        files={"file": ("replacement.pdf", b"%PDF-replacement", "application/pdf")},
+    )
+    assert replacement.status_code == 201, replacement.text
+    replacement_id = UUID(replacement.json()["id"])
+    async with pipeline._session_factory() as session:
+        document = await session.get(Document, replacement_id)
+        job = await session.scalar(
+            select(JobRecord).where(
+                JobRecord.payload["document_id"].astext == str(replacement_id)
+            )
+        )
+        assert document is not None and job is not None
+        document.status = "processing"
+        document.lease_token = uuid4()
+        document.lease_until = datetime.now(UTC) + timedelta(minutes=10)
+        job.status = "running"
+        job.attempts = job.max_attempts
+        job.lease_token = uuid4()
+        job.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        job_id = job.id
+        await session.commit()
+
+    # First reconciliation exhausts the job but must wait for the still-live
+    # document lease rather than finalizing that document.
+    await reconcile_jobs(pipeline._session_factory)
+    async with pipeline._session_factory() as session:
+        document = await session.get(Document, replacement_id)
+        job = await session.get(JobRecord, job_id)
+        assert document is not None and document.status == "processing"
+        assert job is not None and job.status == "failed"
+
+        # A distinct newer document attempt must remain fenced and untouched.
+        newer_token = uuid4()
+        document.lease_token = newer_token
+        document.lease_until = datetime.now(UTC) + timedelta(minutes=10)
+        job.available_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+    await reconcile_jobs(pipeline._session_factory)
+    async with pipeline._session_factory() as session:
+        document = await session.get(Document, replacement_id)
+        old = await session.get(Document, first_id)
+        assert document is not None
+        assert document.status == "processing" and document.lease_token == newer_token
+        assert old is not None and old.status == "ready" and old.is_current
+        document.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+        job = await session.get(JobRecord, job_id)
+        assert job is not None
+        job.available_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+    # The terminal job is revisited after the newer document lease expires.
+    await reconcile_jobs(pipeline._session_factory)
+    async with pipeline._session_factory() as session:
+        document = await session.get(Document, replacement_id)
+        old = await session.get(Document, first_id)
+        job = await session.get(JobRecord, job_id)
+        assert document is not None and document.status == "failed"
+        assert document.lease_token is None and document.lease_until is None
+        assert old is not None and old.status == "ready" and old.is_current
+        assert job is not None and job.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_long_ingestion_stage_renews_document_lease_and_blocks_takeover(
+    publication_app,
+) -> None:
+    client, fixture_pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    upload = await client.post(
+        "/api/v1/documents",
+        files={"file": ("long.pdf", b"%PDF-long", "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    entered_provider = asyncio.Event()
+    release_provider = asyncio.Event()
+
+    class BlockingEmbeddings:
+        async def embed_texts_async(self, texts):
+            entered_provider.set()
+            await release_provider.wait()
+            return [[1.0, 0.0] for _ in texts]
+
+    pipeline = DocumentIngestionPipeline(
+        session_factory=fixture_pipeline._session_factory,
+        embedding_client=BlockingEmbeddings(),
+        llm_client=None,
+        qdrant_store=fixture_pipeline._qdrant_store,
+        storage=fixture_pipeline._storage,
+        processing_lease_seconds=1,
+    )
+    task = asyncio.create_task(pipeline.run(upload.json()["id"], defer_if_active=True))
+    try:
+        await asyncio.wait_for(entered_provider.wait(), timeout=5)
+        document_id = UUID(upload.json()["id"])
+        async with fixture_pipeline._session_factory() as session:
+            document = await session.get(Document, document_id)
+            assert document is not None and document.lease_token is not None
+            original_token = document.lease_token
+            original_deadline = document.lease_until
+        await asyncio.sleep(1.2)
+        async with fixture_pipeline._session_factory() as session:
+            document = await session.get(Document, document_id)
+            assert document is not None
+            assert document.lease_token == original_token
+            assert document.lease_until is not None
+            assert document.lease_until > datetime.now(UTC)
+            assert document.lease_until > original_deadline
+        with pytest.raises(DocumentAttemptActiveError, match="already processing"):
+            await pipeline.run(str(document_id), defer_if_active=True)
+    finally:
+        release_provider.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_job_lease_loss_cancels_and_awaits_blocked_provider_operation(
+    publication_app, monkeypatch
+) -> None:
+    from app import worker as worker_module
+
+    client, fixture_pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    upload = await client.post(
+        "/api/v1/documents",
+        files={"file": ("cancel.pdf", b"%PDF-cancel", "application/pdf")},
+    )
+    assert upload.status_code == 201, upload.text
+    entered_provider = asyncio.Event()
+    release_provider = asyncio.Event()
+    provider_cancelled = asyncio.Event()
+    provider_finished = asyncio.Event()
+
+    class BlockingEmbeddings:
+        async def embed_texts_async(self, texts):
+            entered_provider.set()
+            try:
+                await release_provider.wait()
+            except asyncio.CancelledError:
+                provider_cancelled.set()
+                raise
+            finally:
+                provider_finished.set()
+            return [[1.0, 0.0] for _ in texts]
+
+    async def lose_job_lease(session, *, lease, lease_seconds):
+        return False
+
+    monkeypatch.setattr(worker_module, "settings", None)
+    monkeypatch.setattr(worker_module, "renew_job_lease", lose_job_lease)
+    runtime = SimpleNamespace(
+        session_factory=fixture_pipeline._session_factory,
+        embedding_client=BlockingEmbeddings(),
+        llm_client=None,
+        qdrant_store=fixture_pipeline._qdrant_store,
+    )
+    context = {
+        "runtime": runtime,
+        "document_storage": fixture_pipeline._storage,
+        "settings": SimpleNamespace(ingestion=SimpleNamespace(job_timeout_seconds=1)),
+    }
+    lease = JobLease(
+        job_id=uuid4(),
+        token=uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=1),
+        lease_seconds=1,
+    )
+    task = asyncio.create_task(
+        run_document_ingestion(context, upload.json()["id"], lease=lease)
+    )
+    try:
+        await asyncio.wait_for(entered_provider.wait(), timeout=5)
+        with pytest.raises(StaleJobAttemptError, match="lease was lost"):
+            await asyncio.wait_for(task, timeout=5)
+        assert provider_cancelled.is_set()
+        assert provider_finished.is_set()
+        document = (await client.get(f"/api/v1/documents/{upload.json()['id']}")).json()
+        assert document["status"] == "failed"
+    finally:
+        release_provider.set()
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await asyncio.wait_for(provider_finished.wait(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_delayed_qdrant_delete_cannot_remove_newer_attempt_points(
+    publication_app, monkeypatch
+) -> None:
+    client, fixture_pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    current = await client.post(
+        "/api/v1/documents",
+        files={"file": ("current.pdf", b"%PDF-current", "application/pdf")},
+    )
+    assert current.status_code == 201, current.text
+    await fixture_pipeline.run(current.json()["id"])
+
+    replacement = await client.post(
+        "/api/v1/documents",
+        data={"source_key": current.json()["source_key"]},
+        files={"file": ("replacement.pdf", b"%PDF-replacement", "application/pdf")},
+    )
+    assert replacement.status_code == 201, replacement.text
+    document_id = UUID(replacement.json()["id"])
+    async with fixture_pipeline._session_factory() as session:
+        document = await session.get(Document, document_id)
+        assert document is not None
+        source_id = document.source_id
+        source = await session.get(Source, source_id)
+        assert source is not None
+        owner_id = source.owner_id
+        document.status = "failed"
+        document.ingestion_attempts = 1
+        old_evidence = Evidence(
+            document_id=document_id,
+            locator=f"{document_id}:c0",
+            content="stale attempt evidence",
+            content_hash="stale-attempt-hash",
+            context_header="",
+            page=1,
+            chunk_index=0,
+            token_count=3,
+            extra={"kind": "text"},
+        )
+        session.add(old_evidence)
+        await session.flush()
+        old_point_id = str(old_evidence.id)
+        await session.commit()
+    qdrant = fixture_pipeline._qdrant_store
+    await qdrant.upsert_evidence(
+        [
+            EvidenceVectorRecord(
+                evidence_id=old_point_id,
+                document_id=str(document_id),
+                source_id=str(source_id),
+                owner_id=owner_id,
+                eligible=False,
+                dense_vector=[0.1, 0.2],
+                sparse_text="stale attempt evidence",
+                page=1,
+                locator=f"{document_id}:c0",
+                context_header="",
+                kind="text",
+                chunk_index=0,
+            )
+        ]
+    )
+
+    remote_delete_accepted = asyncio.Event()
+    allow_remote_delete = asyncio.Event()
+    remote_mutation: asyncio.Task | None = None
+    original_delete_document = qdrant.delete_document_points
+    original_delete_ids = getattr(qdrant, "delete_evidence_points", None)
+
+    async def accept_delayed_delete(selector, apply_delete) -> None:
+        nonlocal remote_mutation
+        if not remote_delete_accepted.is_set():
+            remote_delete_accepted.set()
+
+            async def apply_after_release() -> None:
+                await allow_remote_delete.wait()
+                await apply_delete(selector)
+
+            remote_mutation = asyncio.create_task(apply_after_release())
+            await asyncio.Future()
+        await apply_delete(selector)
+
+    async def delayed_delete_document(actual_document_id: str) -> None:
+        await accept_delayed_delete(actual_document_id, original_delete_document)
+
+    monkeypatch.setattr(qdrant, "delete_document_points", delayed_delete_document)
+    if original_delete_ids is not None:
+
+        async def delayed_delete_ids(point_ids) -> None:
+            await accept_delayed_delete(list(point_ids), original_delete_ids)
+
+        monkeypatch.setattr(qdrant, "delete_evidence_points", delayed_delete_ids)
+
+    pipeline = DocumentIngestionPipeline(
+        session_factory=fixture_pipeline._session_factory,
+        embedding_client=fixture_pipeline._embedding_client,
+        llm_client=fixture_pipeline._llm_client,
+        qdrant_store=qdrant,
+        storage=fixture_pipeline._storage,
+        processing_lease_seconds=1,
+    )
+    stale_attempt = asyncio.create_task(pipeline.run(str(document_id)))
+    try:
+        await asyncio.wait_for(remote_delete_accepted.wait(), timeout=5)
+        async with fixture_pipeline._session_factory() as session:
+            document = await session.get(Document, document_id)
+            assert document is not None
+            newer_token = uuid4()
+            document.lease_token = newer_token
+            document.lease_until = datetime.now(UTC) + timedelta(minutes=1)
+            await session.commit()
+        with pytest.raises(DocumentLeaseLostError):
+            await asyncio.wait_for(stale_attempt, timeout=5)
+
+        # The superseding attempt may now take ownership, but ADR 0005 keeps
+        # the previous ready version current until its replacement is ready.
+        async with fixture_pipeline._session_factory() as session:
+            current_document = await session.get(Document, UUID(current.json()["id"]))
+            document = await session.get(Document, document_id)
+            assert current_document is not None and current_document.is_current
+            assert document is not None and document.lease_token == newer_token
+            document.lease_until = datetime.now(UTC) - timedelta(seconds=1)
+            await session.commit()
+
+        await pipeline.run(str(document_id))
+        ready = (await client.get(f"/api/v1/documents/{document_id}")).json()
+        assert ready["status"] == "ready" and ready["is_current"]
+        new_points = await _qdrant_points_for_document(qdrant, str(document_id))
+        new_point_ids = {str(point.id) for point in new_points}
+        assert new_point_ids and old_point_id not in new_point_ids
+    finally:
+        allow_remote_delete.set()
+        if stale_attempt and not stale_attempt.done():
+            stale_attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stale_attempt
+        if remote_mutation is not None:
+            await asyncio.wait_for(remote_mutation, timeout=5)
+
+    # The delayed server-side delete is now allowed to complete after the new
+    # attempt has published; it must affect only the stale attempt's point.
+    final_points = await _qdrant_points_for_document(qdrant, str(document_id))
+    assert {str(point.id) for point in final_points} == new_point_ids
 
 
 async def _start_blocked_deletion(
@@ -125,7 +581,8 @@ async def publication_app(tmp_path, monkeypatch, request):
     app.state.document_storage = storage
     app.state.job_queue = Queue()
     app.state.settings = SimpleNamespace(
-        ingestion=SimpleNamespace(max_upload_bytes=10000)
+        ingestion=SimpleNamespace(max_upload_bytes=10000),
+        messaging=SimpleNamespace(durable_ingestion_dispatch=False),
     )
     pipeline = DocumentIngestionPipeline(
         session_factory=sessions,
@@ -172,6 +629,459 @@ async def test_ready_redelivery_with_single_database_connection(publication_app)
     document = await client.get(f"/api/v1/documents/{uploaded.json()['id']}")
     assert document.json()["status"] == "ready"
     assert document.json()["is_current"] is True
+
+
+@pytest.mark.asyncio
+async def test_live_durable_upload_publishes_and_ingests_new_current_version(
+    publication_app, rabbitmq_test_url: str
+) -> None:
+    """Drive upload intent through PostgreSQL, RabbitMQ and the production worker."""
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-first", "application/pdf")},
+    )
+    assert first.status_code == 201, first.text
+    await pipeline.run(first.json()["id"])
+    first_id = UUID(first.json()["id"])
+    async with pipeline._session_factory() as session:
+        first_document = await session.get(Document, first_id)
+        assert first_document is not None
+        assert first_document.status == "ready" and first_document.is_current
+
+    exchange = f"durable-ingestion-api-{uuid4().hex}"
+    consumer_settings = RabbitMQConsumerSettings(
+        url=rabbitmq_test_url,
+        exchange=exchange,
+        dead_letter_exchange=f"{exchange}.dead",
+        query_queue=f"{exchange}.queries",
+        ingestion_queue=f"{exchange}.ingestion",
+    )
+    base_settings = get_settings()
+    settings = replace(
+        base_settings,
+        messaging=replace(
+            base_settings.messaging,
+            rabbitmq_url=rabbitmq_test_url,
+            exchange=exchange,
+            dead_letter_exchange=consumer_settings.dead_letter_exchange,
+            durable_ingestion_dispatch=True,
+        ),
+    )
+    app = client._transport.app
+    app.state.settings = settings
+    runtime = SimpleNamespace(
+        session_factory=pipeline._session_factory,
+        embedding_client=pipeline._embedding_client,
+        llm_client=None,
+        qdrant_store=pipeline._qdrant_store,
+    )
+    context = {
+        "runtime": runtime,
+        "document_storage": pipeline._storage,
+        "settings": settings,
+    }
+    consumer = create_rabbitmq_consumers(
+        consumer_settings,
+        RabbitMQConsumerHandlers(
+            context=context,
+            session_factory=pipeline._session_factory,
+            durable_ingestion=True,
+            query_worker=run_document_ingestion,
+            ingestion_worker=run_document_ingestion,
+            lease_seconds=30,
+        ),
+    )
+    publisher = RabbitMQPublisher(exchange=exchange, url=rabbitmq_test_url)
+    dispatcher = OutboxDispatcher(
+        session_factory=pipeline._session_factory, publisher=publisher, batch_size=1
+    )
+    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    try:
+        await consumer.start()
+        await publisher.start()
+
+        second = await client.post(
+            "/api/v1/documents",
+            data={"source_key": first.json()["source_key"]},
+            files={"file": ("second.pdf", b"%PDF-second", "application/pdf")},
+        )
+        assert second.status_code == 201, second.text
+        second_id = UUID(second.json()["id"])
+        async with pipeline._session_factory() as session:
+            old = await session.get(Document, first_id)
+            new = await session.get(Document, second_id)
+            job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "ingestion",
+                    JobRecord.payload["document_id"].astext == str(second_id),
+                )
+            )
+            event = (
+                await session.scalar(
+                    select(OutboxEvent).where(OutboxEvent.aggregate_id == job.id)
+                )
+                if job is not None
+                else None
+            )
+            assert old is not None and old.status == "ready" and old.is_current
+            assert new is not None and new.status == "queued" and not new.is_current
+            assert job is not None and job.status == "queued"
+            assert event is not None
+
+        await _dispatch_specific_outbox_event(
+            dispatcher, pipeline._session_factory, event.id
+        )
+        terminal: tuple[str, str, bool, bool] | None = None
+        for _ in range(200):
+            async with pipeline._session_factory() as session:
+                old = await session.get(Document, first_id)
+                new = await session.get(Document, second_id)
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "ingestion",
+                        JobRecord.payload["document_id"].astext == str(second_id),
+                    )
+                )
+                if old is not None and new is not None and job is not None:
+                    terminal = (
+                        job.status,
+                        new.status,
+                        old.is_current,
+                        new.is_current,
+                    )
+            if terminal == ("completed", "ready", False, True):
+                break
+            await asyncio.sleep(0.05)
+        assert terminal == ("completed", "ready", False, True)
+
+        # A broker redelivery after completion must be acknowledged without
+        # starting another ingestion attempt or changing the published version.
+        async with pipeline._session_factory() as session:
+            job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "ingestion",
+                    JobRecord.payload["document_id"].astext == str(second_id),
+                )
+            )
+            event = (
+                await session.scalar(
+                    select(OutboxEvent).where(OutboxEvent.aggregate_id == job.id)
+                )
+                if job is not None
+                else None
+            )
+            assert job is not None and event is not None
+            duplicate = (event.event_type, str(event.id), dict(event.payload))
+        await publisher.publish(
+            event_type=duplicate[0], message_id=duplicate[1], payload=duplicate[2]
+        )
+        await asyncio.sleep(0.1)
+        async with pipeline._session_factory() as session:
+            old = await session.get(Document, first_id)
+            new = await session.get(Document, second_id)
+            job = await session.get(JobRecord, job.id)
+            assert old is not None and not old.is_current
+            assert new is not None and new.status == "ready" and new.is_current
+            assert job is not None and job.status == "completed" and job.attempts == 1
+
+        # If a job lease expires while its document lease is still live, a
+        # replacement worker must defer rather than mark the job complete.
+        active = await client.post(
+            "/api/v1/documents",
+            data={"source_key": first.json()["source_key"]},
+            files={"file": ("active.pdf", b"%PDF-active", "application/pdf")},
+        )
+        assert active.status_code == 201, active.text
+        active_id = UUID(active.json()["id"])
+        async with pipeline._session_factory() as session:
+            active_document = await session.get(Document, active_id)
+            active_job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.payload["document_id"].astext == str(active_id)
+                )
+            )
+            assert active_document is not None and active_job is not None
+            active_document.status = "processing"
+            active_document.lease_token = uuid4()
+            active_document.lease_until = datetime.now(UTC) + timedelta(minutes=10)
+            active_lease_token = active_document.lease_token
+            active_job_id = active_job.id
+            await session.commit()
+        async with pipeline._session_factory() as session:
+            active_event = await session.scalar(
+                select(OutboxEvent).where(
+                    OutboxEvent.aggregate_id == active_job_id,
+                    OutboxEvent.dispatched_at.is_(None),
+                )
+            )
+            assert active_event is not None
+            active_event_id = active_event.id
+        await _dispatch_specific_outbox_event(
+            dispatcher, pipeline._session_factory, active_event_id
+        )
+        for _ in range(200):
+            async with pipeline._session_factory() as session:
+                active_job = await session.get(JobRecord, active_job_id)
+                active_events = list(
+                    await session.scalars(
+                        select(OutboxEvent).where(
+                            OutboxEvent.aggregate_id == active_job_id
+                        )
+                    )
+                )
+                if len(active_events) >= 2:
+                    assert active_job is not None
+                    assert active_job.status == "running" and active_job.attempts == 1
+                    active_document = await session.get(Document, active_id)
+                    assert active_document is not None
+                    assert active_document.status == "processing"
+                    assert active_document.lease_token == active_lease_token
+                    break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("active document lease delivery was not deferred")
+    finally:
+        await publisher.close()
+        await consumer.stop()
+        connection = await aio_pika.connect_robust(rabbitmq_test_url)
+        try:
+            channel = await connection.channel()
+            for queue_name, routing_key in (
+                (
+                    consumer_settings.query_queue,
+                    consumer_settings.query_dead_letter_routing_key,
+                ),
+                (
+                    consumer_settings.ingestion_queue,
+                    consumer_settings.ingestion_dead_letter_routing_key,
+                ),
+            ):
+                queue = await channel.declare_queue(
+                    queue_name,
+                    durable=True,
+                    arguments={
+                        "x-dead-letter-exchange": consumer_settings.dead_letter_exchange,
+                        "x-dead-letter-routing-key": routing_key,
+                    },
+                )
+                await queue.delete()
+            for exchange_name in (
+                consumer_settings.exchange,
+                consumer_settings.dead_letter_exchange,
+            ):
+                resource = await channel.declare_exchange(
+                    exchange_name, ExchangeType.DIRECT, durable=True
+                )
+                await resource.delete()
+        finally:
+            await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_live_durable_ingestion_retries_to_terminal_without_promoting_failed_version(
+    publication_app, rabbitmq_test_url: str, monkeypatch
+) -> None:
+    """A persistently failing worker converges after its bounded retries."""
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-first", "application/pdf")},
+    )
+    assert first.status_code == 201, first.text
+    await pipeline.run(first.json()["id"])
+    first_id = UUID(first.json()["id"])
+
+    exchange = f"durable-ingestion-retry-{uuid4().hex}"
+    consumer_settings = RabbitMQConsumerSettings(
+        url=rabbitmq_test_url,
+        exchange=exchange,
+        dead_letter_exchange=f"{exchange}.dead",
+        query_queue=f"{exchange}.queries",
+        ingestion_queue=f"{exchange}.ingestion",
+    )
+    base_settings = get_settings()
+    settings = replace(
+        base_settings,
+        messaging=replace(
+            base_settings.messaging,
+            rabbitmq_url=rabbitmq_test_url,
+            exchange=exchange,
+            dead_letter_exchange=consumer_settings.dead_letter_exchange,
+            durable_ingestion_dispatch=True,
+        ),
+    )
+    app = client._transport.app
+    app.state.settings = settings
+    runtime = SimpleNamespace(
+        session_factory=pipeline._session_factory,
+        embedding_client=pipeline._embedding_client,
+        llm_client=None,
+        qdrant_store=pipeline._qdrant_store,
+    )
+    consumer = create_rabbitmq_consumers(
+        consumer_settings,
+        RabbitMQConsumerHandlers(
+            context={
+                "runtime": runtime,
+                "document_storage": pipeline._storage,
+                "settings": settings,
+            },
+            session_factory=pipeline._session_factory,
+            durable_ingestion=True,
+            query_worker=run_document_ingestion,
+            ingestion_worker=run_document_ingestion,
+            lease_seconds=30,
+        ),
+    )
+    publisher = RabbitMQPublisher(exchange=exchange, url=rabbitmq_test_url)
+    dispatcher = OutboxDispatcher(
+        session_factory=pipeline._session_factory, publisher=publisher, batch_size=1
+    )
+    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    try:
+        await consumer.start()
+        await publisher.start()
+        monkeypatch.setattr(
+            ingestion_pipeline,
+            "_extract_pdf",
+            lambda _path: (_ for _ in ()).throw(RuntimeError("provider unavailable")),
+        )
+        failed_upload = await client.post(
+            "/api/v1/documents",
+            data={"source_key": first.json()["source_key"]},
+            files={"file": ("broken.pdf", b"%PDF-broken", "application/pdf")},
+        )
+        assert failed_upload.status_code == 201, failed_upload.text
+        failed_id = UUID(failed_upload.json()["id"])
+        async with pipeline._session_factory() as session:
+            failed_job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "ingestion",
+                    JobRecord.payload["document_id"].astext == str(failed_id),
+                )
+            )
+            assert failed_job is not None
+            failed_event = await session.scalar(
+                select(OutboxEvent).where(
+                    OutboxEvent.aggregate_id == failed_job.id,
+                    OutboxEvent.dispatched_at.is_(None),
+                )
+            )
+            assert failed_event is not None
+            failed_event_id = failed_event.id
+        await _dispatch_specific_outbox_event(
+            dispatcher, pipeline._session_factory, failed_event_id
+        )
+
+        job_id: UUID | None = None
+        for _ in range(200):
+            async with pipeline._session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "ingestion",
+                        JobRecord.payload["document_id"].astext == str(failed_id),
+                    )
+                )
+                if job is not None and job.status == "queued" and job.attempts == 1:
+                    job_id = job.id
+                    break
+            await asyncio.sleep(0.05)
+        assert job_id is not None, "failed attempt should enqueue a durable retry"
+
+        # Make retry deliveries immediately eligible without changing lifecycle
+        # state; the broker still receives each delivery via the real outbox.
+        for expected_attempt in (2, 3):
+            async with pipeline._session_factory() as session:
+                job = await session.get(JobRecord, job_id)
+                assert job is not None and job.status == "queued"
+                job.available_at = datetime.now(UTC) - timedelta(seconds=1)
+                events = list(
+                    await session.scalars(
+                        select(OutboxEvent).where(
+                            OutboxEvent.aggregate_id == job_id,
+                            OutboxEvent.dispatched_at.is_(None),
+                        )
+                    )
+                )
+                assert events
+                for event in events:
+                    event.available_at = datetime.now(UTC) - timedelta(seconds=1)
+                await session.commit()
+            await _dispatch_specific_outbox_event(
+                dispatcher, pipeline._session_factory, events[0].id
+            )
+            terminal: tuple[str, int] | None = None
+            for _ in range(200):
+                async with pipeline._session_factory() as session:
+                    job = await session.get(JobRecord, job_id)
+                    if job is not None:
+                        terminal = (job.status, job.attempts)
+                # queued means the attempt failed and the next retry intent
+                # has committed; continue until attempts are exhausted.
+                if terminal == ("queued", expected_attempt):
+                    break
+                await asyncio.sleep(0.05)
+            if expected_attempt == 2:
+                assert terminal == ("queued", 2)
+
+        terminal = None
+        for _ in range(200):
+            async with pipeline._session_factory() as session:
+                job = await session.get(JobRecord, job_id)
+                if job is not None:
+                    terminal = (job.status, job.attempts)
+            if terminal == ("failed", 3):
+                break
+            await asyncio.sleep(0.05)
+        assert terminal == ("failed", 3)
+        async with pipeline._session_factory() as session:
+            old = await session.get(Document, first_id)
+            failed = await session.get(Document, failed_id)
+            assert old is not None and old.status == "ready" and old.is_current
+            assert (
+                failed is not None
+                and failed.status == "failed"
+                and not failed.is_current
+            )
+    finally:
+        await publisher.close()
+        await consumer.stop()
+        connection = await aio_pika.connect_robust(rabbitmq_test_url)
+        try:
+            channel = await connection.channel()
+            for queue_name, routing_key in (
+                (
+                    consumer_settings.query_queue,
+                    consumer_settings.query_dead_letter_routing_key,
+                ),
+                (
+                    consumer_settings.ingestion_queue,
+                    consumer_settings.ingestion_dead_letter_routing_key,
+                ),
+            ):
+                queue = await channel.declare_queue(
+                    queue_name,
+                    durable=True,
+                    arguments={
+                        "x-dead-letter-exchange": consumer_settings.dead_letter_exchange,
+                        "x-dead-letter-routing-key": routing_key,
+                    },
+                )
+                await queue.delete()
+            for exchange_name in (
+                consumer_settings.exchange,
+                consumer_settings.dead_letter_exchange,
+            ):
+                resource = await channel.declare_exchange(
+                    exchange_name, ExchangeType.DIRECT, durable=True
+                )
+                await resource.delete()
+        finally:
+            await connection.close()
 
 
 @pytest.mark.asyncio
@@ -423,6 +1333,61 @@ async def test_crash_after_publishing_commit_with_points_recovers_and_promotes(
     v2_points_after = await _qdrant_points_for_document(pipeline._qdrant_store, v2_id)
     assert len(v1_points_after) == 1 and v1_points_after[0].payload["eligible"] is False
     assert len(v2_points_after) == 1 and v2_points_after[0].payload["eligible"] is True
+
+
+@pytest.mark.asyncio
+async def test_publishing_artifacts_reject_point_missing_dense_vector(
+    publication_app, monkeypatch
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    first = await client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-first", "application/pdf")},
+    )
+    assert first.status_code == 201
+    v1_id = first.json()["id"]
+    await pipeline.run(v1_id)
+
+    second = await client.post(
+        "/api/v1/documents",
+        data={"source_key": first.json()["source_key"]},
+        files={"file": ("second.pdf", b"%PDF-second", "application/pdf")},
+    )
+    assert second.status_code == 201
+    v2_id = second.json()["id"]
+
+    async def crash_before_promotion(*_args, **_kwargs):
+        raise _SimulatedCrash("simulated worker SIGKILL before promotion")
+
+    monkeypatch.setattr(pipeline, "_finalize_publication", crash_before_promotion)
+    with pytest.raises(_SimulatedCrash):
+        await pipeline.run(v2_id)
+
+    evidence = await _qdrant_points_for_document(pipeline._qdrant_store, v2_id)
+    assert len(evidence) == 1
+    await pipeline._qdrant_store.client.delete_vectors(
+        pipeline._qdrant_store.collection,
+        points=[evidence[0].id],
+        vectors=["dense"],
+        wait=True,
+    )
+
+    async with pipeline._session_factory() as session:
+        rows = list(
+            await session.scalars(
+                select(Evidence).where(Evidence.document_id == UUID(v2_id))
+            )
+        )
+        expected_ids = [row.id for row in rows]
+    assert (
+        await pipeline._verify_publishing_artifacts(UUID(v2_id), expected_ids) is False
+    )
+    current = (await client.get(f"/api/v1/documents/{v1_id}")).json()
+    pending = (await client.get(f"/api/v1/documents/{v2_id}")).json()
+    assert current["is_current"] is True
+    assert pending["status"] == "publishing"
+    assert pending["is_current"] is False
 
 
 @pytest.mark.asyncio

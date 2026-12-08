@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from typing import cast
 
 import pytest
 
@@ -177,6 +179,40 @@ async def test_open_stream_recovers_terminal_event_missed_by_redis(monkeypatch) 
     events = await asyncio.wait_for(collect(), timeout=0.5)
     assert events == ['event: done\ndata: {"status":"completed"}\n\n']
     assert pubsub.closed
+
+
+@pytest.mark.asyncio
+async def test_idle_stream_emits_sse_comment_heartbeat(monkeypatch) -> None:
+    monkeypatch.setattr("app.api.sse.sse.HEARTBEAT_INTERVAL_S", 0.01, raising=False)
+
+    class FakePubSub:
+        async def subscribe(self, channel: str) -> None:
+            pass
+
+        async def listen(self):
+            await asyncio.Event().wait()
+            yield {}
+
+        async def unsubscribe(self, channel: str) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    class FakeRedis:
+        def pubsub(self) -> FakePubSub:
+            return FakePubSub()
+
+    stream = cast(
+        AsyncGenerator[str],
+        redis_pubsub_stream(FakeRedis(), "query:test:events"),
+    )
+    try:
+        heartbeat = await asyncio.wait_for(anext(stream), timeout=0.5)
+    finally:
+        await stream.aclose()
+
+    assert heartbeat == ": heartbeat\n\n"
 
 
 @pytest.mark.asyncio

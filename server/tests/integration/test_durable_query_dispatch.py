@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from threading import Event
 from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from redis.asyncio import Redis
-from sqlalchemy import func, select
+from sqlalchemy import delete, event, func, select
 
 from app.application.query_pipeline.query_pipeline import CLIENT_ERROR_MESSAGE
+from app.infrastructure.db.job_lifecycle import claim_job, complete_job
 from app.infrastructure.db.models import JobRecord, Message, OutboxEvent, Thread
 from app.infrastructure.messaging.outbox_dispatcher import reconcile_jobs
 
@@ -139,6 +143,559 @@ def test_thread_submission_with_durable_dispatch_persists_job_and_outbox(
             "event_type": "query.submitted",
             "dispatched_at": None,
         }
+
+
+@pytest.mark.integration
+def test_durable_query_admission_rejects_when_global_capacity_is_full(client) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=1,
+            query_per_owner_limit=1,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(
+                executor.map(
+                    lambda content: client.post(
+                        "/api/v1/threads", json={"content": content}
+                    ),
+                    ("First concurrent query?", "Second concurrent query?"),
+                )
+            )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert sorted(response.status_code for response in responses) == [201, 429]
+    rejected = next(response for response in responses if response.status_code == 429)
+    assert rejected.json()["error"]["message"] == "Query capacity is full"
+
+    async def _counts() -> tuple[int, int]:
+        async with client.app.state.session_factory() as session:
+            jobs = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(
+                    JobRecord.job_type == "query",
+                    JobRecord.status.in_(("queued", "running")),
+                )
+            )
+            threads = await session.scalar(select(func.count()).select_from(Thread))
+            return int(jobs or 0), int(threads or 0)
+
+    assert client.portal.call(_counts) == (1, 1)
+
+    async def _complete_outstanding_job() -> None:
+        async with client.app.state.session_factory() as session:
+            job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "query",
+                    JobRecord.status == "queued",
+                )
+            )
+            assert job is not None
+            lease = await claim_job(session, job_id=job.id)
+            assert lease is not None
+            assert await complete_job(session, lease=lease)
+            await session.commit()
+
+    client.portal.call(_complete_outstanding_job)
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=1,
+            query_per_owner_limit=1,
+        ),
+    )
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        after_terminal = client.post(
+            "/api/v1/threads", json={"content": "Capacity released after completion?"}
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+    assert after_terminal.status_code == 201, after_terminal.text
+
+
+@pytest.mark.integration
+def test_query_admission_allows_only_one_outstanding_query_per_thread(client) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=4,
+            query_per_owner_limit=4,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        initial = client.post(
+            "/api/v1/threads", json={"content": "Create a conversation?"}
+        )
+        assert initial.status_code == 201, initial.text
+        thread_id = initial.json()["thread"]["id"]
+
+        async def _complete_initial_query() -> None:
+            async with client.app.state.session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "query", JobRecord.status == "queued"
+                    )
+                )
+                assert job is not None
+                lease = await claim_job(session, job_id=job.id)
+                assert lease is not None
+                assert await complete_job(session, lease=lease)
+                await session.commit()
+
+        client.portal.call(_complete_initial_query)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            same_thread_responses = list(
+                executor.map(
+                    lambda content: client.post(
+                        f"/api/v1/threads/{thread_id}/messages",
+                        json={"content": content},
+                    ),
+                    (
+                        "First same-conversation query?",
+                        "Second same-conversation query?",
+                    ),
+                )
+            )
+        assert sorted(response.status_code for response in same_thread_responses) == [
+            201,
+            429,
+        ]
+        rejected = next(
+            response
+            for response in same_thread_responses
+            if response.status_code == 429
+        )
+        assert rejected.json()["error"]["message"] == "Query capacity is full"
+
+        another_thread = client.post(
+            "/api/v1/threads", json={"content": "A different conversation?"}
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert another_thread.status_code == 201, another_thread.text
+
+
+@pytest.mark.integration
+def test_query_admission_fails_closed_for_malformed_thread_attribution(client) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=10,
+            query_per_owner_limit=10,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        accepted = client.post(
+            "/api/v1/threads", json={"content": "Create a conversation?"}
+        )
+        assert accepted.status_code == 201, accepted.text
+        thread_id = accepted.json()["thread"]["id"]
+
+        async def _corrupt_job_attribution_and_remove_message() -> None:
+            async with client.app.state.session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "query", JobRecord.status == "queued"
+                    )
+                )
+                assert job is not None
+                message_id = UUID(job.payload["message_id"])
+                job.payload = {**job.payload, "thread_id": "not-a-uuid"}
+                await session.execute(delete(Message).where(Message.id == message_id))
+                await session.commit()
+
+        client.portal.call(_corrupt_job_attribution_and_remove_message)
+        response = client.post(
+            f"/api/v1/threads/{thread_id}/messages",
+            json={"content": "Do not bypass the conversation limit?"},
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert response.status_code == 429, response.text
+
+
+@pytest.mark.integration
+def test_query_admission_matches_legacy_job_through_message_thread(client) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=10,
+            query_per_owner_limit=10,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        accepted = client.post(
+            "/api/v1/threads", json={"content": "Create a legacy conversation?"}
+        )
+        assert accepted.status_code == 201, accepted.text
+        thread_id = accepted.json()["thread"]["id"]
+
+        async def _remove_thread_attribution() -> None:
+            async with client.app.state.session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "query", JobRecord.status == "queued"
+                    )
+                )
+                assert job is not None
+                job.payload = {
+                    key: value
+                    for key, value in job.payload.items()
+                    if key != "thread_id"
+                }
+                await session.commit()
+
+        client.portal.call(_remove_thread_attribution)
+        response = client.post(
+            f"/api/v1/threads/{thread_id}/messages",
+            json={"content": "Legacy active jobs still count?"},
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert response.status_code == 429, response.text
+
+
+@pytest.mark.integration
+def test_valid_persisted_thread_id_survives_thread_deletion_without_blocking_others(
+    client,
+) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=10,
+            query_per_owner_limit=10,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        accepted = client.post(
+            "/api/v1/threads", json={"content": "Create a deletable conversation?"}
+        )
+        assert accepted.status_code == 201, accepted.text
+        thread_id = UUID(accepted.json()["thread"]["id"])
+
+        async def _delete_submitted_thread() -> None:
+            async with client.app.state.session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "query", JobRecord.status == "queued"
+                    )
+                )
+                assert job is not None
+                assert job.payload["thread_id"] == str(thread_id)
+                await session.execute(delete(Thread).where(Thread.id == thread_id))
+                await session.commit()
+
+        client.portal.call(_delete_submitted_thread)
+        another_thread = client.post(
+            "/api/v1/threads", json={"content": "Create another conversation?"}
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert another_thread.status_code == 201, another_thread.text
+
+
+@pytest.mark.integration
+def test_query_admission_fails_closed_when_payload_disagrees_with_message_thread(
+    client,
+) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=10,
+            query_per_owner_limit=10,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        thread_ids = []
+        for content in (
+            "Create source conversation?",
+            "Create misattributed conversation?",
+            "Create target conversation?",
+        ):
+            accepted = client.post("/api/v1/threads", json={"content": content})
+            assert accepted.status_code == 201, accepted.text
+            thread_ids.append(accepted.json()["thread"]["id"])
+
+        async def _complete_other_jobs_and_misattribute_source() -> None:
+            async with client.app.state.session_factory() as session:
+                jobs = list(
+                    await session.scalars(
+                        select(JobRecord)
+                        .where(JobRecord.job_type == "query")
+                        .order_by(JobRecord.created_at, JobRecord.id)
+                    )
+                )
+                assert len(jobs) == 3
+                for job in jobs[1:]:
+                    lease = await claim_job(session, job_id=job.id)
+                    assert lease is not None
+                    assert await complete_job(session, lease=lease)
+                    await session.commit()
+                jobs[0].payload = {**jobs[0].payload, "thread_id": thread_ids[1]}
+                await session.commit()
+
+        client.portal.call(_complete_other_jobs_and_misattribute_source)
+        response = client.post(
+            f"/api/v1/threads/{thread_ids[2]}/messages",
+            json={"content": "Do not trust inconsistent attribution?"},
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert response.status_code == 429, response.text
+
+
+@pytest.mark.integration
+def test_stalled_title_generation_does_not_block_admitted_query_or_call_for_rejection(
+    client,
+) -> None:
+    settings = client.app.state.settings
+    llm_client = client.app.state.llm_client
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=2,
+            query_per_owner_limit=2,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    entered = Event()
+    release = Event()
+    title_requests: list[str] = []
+
+    class _ControlledTitleClient:
+        async def generate(self, messages) -> str:
+            content = messages[-1]["content"]
+            title_requests.append(content)
+            if content == "Stalled first title?":
+                entered.set()
+                await asyncio.to_thread(release.wait, 10)
+            return "A concise title"
+
+    client.app.state.llm_client = _ControlledTitleClient()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(
+                client.post,
+                "/api/v1/threads",
+                json={"content": "Stalled first title?"},
+            )
+            assert entered.wait(5), "first title generation did not start"
+            second = executor.submit(
+                client.post,
+                "/api/v1/threads",
+                json={"content": "Independent second query?"},
+            )
+            second_response = second.result(timeout=5)
+            rejected = client.post(
+                "/api/v1/threads", json={"content": "Rejected third query?"}
+            )
+            assert rejected.status_code == 429, rejected.text
+            assert "Rejected third query?" not in title_requests
+            release.set()
+            assert first.result(timeout=5).status_code == 201
+    finally:
+        release.set()
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+        client.app.state.llm_client = llm_client
+
+    assert second_response.status_code == 201, second_response.text
+    assert rejected.status_code == 429, rejected.text
+
+
+@pytest.mark.integration
+def test_query_admission_keeps_owner_attribution_after_thread_deletion(client) -> None:
+    settings = client.app.state.settings
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=10,
+            query_per_owner_limit=1,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+    try:
+        first = client.post("/api/v1/threads", json={"content": "Keep my owner?"})
+        assert first.status_code == 201, first.text
+
+        async def _delete_submitted_thread() -> None:
+            async with client.app.state.session_factory() as session:
+                job = await session.scalar(
+                    select(JobRecord).where(
+                        JobRecord.job_type == "query", JobRecord.status == "queued"
+                    )
+                )
+                assert job is not None
+                message_id = UUID(job.payload["message_id"])
+                message = await session.get(Message, message_id)
+                assert message is not None
+                await session.execute(
+                    delete(Thread).where(Thread.id == message.thread_id)
+                )
+                await session.commit()
+
+        client.portal.call(_delete_submitted_thread)
+        second = client.post(
+            "/api/v1/threads", json={"content": "Same owner remains at limit?"}
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+
+    assert second.status_code == 429, second.text
+
+
+@pytest.mark.integration
+def test_title_persistence_failure_still_returns_accepted_query(client) -> None:
+    settings = client.app.state.settings
+    llm_client = client.app.state.llm_client
+    session_factory = client.app.state.session_factory
+    engine = session_factory.kw["bind"]
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=2,
+            query_per_owner_limit=2,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+
+    class _TitleClient:
+        async def generate(self, messages) -> str:
+            return "A generated title"
+
+    def fail_title_update(conn, cursor, statement, parameters, context, executemany):
+        if "update threads set title" in statement.lower():
+            raise RuntimeError("simulated title persistence failure")
+
+    client.app.state.llm_client = _TitleClient()
+    event.listen(engine.sync_engine, "before_cursor_execute", fail_title_update)
+    try:
+        response = client.post(
+            "/api/v1/threads", json={"content": "Accept this durable query?"}
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", fail_title_update)
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+        client.app.state.llm_client = llm_client
+
+    assert response.status_code == 201, response.text
+    message_id = response.json()["assistant_message"]["id"]
+    assert _query_intent(client, message_id) == {
+        "job_status": "queued",
+        "event_type": "query.submitted",
+        "dispatched_at": None,
+    }
+
+
+@pytest.mark.integration
+def test_title_generation_failure_still_returns_accepted_query(client) -> None:
+    settings = client.app.state.settings
+    llm_client = client.app.state.llm_client
+    client.app.state.settings = replace(
+        settings,
+        messaging=replace(
+            settings.messaging,
+            durable_query_dispatch=True,
+            query_admission_enabled=True,
+            query_global_limit=2,
+            query_per_owner_limit=2,
+        ),
+    )
+    client.app.state.job_queue = None
+    client.app.state.outbox_dispatch = _FakeDispatch()
+
+    class _FailingTitleClient:
+        async def generate(self, messages) -> str:
+            raise RuntimeError("simulated title provider failure")
+
+    client.app.state.llm_client = _FailingTitleClient()
+    try:
+        response = client.post(
+            "/api/v1/threads", json={"content": "Accept without a title?"}
+        )
+    finally:
+        client.app.state.settings = settings
+        client.app.state.outbox_dispatch = None
+        client.app.state.llm_client = llm_client
+
+    assert response.status_code == 201, response.text
+    message_id = response.json()["assistant_message"]["id"]
+    assert _query_intent(client, message_id) == {
+        "job_status": "queued",
+        "event_type": "query.submitted",
+        "dispatched_at": None,
+    }
 
 
 @pytest.mark.integration

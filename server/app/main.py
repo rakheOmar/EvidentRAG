@@ -55,7 +55,10 @@ async def start_outbox_dispatch(
     settings: Settings,
     redis: Redis,
 ) -> OutboxDispatch | None:
-    if not settings.messaging.durable_query_dispatch:
+    if not (
+        settings.messaging.durable_query_dispatch
+        or settings.messaging.durable_ingestion_dispatch
+    ):
         return None
     publisher = RabbitMQPublisher(
         exchange=settings.messaging.exchange,

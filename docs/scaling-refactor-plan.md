@@ -155,6 +155,52 @@ overwrite newer results.
 **Likely areas:** thread and document routes, `server/app/worker.py`, models
 and migrations, broker adapter and dispatcher.
 
+**Admission operations — unattributed active Query jobs:** Admission fails
+closed while any queued/running Query has a NULL `job_records.owner_id`. The
+owner-attribution migration backfills jobs whose payload `message_id` still
+links to a Message and Thread. To identify remaining rows, use a read-only
+query (substitute the deployment's PostgreSQL schema/search path):
+
+```sql
+SELECT job.id,
+       job.status,
+       job.created_at,
+       job.attempts,
+       job.max_attempts,
+       job.payload ->> 'message_id' AS message_id,
+       message.thread_id,
+       thread.owner_id AS linked_thread_owner
+FROM job_records AS job
+LEFT JOIN messages AS message
+  ON message.id::text = job.payload ->> 'message_id'
+LEFT JOIN threads AS thread
+  ON thread.id = message.thread_id
+WHERE job.job_type = 'query'
+  AND job.status IN ('queued', 'running')
+  AND job.owner_id IS NULL
+ORDER BY job.created_at, job.id;
+```
+
+Treat `linked_thread_owner` as diagnostic only; do not infer or write an owner
+from it. If the migration is incomplete, resolve that through the reviewed
+migration/deployment procedure. If the linkage is missing or cannot be
+independently verified from authoritative records, keep admission fail-closed
+and escalate with the listed job/message IDs for a reviewed recovery decision.
+There is currently no safe application-level repair operation, and operators
+must not issue ad hoc `UPDATE job_records` statements or terminalize jobs merely
+to clear the admission block.
+
+For per-conversation admission, an active owner-attributed Query also fails
+closed for existing-thread submissions when its `thread_id` is missing or
+malformed and its Message linkage is gone, or when a surviving Message points
+to a different Thread than the persisted `thread_id`. A canonical persisted
+`thread_id` remains authoritative if its Message or Thread has since been
+deleted, so that job is scoped to its recorded conversation instead of blocking
+unrelated conversations. If the Message is gone, a corrupted-but-canonical
+`thread_id` cannot be distinguished from a legitimate deleted association;
+inspect such jobs read-only and use a reviewed recovery decision. Do not infer
+or overwrite conversation ownership from neighboring rows.
+
 ### 3. Safe document publication and targeted repair
 
 **Outcome:** A Document Version becomes current only when its Evidence is
@@ -225,6 +271,20 @@ database capacity.
   other routes may issue multiple calls per Query.
 - Configure per-process and distributed concurrency deliberately; define
   individual provider timeouts and obtain sufficient provider quota.
+- When Redis provider reservations are enabled, every replica that makes
+  provider calls must use the same per-bucket total and Query-reserved values.
+  The reservation script stores that pair beside live permits and fails closed
+  for a different pair while any permit remains. A changed pair can take over
+  as soon as the old permits are released; after an unclean shutdown, the
+  marker expires no later than the latest permit expiry plus one second. For a
+  rolling change, first stop/drain old provider callers, allow at most the
+  configured reservation TTL plus one second for abandoned permits to expire,
+  then start replicas with the new values. Do not mix reservation-disabled
+  replicas with enabled ones during provider traffic: disabled replicas bypass
+  Redis admission, so that transition requires a drained rollout. During a
+  mixed enabled-settings rollout, mismatched replicas fail closed and may
+  time out until old permits drain. Expiring reservations still cannot fence
+  provider calls that outlive local cancellation.
 - Shorten database units of work and avoid holding transactions across
   external calls; do not share async sessions between parallel tasks.
 - Configure database pools and budget total connections across all processes.

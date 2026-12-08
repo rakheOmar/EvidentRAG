@@ -99,6 +99,7 @@ async def test_create_job_and_outbox_share_caller_transaction_and_stable_ids() -
         job_id=job_id,
         event_id=event_id,
         job_type="query",
+        owner_id="owner-1",
         payload={"message_id": str(job_id), "trace_context": {"traceparent": "00-1"}},
     )
 
@@ -117,12 +118,13 @@ async def test_create_job_and_outbox_share_caller_transaction_and_stable_ids() -
     assert "INSERT INTO job_records" in session.statements[0]
     assert "available_at, created_at" in session.statements[0]
     assert (
-        "VALUES (%(id)s::UUID, %(job_type)s, %(payload)s::JSONB, %(status)s, "
+        "VALUES (%(id)s::UUID, %(job_type)s, %(owner_id)s, %(payload)s::JSONB, %(status)s, "
         "%(attempts)s, %(max_attempts)s, now(), now())"
     ) in session.statements[0]
     assert "available_at" not in session.parameters[0]
     assert "created_at" not in session.parameters[0]
     assert session.parameters[0]["id"] == job_id
+    assert session.parameters[0]["owner_id"] == "owner-1"
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,12 @@ from faststream import AckPolicy
 from faststream.rabbit import RabbitBroker, RabbitExchange, RabbitMessage, RabbitQueue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.application.query_pipeline.query_pipeline import NonRetryablePipelineError
+from app.application.query_pipeline.presentation import build_done_sse_event
+from app.application.query_pipeline.query_pipeline import (
+    CLIENT_ERROR_MESSAGE,
+    NonRetryablePipelineError,
+)
+from app.core.telemetry import record_degradation
 from app.infrastructure.db.job_lifecycle import (
     JobLease,
     StaleJobAttemptError,
@@ -26,6 +31,7 @@ from app.infrastructure.messaging.contracts import (
     JOB_DELIVERY_CONTRACTS,
     parse_job_delivery_payload,
 )
+from app.infrastructure.messaging.message_events import message_events_channel
 from app.infrastructure.messaging.outbox_dispatcher import terminate_failed_job_message
 
 Worker = Callable[..., Awaitable[None]]
@@ -64,9 +70,10 @@ class RabbitMQConsumerHandlers:
         ingestion_worker: Worker,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         durable: bool = False,
+        durable_ingestion: bool = False,
         lease_seconds: int = 60,
     ) -> None:
-        if durable and session_factory is None:
+        if (durable or durable_ingestion) and session_factory is None:
             raise RuntimeError("durable dispatch requires a session factory")
         self._context = context
         self._query_worker = query_worker
@@ -74,6 +81,7 @@ class RabbitMQConsumerHandlers:
         self._lease_seconds = lease_seconds
         self._session_factory = session_factory
         self._durable = durable
+        self._durable_ingestion = durable_ingestion
 
     @classmethod
     def from_worker_context(
@@ -96,6 +104,20 @@ class RabbitMQConsumerHandlers:
                     False,
                 )
             ),
+            durable_ingestion=bool(
+                getattr(
+                    getattr(settings, "messaging", None),
+                    "durable_ingestion_dispatch",
+                    False,
+                )
+            ),
+            lease_seconds=int(
+                getattr(
+                    getattr(settings, "ingestion", None),
+                    "job_timeout_seconds",
+                    900,
+                )
+            ),
         )
 
     async def handle_query(
@@ -109,7 +131,56 @@ class RabbitMQConsumerHandlers:
     async def handle_ingestion(
         self, payload: Mapping[str, Any], message: RabbitMessage
     ) -> None:
+        if self._durable_ingestion:
+            await self._handle_durable_ingestion(payload, message)
+            return
         await self._handle(payload, "ingestion", self._ingestion_worker, message)
+
+    async def _handle_durable_ingestion(
+        self, payload: Mapping[str, Any], message: RabbitMessage
+    ) -> None:
+        """Run ingestion under a durable job lease; document fencing remains authoritative."""
+        try:
+            _, identity, trace_context = parse_job_delivery_payload(
+                "ingestion", payload
+            )
+            job_id = job_id_from_payload(payload)
+            if job_id is None:
+                raise ValueError("ingestion delivery requires job_id")
+        except Exception:
+            await message.reject(requeue=False)
+            raise
+        session_factory = self._require_session_factory()
+        async with session_factory() as session:
+            lease = await claim_job(
+                session, job_id=job_id, lease_seconds=self._lease_seconds
+            )
+            await session.commit()
+        if lease is None:
+            await self._defer_unclaimed(job_id, payload, message, job_type="ingestion")
+            return
+        try:
+            await self._ingestion_worker(
+                self._context, identity, trace_context, lease=lease
+            )
+        except StaleJobAttemptError:
+            await self._defer_unclaimed(job_id, payload, message, job_type="ingestion")
+            return
+        except Exception as exc:  # noqa: BLE001 - persist retry/terminal state
+            applied = await self._finish_durable(
+                session_factory, lease=lease, error=str(exc)
+            )
+            if not applied:
+                await self._defer_unclaimed(
+                    job_id, payload, message, job_type="ingestion"
+                )
+                return
+            await message.ack()
+            return
+        if not await self._finish_durable(session_factory, lease=lease):
+            await self._defer_unclaimed(job_id, payload, message, job_type="ingestion")
+            return
+        await message.ack()
 
     async def _handle(
         self,
@@ -168,6 +239,7 @@ class RabbitMQConsumerHandlers:
             applied = await self._finish_durable(
                 session_factory,
                 lease=lease,
+                payload=payload,
                 error=str(exc),
                 retryable=False,
             )
@@ -180,6 +252,7 @@ class RabbitMQConsumerHandlers:
             applied = await self._finish_durable(
                 session_factory,
                 lease=lease,
+                payload=payload,
                 error=str(exc),
             )
             if not applied:
@@ -198,10 +271,17 @@ class RabbitMQConsumerHandlers:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         lease: JobLease,
+        payload: Mapping[str, Any] | None = None,
         error: str | None = None,
         retryable: bool = True,
     ) -> bool:
-        """Apply the terminal job write, reporting whether the lease still owns it."""
+        """Apply the terminal job write, reporting whether the lease still owns it.
+
+        A failed job also terminates its assistant message so the turn cannot
+        stay ``pending`` or ``running`` forever, and publishes the terminal SSE
+        event when the message was still live.
+        """
+        terminated: tuple[UUID, UUID] | None = None
         async with session_factory() as session:
             if error is None:
                 applied = await complete_job(session, lease=lease)
@@ -212,7 +292,15 @@ class RabbitMQConsumerHandlers:
                     error=error,
                     retryable=retryable,
                 )
+                if applied and payload is not None:
+                    job = await session.get(JobRecord, lease.job_id)
+                    if job is not None and job.status == "failed":
+                        terminated = await terminate_failed_job_message(
+                            session, payload
+                        )
             await session.commit()
+        if terminated is not None:
+            await self._publish_failed_message(*terminated)
         return applied
 
     async def _defer_unclaimed(
@@ -220,13 +308,16 @@ class RabbitMQConsumerHandlers:
         job_id: UUID,
         payload: Mapping[str, Any],
         message: RabbitMessage,
+        *,
+        job_type: str = "query",
     ) -> None:
         session_factory = self._require_session_factory()
+        terminated: tuple[UUID, UUID] | None = None
         async with session_factory() as session:
             recovered = await reconcile_job(session, job_id=job_id)
             job = await session.get(JobRecord, job_id)
             if job is not None and job.status == "failed":
-                await terminate_failed_job_message(session, job.payload)
+                terminated = await terminate_failed_job_message(session, job.payload)
             if (
                 not recovered.recovered
                 and job is not None
@@ -247,14 +338,40 @@ class RabbitMQConsumerHandlers:
                         job_id,
                         f"claim-defer:{job.lease_token or job.attempts}",
                     ),
-                    event_type=JOB_DELIVERY_CONTRACTS["query"].event_type,
+                    event_type=JOB_DELIVERY_CONTRACTS[job_type].event_type,
                     aggregate_type="job",
                     aggregate_id=job_id,
                     payload=dict(payload),
                     available_at=retry_at,
                 )
             await session.commit()
+        if terminated is not None:
+            await self._publish_failed_message(*terminated)
         await message.ack()
+
+    async def _publish_failed_message(self, thread_id: UUID, message_id: UUID) -> None:
+        """Publish the terminal SSE event for a message failed by the job lifecycle."""
+        runtime = self._context.get("runtime")
+        redis = getattr(runtime, "redis", None)
+        if redis is None:
+            return
+        try:
+            await redis.publish(
+                message_events_channel(message_id),
+                build_done_sse_event(
+                    thread_id=thread_id,
+                    message_id=message_id,
+                    error=True,
+                    error_message=CLIENT_ERROR_MESSAGE,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - event publishing is best effort
+            record_degradation(
+                "message_event_publish",
+                message_id=str(message_id),
+                published_event="done",
+                error_type=type(exc).__name__,
+            )
 
 
 def create_rabbitmq_consumers(

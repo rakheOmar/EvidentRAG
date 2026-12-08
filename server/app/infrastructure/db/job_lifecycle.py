@@ -144,6 +144,7 @@ async def create_job(
     *,
     job_type: str,
     payload: dict,
+    owner_id: str | None = None,
     job_id: UUID | None = None,
     event_id: UUID | None = None,
     max_attempts: int = 3,
@@ -161,6 +162,7 @@ async def create_job(
         insert(JobRecord).values(
             id=stable_job_id,
             job_type=job_type,
+            owner_id=owner_id,
             payload=payload,
             status="queued",
             attempts=0,

@@ -198,9 +198,13 @@ async def test_ready_ingestion_updates_qdrant_eligibility_without_reingesting(
 class _Qdrant:
     def __init__(self) -> None:
         self.eligibility_calls: list[tuple[str, bool]] = []
+        self.deleted_evidence_ids: list[list[str]] = []
 
     async def set_document_eligibility(self, document_id: str, eligible: bool) -> None:
         self.eligibility_calls.append((document_id, eligible))
+
+    async def delete_evidence_points(self, evidence_ids: list[str]) -> None:
+        self.deleted_evidence_ids.append(list(evidence_ids))
 
 
 @pytest.mark.asyncio
@@ -277,6 +281,7 @@ async def test_expired_processing_lease_recovers_and_cleans_prior_artifacts(
         def __init__(self, doc) -> None:
             super().__init__(doc)
             self.added: list[Any] = []
+            self.evidence_ids = [uuid4()]
 
         def add(self, item) -> None:
             self.added.append(item)
@@ -287,16 +292,14 @@ async def test_expired_processing_lease_recovers_and_cleans_prior_artifacts(
                     item.id = uuid4()
 
         async def scalars(self, statement):
+            if "evidence" in str(statement).lower():
+                return self.evidence_ids
             return [self.document]
 
     class Qdrant(_Qdrant):
         def __init__(self) -> None:
             super().__init__()
-            self.deleted: list[str] = []
             self.upserted: list = []
-
-        async def delete_document_points(self, doc_id: str) -> None:
-            self.deleted.append(doc_id)
 
         async def upsert_evidence(self, records) -> None:
             self.upserted.extend(records)
@@ -327,7 +330,7 @@ async def test_expired_processing_lease_recovers_and_cleans_prior_artifacts(
 
     await pipeline.run(str(document_id))
 
-    assert qdrant.deleted == [str(document_id)]
+    assert qdrant.deleted_evidence_ids == [[str(item) for item in session.evidence_ids]]
     assert not storage.path(f"assets/{document_id}/0.png").exists()
     assert len(qdrant.upserted) == 1
     assert qdrant.upserted[0].eligible is False
@@ -458,16 +461,12 @@ async def test_expired_publishing_reprocesses_when_qdrant_points_missing(
     class Qdrant(_Qdrant):
         def __init__(self) -> None:
             super().__init__()
-            self.deleted: list[str] = []
             self.upserted: list = []
 
         async def has_document_points(
             self, doc_id: str, expected_point_ids: list[str]
         ) -> bool:
             return False
-
-        async def delete_document_points(self, doc_id: str) -> None:
-            self.deleted.append(doc_id)
 
         async def upsert_evidence(self, records) -> None:
             self.upserted.extend(records)
@@ -497,7 +496,7 @@ async def test_expired_publishing_reprocesses_when_qdrant_points_missing(
 
     await pipeline.run(str(document_id))
 
-    assert qdrant.deleted == [str(document_id)]
+    assert qdrant.deleted_evidence_ids == [[str(evidence_id)]]
     assert len(qdrant.upserted) == 1
     assert qdrant.upserted[0].eligible is False
     assert qdrant.upserted[0].owner_id == "test-owner"
@@ -848,7 +847,7 @@ async def test_stale_lease_during_recovery_cleanup_does_not_delete_points_or_ass
             document.lease_until = None
             return False
 
-        async def delete_document_points(self, doc_id: str) -> None:
+        async def delete_evidence_points(self, evidence_ids: list[str]) -> None:
             pytest.fail("stale worker must not delete Qdrant points before fencing")
 
     class Storage:

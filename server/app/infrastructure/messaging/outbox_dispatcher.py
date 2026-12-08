@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID
 
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.query_pipeline.presentation import build_done_sse_event
@@ -22,7 +22,7 @@ from app.infrastructure.db.job_lifecycle import (
     reconcile_expired_leases,
 )
 from app.infrastructure.db.job_payloads import message_id_from_payload
-from app.infrastructure.db.models import Message
+from app.infrastructure.db.models import Document, JobRecord, Message, Source
 from app.infrastructure.db.outbox import OutboxPublisher, dispatch_outbox_batch
 from app.infrastructure.messaging.message_events import message_events_channel
 from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
@@ -30,6 +30,8 @@ from app.infrastructure.messaging.rabbitmq_publisher import RabbitMQPublisher
 logger = logging.getLogger(__name__)
 
 OUTBOX_DISPATCH_POLL_SECONDS = 1.0
+_RECOVERY_COMPLETE_AT = datetime(9999, 12, 31, tzinfo=UTC)
+_INGESTION_RECOVERY_BATCH_SIZE = 100
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,7 @@ async def reconcile_jobs(
             target = await terminate_failed_job_message(session, job.payload)
             if target is not None:
                 terminated.append(target)
+        await _reconcile_exhausted_ingestion_documents(session)
         await session.commit()
 
     if redis is not None:
@@ -102,6 +105,81 @@ async def reconcile_jobs(
         requeued=requeued,
         terminated_messages=len(terminated),
     )
+
+
+async def _reconcile_exhausted_ingestion_documents(session: AsyncSession) -> None:
+    """Recover expired documents for exhausted jobs, including jobs failed earlier.
+
+    ``available_at`` is repurposed as a next-check time only for terminal jobs;
+    it has no claim semantics after ``status`` leaves ``queued``. This both
+    schedules a follow-up at a live document lease's expiry and keeps each pass
+    bounded/fair when many failed jobs are awaiting document convergence.
+    """
+    jobs = (
+        await session.scalars(
+            select(JobRecord)
+            .where(
+                JobRecord.job_type == "ingestion",
+                JobRecord.status == "failed",
+                JobRecord.attempts >= JobRecord.max_attempts,
+                JobRecord.available_at <= func.now(),
+            )
+            .order_by(JobRecord.available_at, JobRecord.id)
+            .limit(_INGESTION_RECOVERY_BATCH_SIZE)
+            .with_for_update(skip_locked=True)
+        )
+    ).all()
+    for job in jobs:
+        try:
+            document_id = UUID(str(job.payload["document_id"]))
+        except (KeyError, TypeError, ValueError):
+            job.available_at = _RECOVERY_COMPLETE_AT
+            continue
+
+        document = await session.get(Document, document_id)
+        if document is None:
+            job.available_at = _RECOVERY_COMPLETE_AT
+            continue
+
+        # Pipeline claims serialize on the Source row before touching a
+        # Document. Use the same lock order, then refresh under the document
+        # lock so a newer attempt cannot be failed using a stale lease snapshot.
+        await session.scalar(
+            select(Source).where(Source.id == document.source_id).with_for_update()
+        )
+        document = await session.scalar(
+            select(Document)
+            .where(Document.id == document_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if document is None:
+            job.available_at = _RECOVERY_COMPLETE_AT
+            continue
+
+        if document.status not in {"processing", "publishing"}:
+            job.available_at = _RECOVERY_COMPLETE_AT
+            continue
+
+        now = datetime.now(UTC)
+        if (
+            document.lease_token is not None
+            and document.lease_until is not None
+            and document.lease_until > now
+        ):
+            # A newer or still-live document attempt owns the fence. Revisit
+            # only when that lease expires, rather than losing recovery when
+            # the durable job has already become terminal.
+            job.available_at = document.lease_until
+            continue
+
+        document.status = "failed"
+        document.error_message = "Ingestion lease expired after the final attempt."
+        document.ingestion_progress = 100
+        document.lease_token = None
+        document.lease_until = None
+        # Do not touch is_current: the prior ready version remains authoritative.
+        job.available_at = _RECOVERY_COMPLETE_AT
 
 
 class OutboxDispatcher:

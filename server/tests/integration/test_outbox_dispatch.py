@@ -94,7 +94,7 @@ async def _recovery_cli(schema: str, *args: str) -> tuple[int, str]:
         "POSTGRES_PORT": os.getenv("TEST_POSTGRES_PORT", "15432"),
         "POSTGRES_USER": os.getenv("TEST_POSTGRES_USER", "evidentrag_test"),
         "POSTGRES_PASSWORD": os.getenv("TEST_POSTGRES_PASSWORD", "evidentrag_test"),
-        "POSTGRES_DB": "test_ownership",
+        "POSTGRES_DB": os.environ["TEST_POSTGRES_DB"],
         "OTEL_ENABLED": "false",
     }
     runner = (

@@ -110,6 +110,21 @@ class MessagingSettings:
     exchange: str = "jobs"
     dead_letter_exchange: str = "jobs.dead"
     durable_query_dispatch: bool = False
+    durable_ingestion_dispatch: bool = False
+    query_admission_enabled: bool = False
+    query_global_limit: int | None = None
+    query_per_owner_limit: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.query_admission_enabled and (
+            self.query_global_limit is None
+            or self.query_global_limit <= 0
+            or self.query_per_owner_limit is None
+            or self.query_per_owner_limit <= 0
+        ):
+            raise ValueError(
+                "enabled Query admission requires positive global and per-owner limits"
+            )
 
 
 _MESSAGING_DEFAULTS = MessagingSettings()
@@ -135,6 +150,38 @@ class RateLimitSettings:
     utility_concurrency: int
     embedding_concurrency: int
     rerank_concurrency: int
+    generation_reservation_limit: int = 0
+    utility_reservation_limit: int = 0
+    embedding_reservation_limit: int = 0
+    rerank_reservation_limit: int = 0
+    generation_query_reserved_limit: int = 0
+    utility_query_reserved_limit: int = 0
+    embedding_query_reserved_limit: int = 0
+    rerank_query_reserved_limit: int = 0
+    reservation_ttl_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        limits = (
+            self.generation_reservation_limit,
+            self.utility_reservation_limit,
+            self.embedding_reservation_limit,
+            self.rerank_reservation_limit,
+        )
+        query_reserves = (
+            (self.generation_query_reserved_limit, self.generation_reservation_limit),
+            (self.utility_query_reserved_limit, self.utility_reservation_limit),
+            (self.embedding_query_reserved_limit, self.embedding_reservation_limit),
+            (self.rerank_query_reserved_limit, self.rerank_reservation_limit),
+        )
+        if any(limit < 0 for limit in limits):
+            raise ValueError("AI reservation limits must be zero or positive")
+        if any(reserved < 0 or reserved > total for reserved, total in query_reserves):
+            raise ValueError(
+                "Query-reserved provider slots must be zero or no greater than "
+                "the corresponding total reservation limit"
+            )
+        if self.reservation_ttl_seconds <= 0:
+            raise ValueError("AI reservation TTL must be positive")
 
 
 @dataclass(frozen=True)
@@ -244,6 +291,21 @@ def get_settings() -> Settings:
                 "DURABLE_QUERY_DISPATCH",
                 _MESSAGING_DEFAULTS.durable_query_dispatch,
             ),
+            durable_ingestion_dispatch=_get_bool(
+                "DURABLE_INGESTION_DISPATCH",
+                _MESSAGING_DEFAULTS.durable_ingestion_dispatch,
+            ),
+            query_admission_enabled=_get_bool("QUERY_ADMISSION_ENABLED", False),
+            query_global_limit=(
+                int(os.environ["QUERY_GLOBAL_LIMIT"])
+                if os.getenv("QUERY_GLOBAL_LIMIT") is not None
+                else None
+            ),
+            query_per_owner_limit=(
+                int(os.environ["QUERY_PER_OWNER_LIMIT"])
+                if os.getenv("QUERY_PER_OWNER_LIMIT") is not None
+                else None
+            ),
         ),
         ingestion=IngestionSettings(
             storage_path=os.getenv("DOCUMENT_STORAGE_PATH", "./data/documents"),
@@ -274,5 +336,30 @@ def get_settings() -> Settings:
             utility_concurrency=int(os.getenv("LLM_UTILITY_CONCURRENCY", "4")),
             embedding_concurrency=int(os.getenv("EMBEDDING_CONCURRENCY", "4")),
             rerank_concurrency=int(os.getenv("RERANK_CONCURRENCY", "2")),
+            generation_reservation_limit=int(
+                os.getenv("LLM_GENERATION_RESERVATION_LIMIT", "0")
+            ),
+            utility_reservation_limit=int(
+                os.getenv("LLM_UTILITY_RESERVATION_LIMIT", "0")
+            ),
+            embedding_reservation_limit=int(
+                os.getenv("EMBEDDING_RESERVATION_LIMIT", "0")
+            ),
+            rerank_reservation_limit=int(os.getenv("RERANK_RESERVATION_LIMIT", "0")),
+            generation_query_reserved_limit=int(
+                os.getenv("LLM_GENERATION_QUERY_RESERVED_LIMIT", "0")
+            ),
+            utility_query_reserved_limit=int(
+                os.getenv("LLM_UTILITY_QUERY_RESERVED_LIMIT", "0")
+            ),
+            embedding_query_reserved_limit=int(
+                os.getenv("EMBEDDING_QUERY_RESERVED_LIMIT", "0")
+            ),
+            rerank_query_reserved_limit=int(
+                os.getenv("RERANK_QUERY_RESERVED_LIMIT", "0")
+            ),
+            reservation_ttl_seconds=float(
+                os.getenv("AI_RESERVATION_TTL_SECONDS", "30")
+            ),
         ),
     )

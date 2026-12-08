@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
 from uuid import UUID
 
 import httpx
 import pytest
 from sqlalchemy import select, text
 
-from app.infrastructure.db.models import Document, Source
+from app.infrastructure.db.models import Document, JobRecord, OutboxEvent, Source
 from app.infrastructure.storage.local import LocalDocumentStorage
 
 pytestmark = pytest.mark.integration
@@ -140,6 +142,39 @@ def test_document_upload_list_and_detail(client) -> None:
     assert listing.json()["items"][0]["document_id"] == document_id
     assert detail.status_code == 200
     assert detail.json()["id"] == document_id
+
+
+def test_durable_document_upload_commits_job_and_outbox_without_arq(client) -> None:
+    queue, _, _ = _configure_document_dependencies(client)
+    client.app.state.outbox_dispatch = SimpleNamespace(available=True)
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        messaging=replace(
+            client.app.state.settings.messaging, durable_ingestion_dispatch=True
+        ),
+    )
+    uploaded = _upload(client)
+    document_id = UUID(str(uploaded["document_id"]))
+
+    async def _assert_durable_intent() -> None:
+        async with client.app.state.session_factory() as session:
+            document = await session.get(Document, document_id)
+            job = await session.scalar(
+                select(JobRecord).where(JobRecord.job_type == "ingestion")
+            )
+            event = (
+                await session.scalar(
+                    select(OutboxEvent).where(OutboxEvent.aggregate_id == job.id)
+                )
+                if job is not None
+                else None
+            )
+            assert document is not None and document.status == "queued"
+            assert job is not None and job.payload["document_id"] == str(document_id)
+            assert event is not None
+
+    client.portal.call(_assert_durable_intent)
+    assert queue.calls == []
 
 
 def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:

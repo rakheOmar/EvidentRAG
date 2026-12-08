@@ -13,6 +13,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     status,
 )
@@ -32,6 +33,7 @@ from app.api.schemas.documents import DocumentListResponse, DocumentResponse
 from app.application.documents.lifecycle import document_is_retryable
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
+from app.infrastructure.db.job_lifecycle import create_job
 from app.infrastructure.db.models import Document, Source
 from app.infrastructure.db.scopes import owned_documents_stmt
 
@@ -109,6 +111,7 @@ def _response(document: Document) -> DocumentResponse:
 
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
+    request: Request,
     session_factory: SessionFactoryDep,
     document_storage: DocumentStorageDep,
     job_queue: JobQueueDep,
@@ -117,7 +120,14 @@ async def upload_document(
     source_key: str | None = Form(None),
     owner_id: str = Depends(get_owner_id),
 ) -> DocumentResponse:
-    if job_queue is None:
+    durable_ingestion = settings.messaging.durable_ingestion_dispatch
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if (job_queue is None and not durable_ingestion) or (
+        durable_ingestion and not durable_available
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Document processing is unavailable"},
@@ -218,11 +228,23 @@ async def upload_document(
             is_current=False,
         )
         session.add(document)
+        if durable_ingestion:
+            await create_job(
+                session,
+                job_type="ingestion",
+                owner_id=owner_id,
+                payload={
+                    "document_id": str(document_id),
+                    "trace_context": inject_job_context(),
+                },
+            )
         await session.commit()
         await session.refresh(document, attribute_names=["source"])
-    await job_queue.enqueue_job(
-        "run_document_ingestion", str(document.id), inject_job_context()
-    )
+    if not durable_ingestion:
+        assert job_queue is not None
+        await job_queue.enqueue_job(
+            "run_document_ingestion", str(document.id), inject_job_context()
+        )
     enrich_wide_event(
         action="document.upload",
         document={
@@ -303,13 +325,21 @@ async def get_document(
 
 @router.post("/{document_id}/retries", response_model=DocumentResponse)
 async def create_document_retry(
+    request: Request,
     document_id: UUID,
     session_factory: SessionFactoryDep,
     job_queue: JobQueueDep,
     settings: SettingsDep,
     owner_id: str = Depends(get_owner_id),
 ) -> DocumentResponse:
-    if job_queue is None:
+    durable_ingestion = settings.messaging.durable_ingestion_dispatch
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if (job_queue is None and not durable_ingestion) or (
+        durable_ingestion and not durable_available
+    ):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Document processing is unavailable"},
@@ -349,11 +379,23 @@ async def create_document_retry(
         document.lease_token = None
         document.lease_until = None
         document.is_current = False
+        if durable_ingestion:
+            await create_job(
+                session,
+                job_type="ingestion",
+                owner_id=owner_id,
+                payload={
+                    "document_id": str(document_id),
+                    "trace_context": inject_job_context(),
+                },
+            )
         await session.commit()
         await session.refresh(document, attribute_names=["source"])
-    await job_queue.enqueue_job(
-        "run_document_ingestion", str(document_id), inject_job_context()
-    )
+    if not durable_ingestion:
+        assert job_queue is not None
+        await job_queue.enqueue_job(
+            "run_document_ingestion", str(document_id), inject_job_context()
+        )
     enrich_wide_event(
         action="document.retry",
         document={

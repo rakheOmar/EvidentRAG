@@ -2,15 +2,15 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in the deployment environment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-evidentrag}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?Set POSTGRES_USER in the deployment environment}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -32,6 +32,19 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in the deployment environment}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in the deployment environment}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   openobserve:
     profiles:
@@ -60,11 +73,14 @@ services:
       APP_ENV: production
       CLIENT_DIST_PATH: client/dist
       POSTGRES_HOST: postgres
-      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in the deployment environment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: ${RABBITMQ_URL:?Set RABBITMQ_URL with URL-encoded credentials and the deployment broker hostname}
+      DURABLE_QUERY_DISPATCH: "true"
+      DURABLE_INGESTION_DISPATCH: "true"
       DOCUMENT_STORAGE_PATH: /app/data/documents
     volumes:
       - ./corpus:/app/corpus:ro
@@ -76,12 +92,14 @@ services:
         condition: service_started
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
 
   worker:
     build:
       context: ./server
       dockerfile: Dockerfile
-    command: uv run arq app.worker.WorkerSettings
+    command: uv run python -m app.worker
     env_file:
       - path: .env.docker
         required: false
@@ -89,11 +107,14 @@ services:
       APP_ENV: production
       OTEL_SERVICE_NAME: evidentrag-worker
       POSTGRES_HOST: postgres
-      POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in the deployment environment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: ${RABBITMQ_URL:?Set RABBITMQ_URL with URL-encoded credentials and the deployment broker hostname}
+      DURABLE_QUERY_DISPATCH: "true"
+      DURABLE_INGESTION_DISPATCH: "true"
       DOCUMENT_STORAGE_PATH: /app/data/documents
     volumes:
       - ./corpus:/app/corpus:ro
@@ -104,6 +125,8 @@ services:
       qdrant:
         condition: service_started
       redis:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
 
   frontend:
@@ -124,3 +147,4 @@ volumes:
   qdrant_storage:
   document_storage:
   openobserve_data:
+  rabbitmq_data:

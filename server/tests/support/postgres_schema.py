@@ -21,7 +21,7 @@ _SCHEMA_TEST_DATABASE = DatabaseSettings(
     port=15432,
     user="evidentrag_test",
     password="evidentrag_test",
-    db="test_ownership",
+    db="evidentrag",
 )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -9,7 +10,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
-from sqlalchemy import func, select, update
+from sqlalchemy import String, func, or_, select, update
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import selectinload
 
@@ -52,6 +54,7 @@ from app.infrastructure.db.job_payloads import query_job_payload
 from app.infrastructure.db.models import (
     Answer,
     Evidence,
+    JobRecord,
     Message,
     Thread,
 )
@@ -62,6 +65,7 @@ from app.infrastructure.messaging.message_events import (
 )
 
 router = APIRouter(prefix="/api/v1/threads", tags=["threads"])
+logger = logging.getLogger(__name__)
 
 
 async def _owned_thread(session, thread_id: UUID, owner_id: str) -> Thread:
@@ -520,32 +524,155 @@ async def _submit_thread_turn(
         )
 
     session_factory = get_session_factory(request)
+    messaging = get_settings(request).messaging
+    admission_enabled = durable_dispatch and messaging.query_admission_enabled
+    # Admission-enabled title generation happens after the accepted turn is
+    # committed. Other paths may generate before opening a database transaction.
+    title = (
+        None
+        if thread_id is not None or admission_enabled
+        else await _generate_thread_title(request, content)
+    )
     async with session_factory() as session:
+        if admission_enabled:
+            # Serialize admission transactions across API replicas. Job lifecycle
+            # state is authoritative, so retries remain counted and terminal jobs
+            # release capacity without a separate counter to reconcile.
+            await session.execute(select(func.pg_advisory_xact_lock(734921046)))
+
         if thread_id is None:
             thread = Thread(
                 owner_id=owner_id,
-                title=await _generate_thread_title(request, content),
+                title=title or _plain_thread_title(content) or "New Chat",
                 summary="",
             )
             session.add(thread)
             await session.flush()
         else:
+            # Validate ownership before checking per-thread capacity, so admission
+            # cannot reveal activity for a thread the caller does not own.
             thread = await _owned_thread(session, thread_id, owner_id)
+
+        if admission_enabled:
+            assert messaging.query_global_limit is not None
+            assert messaging.query_per_owner_limit is not None
+            outstanding = JobRecord.status.in_(("queued", "running"))
+            global_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(JobRecord.job_type == "query", outstanding)
+            )
+            owner_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(
+                    JobRecord.job_type == "query",
+                    outstanding,
+                    JobRecord.owner_id == owner_id,
+                )
+            )
+            unattributed_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(
+                    JobRecord.job_type == "query",
+                    outstanding,
+                    JobRecord.owner_id.is_(None),
+                )
+            )
+            thread_count = 0
+            unattributed_thread_count = 0
+            mismatched_thread_count = 0
+            if thread_id is not None:
+                payload_thread_id = JobRecord.payload["thread_id"].astext
+                thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .outerjoin(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        or_(
+                            payload_thread_id == str(thread_id),
+                            Message.thread_id == thread_id,
+                        ),
+                    )
+                )
+                unattributed_thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .outerjoin(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        Message.id.is_(None),
+                        or_(
+                            payload_thread_id.is_(None),
+                            ~payload_thread_id.op("~")(
+                                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                                r"[0-9a-fA-F]{12}$"
+                            ),
+                        ),
+                    )
+                )
+                mismatched_thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .join(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        payload_thread_id.is_not(None),
+                        payload_thread_id != sql_cast(Message.thread_id, String),
+                    )
+                )
+            if (
+                (global_count or 0) >= messaging.query_global_limit
+                or (owner_count or 0) >= messaging.query_per_owner_limit
+                or (unattributed_count or 0) > 0
+                or (thread_count or 0) > 0
+                or (unattributed_thread_count or 0) > 0
+                or (mismatched_thread_count or 0) > 0
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={"message": "Query capacity is full"},
+                )
 
         user_message, assistant_message = await _create_turn(
             session, thread=thread, content=content
         )
         trace_context = inject_job_context()
         if durable_dispatch:
+            payload = dict(
+                query_job_payload(
+                    message_id=assistant_message.id,
+                    trace_context=trace_context,
+                )
+            )
+            if admission_enabled:
+                payload["thread_id"] = str(thread.id)
             await create_job(
                 session,
                 job_type="query",
-                payload=dict(
-                    query_job_payload(
-                        message_id=assistant_message.id,
-                        trace_context=trace_context,
-                    )
-                ),
+                owner_id=owner_id,
+                payload=payload,
             )
         await session.commit()
         await session.refresh(thread)
@@ -558,6 +685,24 @@ async def _submit_thread_turn(
             assistant_message,
             owner_id=owner_id,
         )
+
+    if admission_enabled and thread_id is None:
+        generated_title = await _generate_thread_title(request, content)
+        try:
+            async with session_factory() as session:
+                await session.execute(
+                    update(Thread)
+                    .where(Thread.id == turn_response.thread.id)
+                    .values(title=generated_title)
+                )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "Could not persist title for accepted Query",
+                extra={"thread_id": str(turn_response.thread.id)},
+            )
+        else:
+            turn_response.thread.title = generated_title
 
     if not durable_dispatch and job_queue is not None:
         await job_queue.enqueue_job(

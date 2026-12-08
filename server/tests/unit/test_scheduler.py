@@ -4,8 +4,11 @@ import asyncio
 from dataclasses import replace
 
 import httpx
+import pytest
 
+from app.application.query_pipeline.query_pipeline import QueryPipeline
 from app.core.config import RateLimitSettings
+from app.core.provider_workload import current_provider_workload
 from app.infrastructure.ai.scheduler import AIRequestScheduler
 
 
@@ -141,5 +144,164 @@ async def test_embedding_bucket_uses_configured_concurrency() -> None:
     assert second_started.is_set() is True
 
 
+async def test_reservations_contend_across_scheduler_instances_and_release() -> None:
+    class RedisState:
+        def __init__(self) -> None:
+            self.members: dict[str, set[str]] = {}
+
+        async def eval(self, script: str, _keys: int, key: str, *args: object) -> int:
+            members = self.members.setdefault(key, set())
+            if "local ttl = tonumber(ARGV[2])" in script:
+                _config_key, token, _ttl_ms, limit, *_workload_args = args
+                if len(members) >= int(str(limit)):
+                    return 0
+                members.add(str(token))
+                return 1
+            if "ZSCORE" in script:
+                _config_key, token, _ttl_ms, *_signature = args
+                if str(token) not in members:
+                    return 0
+                return 1
+            if "local removed = redis.call('ZREM'" in script:
+                token = args[1]
+                if str(token) in members:
+                    members.remove(str(token))
+                    return 1
+                return 0
+            if str(args[1]) in members:
+                members.remove(str(args[1]))
+                return 1
+            return 0
+
+    redis = RedisState()
+    settings = replace(
+        _settings(), embedding_requests_per_minute=0, embedding_reservation_limit=1
+    )
+    first_scheduler = AIRequestScheduler(redis=redis, settings=settings)  # type: ignore[arg-type]
+    second_scheduler = AIRequestScheduler(redis=redis, settings=settings)  # type: ignore[arg-type]
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def first_operation() -> str:
+        first_started.set()
+        await release_first.wait()
+        return "first"
+
+    async def second_operation() -> str:
+        second_started.set()
+        return "second"
+
+    first = asyncio.create_task(first_scheduler.run("embeddings", first_operation))
+    await first_started.wait()
+    second = asyncio.create_task(second_scheduler.run("embeddings", second_operation))
+    await asyncio.sleep(0)
+    assert not second_started.is_set()
+    release_first.set()
+    assert await asyncio.gather(first, second) == ["first", "second"]
+    assert second_started.is_set()
+    assert not redis.members["evidentrag:ai-reservation:embeddings"]
+
+
+async def test_query_pipeline_marks_provider_calls_as_query(monkeypatch) -> None:
+    observed: list[str] = []
+
+    async def run_query(self, _message_id, *, lease=None) -> None:
+        observed.append(current_provider_workload())
+
+    monkeypatch.setattr(QueryPipeline, "_run", run_query)
+    pipeline = object.__new__(QueryPipeline)
+
+    await pipeline.run("message-id")
+
+    assert observed == ["query"]
+    assert current_provider_workload() == "other"
+
+
+async def test_reservation_acquisition_failure_fails_closed() -> None:
+    class BrokenRedis:
+        async def eval(self, *_args: object) -> int:
+            raise ConnectionError("Redis unavailable")
+
+    settings = replace(
+        _settings(), embedding_requests_per_minute=0, embedding_reservation_limit=1
+    )
+    scheduler = AIRequestScheduler(redis=BrokenRedis(), settings=settings)  # type: ignore[arg-type]
+    called = False
+
+    async def operation() -> str:
+        nonlocal called
+        called = True
+        return "unexpected"
+
+    try:
+        await scheduler.run("embeddings", operation)
+    except ConnectionError:
+        pass
+    else:
+        raise AssertionError("reservation failures must fail closed")
+    assert not called
+
+
+async def test_reservation_renewal_failure_cancels_local_call() -> None:
+    class RedisState:
+        acquired = False
+
+        async def eval(self, script: str, *_args: object) -> int:
+            if "ZREMRANGEBYSCORE" in script:
+                self.acquired = True
+                return 1
+            if "ZSCORE" in script:
+                return 0
+            return 1
+
+    settings = replace(
+        _settings(),
+        embedding_requests_per_minute=0,
+        embedding_reservation_limit=1,
+        reservation_ttl_seconds=0.03,
+    )
+    scheduler = AIRequestScheduler(redis=RedisState(), settings=settings)  # type: ignore[arg-type]
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def operation() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("cancelled operation unexpectedly resumed")
+
+    task = asyncio.create_task(scheduler.run("embeddings", operation))
+    await started.wait()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("lost reservation must cancel the local operation")
+    assert cancelled.is_set()
+
+
 async def _return_ok() -> str:
     return "ok"
+
+
+async def test_reservation_wait_is_bounded_by_retry_window() -> None:
+    class ContendedRedis:
+        async def eval(self, *_args: object) -> int:
+            return 0
+
+    settings = replace(
+        _settings(),
+        retry_window_seconds=0.03,
+        embedding_requests_per_minute=0,
+        embedding_reservation_limit=1,
+        reservation_ttl_seconds=1,
+    )
+    scheduler = AIRequestScheduler(redis=ContendedRedis(), settings=settings)  # type: ignore[arg-type]
+
+    with pytest.raises(TimeoutError, match="Timed out waiting for AI reservation"):
+        await asyncio.wait_for(scheduler.run("embeddings", _return_ok), timeout=0.2)

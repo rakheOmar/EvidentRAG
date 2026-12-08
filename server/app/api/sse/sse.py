@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 
 TERMINAL_CHECK_INTERVAL_S = 5.0
+HEARTBEAT_INTERVAL_S = 15.0
 
 
 def sse_event(event: str, data: dict) -> str:
@@ -32,27 +33,31 @@ async def redis_pubsub_stream(
                 return
 
         listener = pubsub.listen().__aiter__()
-        deadline = asyncio.get_running_loop().time() + TERMINAL_CHECK_INTERVAL_S
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + TERMINAL_CHECK_INTERVAL_S
+        heartbeat_deadline = loop.time() + HEARTBEAT_INTERVAL_S
         while True:
             if pending is None:
                 pending = asyncio.create_task(anext(listener))
-            if (
-                reconcile_state is not None
-                and asyncio.get_running_loop().time() >= deadline
-            ):
+            if reconcile_state is not None and loop.time() >= deadline:
                 events, terminal = await reconcile_state()
                 for event in events:
                     yield event
                 if terminal:
                     break
-                deadline = asyncio.get_running_loop().time() + TERMINAL_CHECK_INTERVAL_S
-            timeout = (
-                max(0, deadline - asyncio.get_running_loop().time())
-                if reconcile_state is not None
-                else None
+                deadline = loop.time() + TERMINAL_CHECK_INTERVAL_S
+            now = loop.time()
+            next_deadline = min(
+                heartbeat_deadline,
+                deadline if reconcile_state is not None else heartbeat_deadline,
             )
+            timeout = max(0, next_deadline - now)
             ready, _ = await asyncio.wait({pending}, timeout=timeout)
             if not ready:
+                now = loop.time()
+                if now >= heartbeat_deadline:
+                    yield ": heartbeat\n\n"
+                    heartbeat_deadline = loop.time() + HEARTBEAT_INTERVAL_S
                 continue
             completed = pending
             pending = None

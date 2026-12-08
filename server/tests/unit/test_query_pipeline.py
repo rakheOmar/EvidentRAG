@@ -1649,6 +1649,42 @@ async def test_non_retryable_error_is_terminal_on_a_non_final_attempt() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["reply_to", "user_message"])
+async def test_early_validation_failure_marks_message_failed_and_publishes_error_done(
+    missing: str,
+) -> None:
+    """Validation before the answering phase must still reach a terminal state."""
+    from app.application.query_pipeline.errors import NonRetryablePipelineError
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    if missing == "reply_to":
+        assistant_message.reply_to_message_id = None
+    else:
+        assistant_message.reply_to_message_id = uuid.uuid4()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+    assert done_data["message_id"] == str(assistant_message.id)
+
+
+@pytest.mark.asyncio
 async def test_long_running_attempt_renews_its_lease(monkeypatch) -> None:
     from app.application.query_pipeline import query_pipeline as query_pipeline_module
     from app.application.query_pipeline.query_pipeline import QueryPipeline

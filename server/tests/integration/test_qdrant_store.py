@@ -13,6 +13,41 @@ from app.infrastructure.qdrant.client import EvidenceVectorRecord, QdrantStore
 
 
 @pytest.mark.integration
+async def test_document_point_verification_requires_named_dense_vector() -> None:
+    client = AsyncQdrantClient(":memory:")
+    store = QdrantStore(
+        QdrantSettings(
+            url="", evidence_collection=f"test_{uuid4().hex}", vector_dimensions=3
+        ),
+        client,
+    )
+    document_id = str(uuid4())
+    evidence_id = str(uuid4())
+    try:
+        await store.ensure_collection()
+        await store.upsert_evidence(
+            [
+                EvidenceVectorRecord(
+                    evidence_id=evidence_id,
+                    document_id=document_id,
+                    source_id=str(uuid4()),
+                    owner_id="test-owner",
+                    eligible=False,
+                    dense_vector=[1.0, 0.0, 0.0],
+                    sparse_text="evidence retrieval",
+                )
+            ]
+        )
+        assert await store.has_document_points(document_id, [evidence_id]) is True
+        await client.delete_vectors(
+            store.collection, points=[evidence_id], vectors=["dense"], wait=True
+        )
+        assert await store.has_document_points(document_id, [evidence_id]) is False
+    finally:
+        await client.close()
+
+
+@pytest.mark.integration
 async def test_eligible_evidence_is_retrievable_from_qdrant() -> None:
     url = os.getenv("TEST_QDRANT_URL")
     if not url:
