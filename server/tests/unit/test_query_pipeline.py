@@ -1802,6 +1802,68 @@ async def test_lease_renewal_uses_the_leases_own_duration(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_lease_heartbeat_starts_before_conversation_context_rewrite(
+    monkeypatch,
+) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.conversation_context import ConversationContext
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    renewal_count = 0
+
+    async def fake_renew(_session, *, lease, lease_seconds):
+        nonlocal renewal_count
+        renewal_count += 1
+        return True
+
+    monkeypatch.setattr(query_pipeline_module, "renew_job_lease", fake_renew)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    rewrite_started = asyncio.Event()
+    rewrite_release = asyncio.Event()
+
+    async def blocked_context(
+        session: Any, thread: Thread, user_message: Message
+    ) -> ConversationContext:
+        rewrite_started.set()
+        await rewrite_release.wait()
+        return {
+            "effective_query_text": user_message.content_text,
+            "context_prefix": None,
+            "conversation_history": None,
+        }
+
+    pipeline._conversation.build_context = blocked_context
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.03),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    run_task = asyncio.create_task(pipeline.run(assistant_message.id, lease=lease))
+    try:
+        await rewrite_started.wait()
+        await asyncio.sleep(0.03)
+        assert renewal_count >= 2  # initial ownership check plus background heartbeat
+    finally:
+        rewrite_release.set()
+    await run_task
+
+
+@pytest.mark.asyncio
 async def test_superseded_attempt_stops_before_writing(monkeypatch) -> None:
     from app.application.query_pipeline import query_pipeline as query_pipeline_module
     from app.application.query_pipeline.query_pipeline import QueryPipeline

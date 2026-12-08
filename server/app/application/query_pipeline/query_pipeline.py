@@ -225,13 +225,6 @@ class QueryPipeline:
                         f"Thread context not found for message: {message_id}"
                     )
 
-                context = await self._conversation.build_context(
-                    session, thread, user_message
-                )
-                effective_query_text = context["effective_query_text"]
-                context_prefix = context["context_prefix"]
-                conversation_history = context["conversation_history"]
-
                 if lease is not None and not await renew_job_lease(
                     session, lease=lease, lease_seconds=lease.lease_seconds
                 ):
@@ -240,14 +233,21 @@ class QueryPipeline:
                         f"job attempt {lease.attempt} no longer owns {lease.job_id}"
                     )
 
-                assistant_message.status = "running"
-                await session.commit()
-
                 heartbeat = (
                     asyncio.create_task(self._renew_lease(lease))
                     if lease is not None
                     else None
                 )
+                context = await self._conversation.build_context(
+                    session, thread, user_message
+                )
+                effective_query_text = context["effective_query_text"]
+                context_prefix = context["context_prefix"]
+                conversation_history = context["conversation_history"]
+
+                assistant_message.status = "running"
+                await session.commit()
+
                 route = "simple"
                 sub_queries: list[str] = []
                 if self._arag_router is not None:
