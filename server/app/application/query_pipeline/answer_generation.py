@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from time import perf_counter
 from typing import Protocol
 
 from sqlalchemy import select
@@ -17,6 +18,8 @@ from app.application.query_pipeline.presentation import build_live_evidence_dict
 from app.core.telemetry import record_degradation
 from app.infrastructure.db.models import Answer, Evidence, Segment
 from app.infrastructure.llm.context_manager import ContextManager
+
+STREAM_EVENT_INTERVAL_S = 0.1
 
 
 class EventPublisher(Protocol):
@@ -104,21 +107,38 @@ class AnswerGenerator:
 
         usage_messages = messages
         usage_completion = ""
+        last_stream_publish_at: float | None = None
+        last_stream_payload: dict[str, object] | None = None
+
+        async def publish_stream_snapshot(step: str, text: str, *, force: bool = False) -> None:
+            nonlocal last_stream_publish_at, last_stream_payload
+            now = perf_counter()
+            payload: dict[str, object] = {
+                "parts": [reasoning_part(step), text_part(text)]
+            }
+            if (
+                not force
+                and last_stream_publish_at is not None
+                and now - last_stream_publish_at < STREAM_EVENT_INTERVAL_S
+            ):
+                return
+            if force and payload == last_stream_payload:
+                return
+            await self._publish(
+                message.id, "content_parts", payload, throttle=False
+            )
+            last_stream_publish_at = now
+            last_stream_payload = payload
+
         async for chunk in self._llm_client.generate_stream(messages):
             usage_completion += chunk
             parser.feed(chunk)
-            accumulated = parser.get_accumulated_text()
-            await self._publish(
-                message.id,
-                "content_parts",
-                {
-                    "parts": [
-                        reasoning_part("Generating Answer..."),
-                        text_part(accumulated),
-                    ]
-                },
-                throttle=False,
+            await publish_stream_snapshot(
+                "Generating Answer...", parser.get_accumulated_text()
             )
+        await publish_stream_snapshot(
+            "Generating Answer...", parser.get_accumulated_text(), force=True
+        )
         if reasoning_trace is not None:
             reasoning_trace.append({"type": "step", "text": "Generating Answer..."})
 
@@ -130,6 +150,8 @@ class AnswerGenerator:
                 + "array of objects with exactly the keys text and evidence_ids."
             )
             retry_parser = JsonStreamParser()
+            last_stream_publish_at = None
+            last_stream_payload = None
             await self._publish(
                 message.id,
                 "content_parts",
@@ -145,17 +167,14 @@ class AnswerGenerator:
             async for chunk in self._llm_client.generate_stream(retry_messages):
                 usage_completion += chunk
                 retry_parser.feed(chunk)
-                await self._publish(
-                    message.id,
-                    "content_parts",
-                    {
-                        "parts": [
-                            reasoning_part("Formatting the answer..."),
-                            text_part(retry_parser.get_accumulated_text()),
-                        ]
-                    },
-                    throttle=False,
+                await publish_stream_snapshot(
+                    "Formatting the answer...", retry_parser.get_accumulated_text()
                 )
+            await publish_stream_snapshot(
+                "Formatting the answer...",
+                retry_parser.get_accumulated_text(),
+                force=True,
+            )
             parsed = retry_parser.parse_final()
             if not parsed:
                 raise AnswerGenerationError(

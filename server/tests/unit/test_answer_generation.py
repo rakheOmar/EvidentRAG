@@ -73,7 +73,8 @@ class _StreamingLLM:
 
     async def generate_stream(self, messages):
         self.calls.append(messages)
-        yield self.responses.pop(0)
+        for chunk in self.responses.pop(0).split("|"):
+            yield chunk
 
 
 def _evidence(
@@ -223,6 +224,25 @@ async def test_retries_unparseable_output_before_persisting() -> None:
         for data, _throttle in _content_events(publisher)
     )
     assert len(_added(session, Answer)) == 1
+
+
+@pytest.mark.asyncio
+async def test_coalesces_fast_chunks_but_publishes_final_snapshot(monkeypatch) -> None:
+    ticks = iter([0.0, 0.01, 0.02, 0.03])
+    monkeypatch.setattr(answer_module, "perf_counter", lambda: next(ticks))
+    publisher = _RecordingPublisher()
+    generator = AnswerGenerator(
+        llm_client=_StreamingLLM('[{"text":"A|n|swer","evidence_ids":[]}]'),
+        publish=publisher,
+    )
+
+    await generator.generate_and_persist(
+        _AnswerSession(), SimpleNamespace(id=uuid.uuid4()), "q", []
+    )
+
+    events = _content_events(publisher)
+    assert len(events) == 2
+    assert _parts(events[-1][0])[-1]["text"] == "Answer"
 
 
 @pytest.mark.asyncio
