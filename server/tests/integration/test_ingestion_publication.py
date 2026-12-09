@@ -18,6 +18,7 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.application.ingestion.pipeline as ingestion_pipeline
+from app.api.dependencies import get_owner_id
 from app.api.routes.documents import router
 from app.application.ingestion.pipeline import (
     DocumentAttemptActiveError,
@@ -574,8 +575,14 @@ async def publication_app(tmp_path, monkeypatch, request):
     app.state.qdrant_store = qdrant
     app.state.document_storage = storage
     app.state.settings = SimpleNamespace(
-        ingestion=SimpleNamespace(max_upload_bytes=10000),
+        ingestion=SimpleNamespace(max_upload_bytes=10000, retry_attempts=3),
     )
+    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    # Test-only identity override: uploads remain owner-scoped to a unique
+    # per-app owner without coupling these ingestion tests to auth internals.
+    test_owner_id = uuid4()
+    app.dependency_overrides[get_owner_id] = lambda: str(test_owner_id)
+    app.state.test_owner_id = test_owner_id
     pipeline = DocumentIngestionPipeline(
         session_factory=sessions,
         embedding_client=Embeddings(),
@@ -1111,6 +1118,55 @@ async def test_newest_successful_upload_is_current(
     assert old["is_current"] is False
     assert new["status"] == "ready"
     assert new["is_current"] is True
+
+
+@pytest.mark.asyncio
+async def test_failed_newer_upload_leaves_older_successful_version_retrievable(
+    publication_app, monkeypatch
+) -> None:
+    client, pipeline, _, release, _, _, _, _, _ = publication_app
+    release.set()
+    owner_id = client._transport.app.state.test_owner_id
+    client._transport.app.state.outbox_dispatch = SimpleNamespace(available=True)
+    older = await client.post(
+        "/api/v1/documents",
+        files={"file": ("older.pdf", b"%PDF-older", "application/pdf")},
+    )
+    assert older.status_code == 201, older.text
+    newer = await client.post(
+        "/api/v1/documents",
+        data={"source_key": older.json()["source_key"]},
+        files={"file": ("newer.pdf", b"%PDF-newer", "application/pdf")},
+    )
+    assert older.status_code == newer.status_code == 201
+
+    original_extract = ingestion_pipeline._extract_pdf
+    monkeypatch.setattr(
+        ingestion_pipeline,
+        "_extract_pdf",
+        lambda _path: (_ for _ in ()).throw(RuntimeError("simulated newer failure")),
+    )
+    with pytest.raises(RuntimeError, match="simulated newer failure"):
+        await pipeline.run(newer.json()["id"])
+
+    monkeypatch.setattr(ingestion_pipeline, "_extract_pdf", original_extract)
+    await pipeline.run(older.json()["id"])
+
+    old_document = (await client.get(f"/api/v1/documents/{older.json()['id']}")).json()
+    new_document = (await client.get(f"/api/v1/documents/{newer.json()['id']}")).json()
+    assert old_document["status"] == "ready"
+    assert old_document["is_current"] is True
+    assert new_document["status"] == "failed"
+    assert new_document["is_current"] is False
+
+    results = await client._transport.app.state.qdrant_store.hybrid_search(
+        owner_id=str(owner_id),
+        query_text="example passage retrieval",
+        dense_vector=[1.0, 0.0],
+    )
+    assert [point.payload["document_id"] for point in results if point.payload] == [
+        older.json()["id"]
+    ]
 
 
 @pytest.mark.asyncio
