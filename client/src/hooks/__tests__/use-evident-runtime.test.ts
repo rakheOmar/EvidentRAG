@@ -758,6 +758,46 @@ describe("useEvidentRuntime", () => {
 		expect(eventSource.close).not.toHaveBeenCalled();
 	});
 
+	it("paces a large received snapshot but commits the exact terminal answer", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Explain failures"));
+		});
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "r".repeat(700), type: "text" }],
+			});
+		});
+		expect(result.current.messages[1]?.contentParts).toEqual([
+			{ text: "Starting...", type: "reasoning" },
+		]);
+
+		act(() => {
+			eventSource.emit("done", {
+				content_parts: [{ text: "final exact answer", type: "text" }],
+				error: false,
+				evidence: [],
+				full_text: "final exact answer",
+				id: "answer-final",
+				message_id: "assistant-1",
+				reasoning_trace: [],
+				segments: [],
+				thread_id: "thread-1",
+			});
+		});
+
+		await waitFor(() => {
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "final exact answer", type: "text" },
+			]);
+			expect(result.current.messages[1]?.status).toBe("complete");
+		});
+	});
+
 	it("ignores stale thread load results after rapid thread switches", async () => {
 		let resolveFirstThread: (detail: ThreadDetail) => void = () => {};
 		fetchThreadMock.mockImplementation((threadId: string) => {

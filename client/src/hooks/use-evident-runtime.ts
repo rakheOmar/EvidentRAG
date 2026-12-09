@@ -20,6 +20,7 @@ import { toDisplayContentParts } from "@/lib/content-parts";
 import { asAppError } from "@/lib/errors";
 import { setMessageEvidence } from "@/lib/evidence-store";
 import { convertEvidentMessage } from "@/lib/message-utils";
+import { createPacedSnapshot, type PacedSnapshot } from "@/lib/paced-snapshot";
 import { setMessageSegments } from "@/lib/segments-store";
 import { createStreamBatcher, type StreamBatcher } from "@/lib/stream-batcher";
 import type {
@@ -143,6 +144,20 @@ function mergeHydratedAnswer(
 	};
 }
 
+function displayTextParts(
+	parts: ThreadAssistantMessagePart[],
+	displayedText: string,
+): ThreadAssistantMessagePart[] {
+	let offset = 0;
+	return parts.map((part) => {
+		if (part.type !== "text") return part;
+		const text = (part as { text: string }).text;
+		const displayed = displayedText.slice(offset, offset + text.length);
+		offset += text.length;
+		return { ...part, text: displayed };
+	});
+}
+
 interface HydratedRuntimeMessage {
 	hydrated: HydratedAnswer | null;
 	message: EvidentChatMessage;
@@ -238,6 +253,7 @@ interface RuntimeLifecycle {
 	streamBatcher: StreamBatcher<
 		(current: EvidentChatMessage[]) => EvidentChatMessage[]
 	> | null;
+	pacedSnapshot: PacedSnapshot | null;
 	loadToken: number;
 	mounted: boolean;
 	runPhase: RunPhase;
@@ -263,6 +279,7 @@ export function useEvidentRuntime() {
 		runToken: 0,
 		cancelledSubmissionTokens: new Set(),
 		streamBatcher: null,
+		pacedSnapshot: null,
 	});
 	const queryClient = useQueryClient();
 	const { notify } = useErrorFeedback();
@@ -278,6 +295,8 @@ export function useEvidentRuntime() {
 		lifecycleRef.current.eventSource = null;
 		lifecycleRef.current.streamBatcher?.cancel();
 		lifecycleRef.current.streamBatcher = null;
+		lifecycleRef.current.pacedSnapshot?.cancel();
+		lifecycleRef.current.pacedSnapshot = null;
 	}, []);
 
 	const cancelActiveRun = useCallback(() => {
@@ -602,6 +621,18 @@ export function useEvidentRuntime() {
 						entry.id === assistantMessageId ? updater(entry) : entry,
 					),
 				);
+			let latestContentParts: ThreadAssistantMessagePart[] = [];
+			lifecycleRef.current.pacedSnapshot = createPacedSnapshot((text) => {
+				updateAssistantMessage(
+					(entry) => ({
+						...entry,
+						contentParts: displayTextParts(latestContentParts, text),
+						generating: entry.generating || text.length > 0,
+						status: "running",
+					}),
+					"displayed_text",
+				);
+			});
 
 			eventSource.addEventListener(
 				"route_selected",
@@ -662,6 +693,13 @@ export function useEvidentRuntime() {
 						return;
 					}
 					const payload = JSON.parse(event.data) as ContentPartsEvent;
+					latestContentParts = payload.parts;
+					lifecycleRef.current.pacedSnapshot?.receive(
+						payload.parts
+							.filter((part) => part.type === "text")
+							.map((part) => (part as { text: string }).text)
+							.join(""),
+					);
 					const stepText = payload.parts
 						.filter((p) => p.type === "reasoning")
 						.map((p) => (p as { text?: string }).text ?? "")
@@ -675,7 +713,7 @@ export function useEvidentRuntime() {
 						const hasAnswerText = payload.parts.some((p) => p.type === "text");
 						return {
 							...entry,
-							contentParts: payload.parts,
+							contentParts: entry.contentParts,
 							generating: entry.generating || hasAnswerText,
 							reasoningTrace:
 								stepText && !exists
@@ -683,7 +721,7 @@ export function useEvidentRuntime() {
 									: trace,
 							status: "running",
 						};
-					}, "content_parts");
+					});
 				},
 			);
 
@@ -694,6 +732,7 @@ export function useEvidentRuntime() {
 				) {
 					return;
 				}
+				lifecycleRef.current.pacedSnapshot?.finish();
 				lifecycleRef.current.streamBatcher?.flush();
 				closeEventSource(eventSource);
 				lifecycleRef.current.activeMessageId = undefined;
@@ -804,6 +843,19 @@ export function useEvidentRuntime() {
 				updates.reduce((messages, update) => update(messages), current),
 			);
 		});
+		let latestContentParts: ThreadAssistantMessagePart[] = [];
+		lifecycleRef.current.pacedSnapshot = createPacedSnapshot((text) => {
+			const displayedParts = displayTextParts(latestContentParts, text);
+			lifecycleRef.current.streamBatcher?.push(
+				(current) =>
+					current.map((message) =>
+						message.id === runningMessage.id
+							? { ...message, contentParts: displayedParts }
+							: message,
+					),
+				"displayed_text",
+			);
+		});
 		eventSource.addEventListener(
 			"content_parts",
 			(event: MessageEvent<string>) => {
@@ -814,14 +866,12 @@ export function useEvidentRuntime() {
 					return;
 				}
 				const payload = JSON.parse(event.data) as ContentPartsEvent;
-				lifecycleRef.current.streamBatcher?.push(
-					(current) =>
-						current.map((message) =>
-							message.id === runningMessage.id
-								? { ...message, contentParts: payload.parts }
-								: message,
-						),
-					"content_parts",
+				latestContentParts = payload.parts;
+				lifecycleRef.current.pacedSnapshot?.receive(
+					payload.parts
+						.filter((part) => part.type === "text")
+						.map((part) => (part as { text: string }).text)
+						.join(""),
 				);
 			},
 		);
@@ -829,6 +879,7 @@ export function useEvidentRuntime() {
 			if (!isRunCurrent(runToken)) {
 				return;
 			}
+			lifecycleRef.current.pacedSnapshot?.finish();
 			lifecycleRef.current.streamBatcher?.flush();
 			closeEventSource(eventSource);
 			lifecycleRef.current.activeMessageId = undefined;
