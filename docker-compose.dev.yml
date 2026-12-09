@@ -120,7 +120,40 @@ services:
     env_file:
       - path: .env.docker
         required: false
-    environment: *app_environment
+    environment:
+      <<: *app_environment
+      WORKER_WORKLOAD: query
+      QUERY_WORKER_PREFETCH_COUNT: ${QUERY_WORKER_PREFETCH_COUNT:-4}
+      INGESTION_WORKER_PREFETCH_COUNT: ${INGESTION_WORKER_PREFETCH_COUNT:-1}
+    volumes:
+      - ./server/app:/app/app
+      - ./corpus:/app/corpus:ro
+      - document_storage:/app/data/documents
+    depends_on:
+      ready:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  worker-ingestion:
+    build:
+      context: ./server
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - --target-type
+      - command
+      - python -m app.worker
+    env_file:
+      - path: .env.docker
+        required: false
+    environment:
+      <<: *app_environment
+      WORKER_WORKLOAD: ingestion
+      QUERY_WORKER_PREFETCH_COUNT: ${QUERY_WORKER_PREFETCH_COUNT:-4}
+      INGESTION_WORKER_PREFETCH_COUNT: ${INGESTION_WORKER_PREFETCH_COUNT:-1}
     volumes:
       - ./server/app:/app/app
       - ./corpus:/app/corpus:ro

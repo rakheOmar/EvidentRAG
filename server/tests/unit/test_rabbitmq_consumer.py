@@ -283,7 +283,7 @@ def test_consumer_factory_binds_distinct_durable_queues_with_manual_ack(
         def __init__(self, url: str) -> None:
             assert url == "amqp://broker"
 
-        def subscriber(self, queue, *, exchange, ack_policy):
+        def subscriber(self, queue, *, exchange, ack_policy, channel):
             def register(handler):
                 registrations.append((queue, ack_policy, handler))
 

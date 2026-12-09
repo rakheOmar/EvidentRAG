@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -60,6 +61,35 @@ settings: Settings | None = None
 logger = logging.getLogger(__name__)
 
 
+def _worker_workload() -> str:
+    workload = os.environ.get("WORKER_WORKLOAD", "all")
+    if workload not in {"all", "query", "ingestion"}:
+        raise ValueError(f"Unsupported WORKER_WORKLOAD: {workload}")
+    return workload
+
+
+def _owns_scheduled_maintenance() -> bool:
+    return _worker_workload() != "ingestion"
+
+
+def _worker_prefetch_count(workload: str) -> int:
+    if workload not in {"query", "ingestion"}:
+        raise ValueError(f"Unsupported prefetch workload: {workload}")
+    variable = (
+        "INGESTION_WORKER_PREFETCH_COUNT"
+        if workload == "ingestion"
+        else "QUERY_WORKER_PREFETCH_COUNT"
+    )
+    default = "1" if workload == "ingestion" else "4"
+    try:
+        count = int(os.environ.get(variable, default))
+    except ValueError as exc:
+        raise ValueError(f"{variable} must be an integer") from exc
+    if not 1 <= count <= 256:
+        raise ValueError(f"{variable} must be between 1 and 256")
+    return count
+
+
 def _resolve_settings(ctx: Mapping[str, Any] | None = None) -> Settings:
     if settings is not None:
         return settings
@@ -69,6 +99,7 @@ def _resolve_settings(ctx: Mapping[str, Any] | None = None) -> Settings:
 
 
 async def startup(ctx: dict) -> None:
+    workload = _worker_workload()
     resolved_settings = _resolve_settings(ctx)
     configure_logging(resolved_settings)
     telemetry = None
@@ -86,14 +117,13 @@ async def startup(ctx: dict) -> None:
             telemetry = configure_telemetry(None, resolved_settings)
             ctx["telemetry"] = telemetry
             runtime = await create_runtime(resolved_settings, telemetry)
-            arag_router = AragRouter(llm_client=runtime.llm_client)
-
-            await load_model_catalog(runtime.llm_client, wide_event)
+            if workload != "ingestion":
+                ctx["arag_router"] = AragRouter(llm_client=runtime.llm_client)
+                await load_model_catalog(runtime.llm_client, wide_event)
             await runtime.qdrant_store.ensure_collection()
 
             ctx["runtime"] = runtime
             ctx["settings"] = resolved_settings
-            ctx["arag_router"] = arag_router
             ctx["document_storage"] = LocalDocumentStorage(
                 resolved_settings.ingestion.storage_path
             )
@@ -105,6 +135,9 @@ async def startup(ctx: dict) -> None:
                     dead_letter_exchange=(
                         resolved_settings.messaging.dead_letter_exchange
                     ),
+                    workload=workload,
+                    query_prefetch_count=_worker_prefetch_count("query"),
+                    ingestion_prefetch_count=_worker_prefetch_count("ingestion"),
                 ),
                 RabbitMQConsumerHandlers.from_worker_context(ctx),
             )
@@ -467,14 +500,18 @@ async def run_worker_runtime() -> None:
     try:
         await startup(ctx)
         started = True
-        scheduler = asyncio.create_task(run_scheduled_maintenance(ctx))
+        if _owns_scheduled_maintenance():
+            scheduler = asyncio.create_task(run_scheduled_maintenance(ctx))
         stop_waiter = asyncio.create_task(stop_event.wait())
-        done, _ = await asyncio.wait(
-            {scheduler, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if scheduler in done:
-            await scheduler
-            raise RuntimeError("scheduled maintenance exited unexpectedly")
+        if scheduler is None:
+            await stop_waiter
+        else:
+            done, _ = await asyncio.wait(
+                {scheduler, stop_waiter}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if scheduler in done:
+                await scheduler
+                raise RuntimeError("scheduled maintenance exited unexpectedly")
     except BaseException as exc:  # noqa: BLE001 - shutdown must run on cancellation too
         primary_error = exc
         primary_traceback = exc.__traceback__

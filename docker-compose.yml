@@ -101,9 +101,12 @@ services:
     env_file:
       - path: .env.docker
         required: false
-    environment:
+    environment: &worker_environment
       APP_ENV: production
       OTEL_SERVICE_NAME: evidentrag-worker
+      WORKER_WORKLOAD: query
+      QUERY_WORKER_PREFETCH_COUNT: ${QUERY_WORKER_PREFETCH_COUNT:-4}
+      INGESTION_WORKER_PREFETCH_COUNT: ${INGESTION_WORKER_PREFETCH_COUNT:-1}
       POSTGRES_HOST: postgres
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in the deployment environment}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
@@ -112,6 +115,30 @@ services:
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: ${RABBITMQ_URL:?Set RABBITMQ_URL with URL-encoded credentials and the deployment broker hostname}
       DOCUMENT_STORAGE_PATH: /app/data/documents
+    volumes:
+      - ./corpus:/app/corpus:ro
+      - document_storage:/app/data/documents
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  worker-ingestion:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    command: uv run python -m app.worker
+    env_file:
+      - path: .env.docker
+        required: false
+    environment:
+      <<: *worker_environment
+      WORKER_WORKLOAD: ingestion
     volumes:
       - ./corpus:/app/corpus:ro
       - document_storage:/app/data/documents

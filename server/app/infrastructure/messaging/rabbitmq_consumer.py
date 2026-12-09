@@ -7,7 +7,13 @@ from typing import Any, cast
 from uuid import UUID, uuid5
 
 from faststream import AckPolicy
-from faststream.rabbit import RabbitBroker, RabbitExchange, RabbitMessage, RabbitQueue
+from faststream.rabbit import (
+    Channel,
+    RabbitBroker,
+    RabbitExchange,
+    RabbitMessage,
+    RabbitQueue,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.application.query_pipeline.presentation import build_done_sse_event
@@ -39,6 +45,12 @@ Worker = Callable[..., Awaitable[None]]
 
 @dataclass(frozen=True)
 class RabbitMQConsumerSettings:
+    """Consumer settings; prefetch limits unacknowledged deliveries per subscriber.
+
+    It bounds broker-side outstanding deliveries, not provider-call concurrency or
+    total capacity across worker replicas.
+    """
+
     url: str
     exchange: str
     dead_letter_exchange: str
@@ -48,6 +60,21 @@ class RabbitMQConsumerSettings:
     ingestion_routing_key: str = JOB_DELIVERY_CONTRACTS["ingestion"].event_type
     query_dead_letter_routing_key: str = "query.failed"
     ingestion_dead_letter_routing_key: str = "ingestion.failed"
+    workload: str = "all"
+    query_prefetch_count: int = 4
+    ingestion_prefetch_count: int = 1
+
+    def __post_init__(self) -> None:
+        if self.workload not in {"all", "query", "ingestion"}:
+            raise ValueError(f"Unsupported worker workload: {self.workload}")
+        for role, count in (
+            ("query", self.query_prefetch_count),
+            ("ingestion", self.ingestion_prefetch_count),
+        ):
+            if not 1 <= count <= 256:
+                raise ValueError(
+                    f"RabbitMQ {role}_prefetch_count must be between 1 and 256"
+                )
 
 
 class RabbitMQConsumerHandlers:
@@ -392,10 +419,20 @@ def create_rabbitmq_consumers(
         routing_key=settings.ingestion_routing_key,
     )
 
-    broker.subscriber(query_queue, exchange=exchange, ack_policy=AckPolicy.MANUAL)(
-        handlers.handle_query
-    )
-    broker.subscriber(ingestion_queue, exchange=exchange, ack_policy=AckPolicy.MANUAL)(
-        handlers.handle_ingestion
-    )
+    if settings.workload not in {"all", "query", "ingestion"}:
+        raise ValueError(f"Unsupported worker workload: {settings.workload}")
+    if settings.workload in {"all", "query"}:
+        broker.subscriber(
+            query_queue,
+            exchange=exchange,
+            ack_policy=AckPolicy.MANUAL,
+            channel=Channel(prefetch_count=settings.query_prefetch_count),
+        )(handlers.handle_query)
+    if settings.workload in {"all", "ingestion"}:
+        broker.subscriber(
+            ingestion_queue,
+            exchange=exchange,
+            ack_policy=AckPolicy.MANUAL,
+            channel=Channel(prefetch_count=settings.ingestion_prefetch_count),
+        )(handlers.handle_ingestion)
     return broker
