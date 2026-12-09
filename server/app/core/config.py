@@ -133,6 +133,9 @@ class MessagingSettings:
     query_admission_enabled: bool = False
     query_global_limit: int | None = None
     query_per_owner_limit: int | None = None
+    ingestion_admission_enabled: bool = False
+    ingestion_global_limit: int | None = None
+    ingestion_per_owner_limit: int | None = None
 
     def __post_init__(self) -> None:
         if self.query_admission_enabled and (
@@ -143,6 +146,15 @@ class MessagingSettings:
         ):
             raise ValueError(
                 "enabled Query admission requires positive global and per-owner limits"
+            )
+        if self.ingestion_admission_enabled and (
+            self.ingestion_global_limit is None
+            or self.ingestion_global_limit <= 0
+            or self.ingestion_per_owner_limit is None
+            or self.ingestion_per_owner_limit <= 0
+        ):
+            raise ValueError(
+                "enabled ingestion admission requires positive global and per-owner limits"
             )
 
 
@@ -375,6 +387,17 @@ def get_settings() -> Settings:
             query_per_owner_limit=(
                 int(os.environ["QUERY_PER_OWNER_LIMIT"])
                 if os.getenv("QUERY_PER_OWNER_LIMIT") is not None
+                else None
+            ),
+            ingestion_admission_enabled=_get_bool("INGESTION_ADMISSION_ENABLED", False),
+            ingestion_global_limit=(
+                int(os.environ["INGESTION_GLOBAL_LIMIT"])
+                if os.getenv("INGESTION_GLOBAL_LIMIT") is not None
+                else None
+            ),
+            ingestion_per_owner_limit=(
+                int(os.environ["INGESTION_PER_OWNER_LIMIT"])
+                if os.getenv("INGESTION_PER_OWNER_LIMIT") is not None
                 else None
             ),
         ),

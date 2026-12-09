@@ -9,6 +9,7 @@ import httpx
 import pytest
 from sqlalchemy import select, text
 
+from app.api.dependencies import get_owner_id
 from app.infrastructure.db.models import Document, JobRecord, OutboxEvent, Source
 from app.infrastructure.storage.local import LocalDocumentStorage
 
@@ -45,6 +46,10 @@ def _configure_document_dependencies(
     return storage, qdrant_store
 
 
+def _override_owner(client, monkeypatch, owner_id: str) -> None:
+    monkeypatch.setitem(client.app.dependency_overrides, get_owner_id, lambda: owner_id)
+
+
 def _upload(client) -> dict[str, object]:
     response = client.post(
         "/api/v1/documents",
@@ -67,6 +72,14 @@ def _set_document_status(client, document_id: str, status: str) -> None:
             await session.commit()
 
     client.portal.call(_persist)
+
+
+def _count_jobs(client) -> int:
+    async def _count() -> int:
+        async with client.app.state.session_factory() as session:
+            return len(list(await session.scalars(select(JobRecord))))
+
+    return client.portal.call(_count)
 
 
 def test_document_upload_validates_pdf_inputs(client) -> None:
@@ -168,6 +181,143 @@ def test_document_upload_commits_job_and_outbox(client) -> None:
             assert event is not None
 
     client.portal.call(_assert_durable_intent)
+
+
+def test_ingestion_admission_rejects_upload_before_side_effects(
+    client, monkeypatch
+) -> None:
+    owner_id = "admission-owner"
+    _override_owner(client, monkeypatch, owner_id)
+    storage, _ = _configure_document_dependencies(client)
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        messaging=replace(
+            client.app.state.settings.messaging,
+            ingestion_admission_enabled=True,
+            ingestion_global_limit=1,
+            ingestion_per_owner_limit=1,
+        ),
+    )
+    _upload(client)
+    before_writes = dict(storage.writes)
+
+    rejected = client.post(
+        "/api/v1/documents",
+        files={"file": ("second.pdf", b"%PDF-1.7\nsecond", "application/pdf")},
+    )
+
+    assert rejected.status_code == 429
+    assert storage.writes == before_writes
+
+    async def _assert_one_document_and_job() -> None:
+        async with client.app.state.session_factory() as session:
+            assert len(list(await session.scalars(select(Document)))) == 1
+            jobs = list(await session.scalars(select(JobRecord)))
+            assert len(jobs) == 1
+            assert jobs[0].owner_id == owner_id
+
+    client.portal.call(_assert_one_document_and_job)
+
+
+def test_ingestion_admission_counts_queued_jobs_against_retry(
+    client, monkeypatch
+) -> None:
+    _override_owner(client, monkeypatch, "retry-admission-owner")
+    _configure_document_dependencies(client)
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        messaging=replace(
+            client.app.state.settings.messaging,
+            ingestion_admission_enabled=True,
+            ingestion_global_limit=1,
+            ingestion_per_owner_limit=1,
+        ),
+    )
+    document_id = str(_upload(client)["document_id"])
+
+    async def _make_retryable_and_capture_jobs() -> int:
+        async with client.app.state.session_factory() as session:
+            document = await session.get(Document, UUID(document_id))
+            assert document is not None
+            document.status = "failed"
+            jobs = list(await session.scalars(select(JobRecord)))
+            assert len(jobs) == 1
+            jobs[0].status = "failed"
+            await session.commit()
+            return len(jobs)
+
+    assert client.portal.call(_make_retryable_and_capture_jobs) == 1
+    _upload(client)
+    before_jobs = _count_jobs(client)
+
+    rejected = client.post(f"/api/v1/documents/{document_id}/retries")
+
+    assert rejected.status_code == 429
+    assert _count_jobs(client) == before_jobs
+
+
+def test_concurrent_independent_uploads_respect_global_admission_cap(
+    client, monkeypatch
+) -> None:
+    owner_id = "concurrent-admission-owner"
+    _override_owner(client, monkeypatch, owner_id)
+    _configure_document_dependencies(client)
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        messaging=replace(
+            client.app.state.settings.messaging,
+            ingestion_admission_enabled=True,
+            ingestion_global_limit=1,
+            ingestion_per_owner_limit=1,
+        ),
+    )
+
+    async def _submit_independently() -> list[int]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as api:
+            responses = await asyncio.gather(
+                api.post(
+                    "/api/v1/documents",
+                    files={
+                        "file": ("first.pdf", b"%PDF-1.7\nfirst", "application/pdf")
+                    },
+                ),
+                api.post(
+                    "/api/v1/documents",
+                    files={
+                        "file": ("second.pdf", b"%PDF-1.7\nsecond", "application/pdf")
+                    },
+                ),
+            )
+            accepted = [
+                response for response in responses if response.status_code == 201
+            ]
+            rejected = [
+                response for response in responses if response.status_code == 429
+            ]
+            assert len(accepted) == 1
+            assert len(rejected) == 1
+            document_id = UUID(accepted[0].json()["document_id"])
+
+            async with client.app.state.session_factory() as session:
+                document = await session.get(Document, document_id)
+                jobs = list(await session.scalars(select(JobRecord)))
+                assert document is not None
+                assert document.status == "queued"
+                assert len(jobs) == 1
+                assert jobs[0].owner_id == owner_id
+                document.status = "failed"
+                await session.commit()
+            retry = await api.post(f"/api/v1/documents/{document_id}/retries")
+        assert retry.status_code == 429
+        async with client.app.state.session_factory() as session:
+            jobs = list(await session.scalars(select(JobRecord)))
+            assert len(jobs) == 1
+            assert jobs[0].owner_id == owner_id
+        return sorted(response.status_code for response in responses)
+
+    assert client.portal.call(_submit_independently) == [201, 429]
 
 
 def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:

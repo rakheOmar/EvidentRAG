@@ -19,6 +19,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.dependencies import (
@@ -30,14 +31,59 @@ from app.api.dependencies import (
 )
 from app.api.schemas.documents import DocumentListResponse, DocumentResponse
 from app.application.documents.lifecycle import document_is_retryable
+from app.core.config import Settings
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
 from app.infrastructure.db.job_lifecycle import create_job
-from app.infrastructure.db.models import Document, Source
+from app.infrastructure.db.models import Document, JobRecord, Source
 from app.infrastructure.db.scopes import owned_documents_stmt
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 _UPLOAD_READ_SIZE = 1024 * 1024
+_INGESTION_ADMISSION_LOCK = 734921047
+
+
+async def _check_ingestion_admission(
+    session: AsyncSession, settings: Settings, owner_id: str
+) -> None:
+    messaging = settings.messaging
+    if not messaging.ingestion_admission_enabled:
+        return
+    # One transaction-scoped lock serializes counts and job creation across API replicas.
+    await session.execute(select(func.pg_advisory_xact_lock(_INGESTION_ADMISSION_LOCK)))
+    assert messaging.ingestion_global_limit is not None
+    assert messaging.ingestion_per_owner_limit is not None
+    outstanding = JobRecord.status.in_(("queued", "running"))
+    global_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(JobRecord.job_type == "ingestion", outstanding)
+    )
+    owner_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(
+            JobRecord.job_type == "ingestion",
+            outstanding,
+            JobRecord.owner_id == owner_id,
+        )
+    )
+    unattributed_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(
+            JobRecord.job_type == "ingestion", outstanding, JobRecord.owner_id.is_(None)
+        )
+    )
+    if (
+        (global_count or 0) >= messaging.ingestion_global_limit
+        or (owner_count or 0) >= messaging.ingestion_per_owner_limit
+        or (unattributed_count or 0) > 0
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"message": "Document processing capacity is full"},
+        )
 
 
 async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
@@ -187,7 +233,8 @@ async def upload_document(
                     },
                 )
                 return _response(existing)
-        else:
+        if source is None:
+            await _check_ingestion_admission(session, settings, owner_id)
             source = Source(
                 owner_id=owner_id,
                 source_key=str(uuid4()),
@@ -195,6 +242,8 @@ async def upload_document(
             )
             session.add(source)
             await session.flush()
+        else:
+            await _check_ingestion_admission(session, settings, owner_id)
         version_number = (
             await session.scalar(
                 select(func.coalesce(func.max(Document.version_number), 0) + 1).where(
@@ -360,6 +409,7 @@ async def create_document_retry(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Document cannot be retried in its current state",
             )
+        await _check_ingestion_admission(session, settings, owner_id)
         document.status = "queued"
         document.error_message = None
         document.lease_token = None

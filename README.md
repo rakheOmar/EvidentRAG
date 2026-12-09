@@ -181,6 +181,13 @@ respectively and are configurable; these defaults are not capacity guarantees.
 The API owns outbox dispatch. Scale or roll these roles only with a deployment-
 specific plan and verified broker, database, storage, and recovery behavior.
 
+Ingestion backlog admission is opt-in. Set `INGESTION_ADMISSION_ENABLED=true`
+and configure positive `INGESTION_GLOBAL_LIMIT` and `INGESTION_PER_OWNER_LIMIT`
+values based on measured capacity. Queued and running jobs, including retries,
+count against these limits; full capacity returns HTTP 429 before upload storage
+or retry state changes. Outstanding ingestion jobs without an owner block new
+admission until investigated. These limits do not bound provider concurrency.
+
 ## Model configuration
 
 `.env.example` lists the configuration defaults. Compose uses `.env.docker` for
