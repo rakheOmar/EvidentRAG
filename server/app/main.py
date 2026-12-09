@@ -7,8 +7,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api.errors import (
     http_exception_handler,
@@ -16,6 +18,7 @@ from app.api.errors import (
     validation_exception_handler,
 )
 from app.api.middleware.access_logging import RequestObservabilityMiddleware
+from app.api.routes.auth import router as auth_router
 from app.api.routes.documents import router as documents_router
 from app.api.routes.health import router as health_router
 from app.api.routes.models import router as models_router
@@ -262,6 +265,29 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             _clear_lifespan_state(app)
 
 
+class ConfiguredCORSMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.origins: tuple[str, ...] | None = None
+        self.cors: CORSMiddleware | None = None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        origins = scope["app"].state.settings.auth.allowed_origins
+        if self.cors is None or self.origins != origins:
+            self.origins = origins
+            self.cors = CORSMiddleware(
+                self.app,
+                allow_origins=list(origins),
+                allow_credentials=True,
+                allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                allow_headers=["Content-Type", "X-Request-ID"],
+            )
+        await self.cors(scope, receive, send)
+
+
 def create_app(app_settings: Settings | None = None) -> FastAPI:
     title = app_settings.app.app_name if app_settings is not None else "EvidentRAG"
 
@@ -279,8 +305,10 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         RequestValidationError, validation_exception_handler
     )
     application.add_exception_handler(Exception, unhandled_exception_handler)
+    application.add_middleware(ConfiguredCORSMiddleware)
     application.add_middleware(RequestObservabilityMiddleware)
     application.include_router(health_router)
+    application.include_router(auth_router)
     application.include_router(documents_router)
     application.include_router(models_router)
     application.include_router(sentence_traces_router)

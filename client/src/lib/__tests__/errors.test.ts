@@ -43,6 +43,10 @@ describe("error presentation", () => {
 			requestId: "req-1",
 			status: 422,
 		});
+		expect(fetcher).toHaveBeenCalledWith(
+			"/api/v1/threads",
+			expect.objectContaining({ credentials: "same-origin" }),
+		);
 		vi.unstubAllGlobals();
 	});
 });

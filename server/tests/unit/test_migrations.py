@@ -80,7 +80,7 @@ def test_alembic_env_targets_base_metadata_with_linear_head() -> None:
     server_root = Path(__file__).resolve().parents[2]
     cfg = Config(str(server_root / "alembic.ini"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["20261208_11"]
+    assert script.get_heads() == ["20261209_12"]
 
     with EnvironmentContext(
         cfg,

@@ -19,6 +19,7 @@ dependencies = [
     "opentelemetry-instrumentation-redis>=0.65b0",
     "opentelemetry-instrumentation-sqlalchemy>=0.65b0",
     "opentelemetry-sdk>=1.44.0",
+    "pwdlib[argon2]>=0.3.0",
     "python-dotenv>=1.2.2",
     "python-multipart>=0.0.32",
     "qdrant-client>=1.18.0",

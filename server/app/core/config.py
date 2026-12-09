@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -104,6 +106,25 @@ class RedisSettings:
     url: str
 
 
+_DEVELOPMENT_AUTH_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:13000",
+    "http://127.0.0.1:13000",
+)
+
+
+@dataclass(frozen=True)
+class AuthSettings:
+    session_secret: str
+    cookie_secure: bool
+    session_ttl_seconds: int = 60 * 60 * 24 * 7
+    signup_enabled: bool = False
+    allowed_origins: tuple[str, ...] = _DEVELOPMENT_AUTH_ORIGINS
+    login_attempt_limit: int = 8
+    login_window_seconds: int = 900
+
+
 @dataclass(frozen=True)
 class MessagingSettings:
     rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
@@ -193,6 +214,12 @@ class Settings:
     db: DatabaseSettings
     qdrant: QdrantSettings
     redis: RedisSettings
+    auth: AuthSettings = field(
+        default_factory=lambda: AuthSettings(
+            session_secret=secrets.token_urlsafe(32),
+            cookie_secure=False,
+        )
+    )
     messaging: MessagingSettings = field(default_factory=MessagingSettings)
     ingestion: IngestionSettings = field(
         default_factory=lambda: IngestionSettings(
@@ -219,10 +246,55 @@ class Settings:
 
 def get_settings() -> Settings:
     load_env()
+    environment = os.getenv("APP_ENV", "development")
+    session_secret = os.getenv("AUTH_SESSION_SECRET")
+    if environment.lower() in {"production", "prod"} and (
+        session_secret is None or len(session_secret) < 32
+    ):
+        raise ValueError(
+            "AUTH_SESSION_SECRET must be set to at least 32 characters in production"
+        )
+    cookie_secure = _get_bool(
+        "AUTH_COOKIE_SECURE", environment.lower() in {"production", "prod"}
+    )
+    if environment.lower() in {"production", "prod"} and not cookie_secure:
+        raise ValueError("AUTH_COOKIE_SECURE must be true in production")
+    allowed_origins = tuple(
+        origin.strip().rstrip("/")
+        for origin in os.getenv("AUTH_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    )
+    if not allowed_origins and environment.lower() not in {"production", "prod"}:
+        allowed_origins = _DEVELOPMENT_AUTH_ORIGINS
+    if not allowed_origins:
+        raise ValueError("AUTH_ALLOWED_ORIGINS must be configured in production")
+    if any("*" in origin for origin in allowed_origins):
+        raise ValueError(
+            "AUTH_ALLOWED_ORIGINS must contain exact origins, not wildcards"
+        )
+    for origin in allowed_origins:
+        parsed_origin = urlsplit(origin)
+        if (
+            parsed_origin.scheme not in {"http", "https"}
+            or not parsed_origin.netloc
+            or parsed_origin.path
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            raise ValueError(
+                "AUTH_ALLOWED_ORIGINS entries must be exact HTTP(S) origins"
+            )
+    login_attempt_limit = int(os.getenv("AUTH_LOGIN_ATTEMPT_LIMIT", "8"))
+    login_window_seconds = int(os.getenv("AUTH_LOGIN_WINDOW_SECONDS", "900"))
+    if login_attempt_limit <= 0 or login_window_seconds <= 0:
+        raise ValueError("Authentication rate-limit settings must be positive")
+    session_ttl_seconds = int(os.getenv("AUTH_SESSION_TTL_SECONDS", "604800"))
+    if session_ttl_seconds <= 0:
+        raise ValueError("AUTH_SESSION_TTL_SECONDS must be positive")
     return Settings(
         app=AppSettings(
             app_name=os.getenv("APP_NAME", "Server Scaffold"),
-            environment=os.getenv("APP_ENV", "development"),
+            environment=environment,
             client_dist_path=os.getenv("CLIENT_DIST_PATH", "../client/dist"),
         ),
         log=LogSettings(
@@ -277,6 +349,15 @@ def get_settings() -> Settings:
         ),
         redis=RedisSettings(
             url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        ),
+        auth=AuthSettings(
+            session_secret=session_secret or secrets.token_urlsafe(32),
+            cookie_secure=cookie_secure,
+            session_ttl_seconds=session_ttl_seconds,
+            signup_enabled=_get_bool("AUTH_SIGNUP_ENABLED", False),
+            allowed_origins=allowed_origins,
+            login_attempt_limit=login_attempt_limit,
+            login_window_seconds=login_window_seconds,
         ),
         messaging=MessagingSettings(
             rabbitmq_url=os.getenv("RABBITMQ_URL", _MESSAGING_DEFAULTS.rabbitmq_url),

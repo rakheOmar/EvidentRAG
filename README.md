@@ -106,6 +106,30 @@ PostgreSQL, Qdrant and Redis. The readiness container exits after its checks
 finish. Source changes reload automatically; dependency changes require a rebuild.
 Reloading the worker may interrupt an active job.
 
+Local accounts are created at `/api/v1/auth/register` and sign in at
+`/api/v1/auth/login`; the API sets an HTTP-only session cookie used by API calls,
+document assets, and SSE streams. Passwords are Argon2-hashed, and each account
+gets a separate data owner. Registration is closed by default; an operator may
+temporarily enable it with `AUTH_SIGNUP_ENABLED=true` to create accounts, then
+disable it again. Login and signup are rate-limited per client IP and
+username/IP using Redis; Redis errors fail closed. The client IP is taken from
+the direct connection, not `X-Forwarded-For`. If deployed behind a proxy, only
+configure trusted-proxy handling at the edge/application boundary; do not accept
+client-supplied forwarding headers as identity.
+
+For deployment, set `AUTH_SESSION_SECRET` to a unique random value of at least
+32 characters, `AUTH_COOKIE_SECURE=true`, and `AUTH_ALLOWED_ORIGINS` to a
+comma-separated list of exact browser origins (scheme/host/port, no path or
+wildcards), e.g. `https://rag.example.com`. CORS allows credentials only for
+these origins. Browser clients must send requests with credentials enabled;
+login/signup/logout and every unsafe cookie-authenticated request must include
+an `Origin` exactly matching this allowlist. SameSite cookies are defense in
+depth, not a replacement for Origin validation. A development secret is
+generated at process startup and sessions are invalidated when the server
+restarts. Existing data with legacy `demo-owner` attribution is not reassigned
+automatically: it remains inaccessible until an administrator performs a
+deliberate ownership assignment.
+
 ```powershell
 # Inspect services and logs
 docker compose --env-file .env.docker -f docker-compose.dev.yml ps -a

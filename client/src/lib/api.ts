@@ -22,6 +22,40 @@ const queryKeys = {
 	threads: ["threads"] as const,
 };
 
+export interface AuthenticatedUser {
+	username: string;
+}
+
+export function fetchCurrentUser(): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/me", { method: "GET" });
+}
+
+export function login(
+	username: string,
+	password: string,
+): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/login", {
+		body: JSON.stringify({ username, password }),
+		headers: { "Content-Type": "application/json" },
+		method: "POST",
+	});
+}
+
+export function register(
+	username: string,
+	password: string,
+): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/register", {
+		body: JSON.stringify({ username, password }),
+		headers: { "Content-Type": "application/json" },
+		method: "POST",
+	});
+}
+
+export function logout(): Promise<void> {
+	return requestEmpty("/api/v1/auth/logout", { method: "POST" });
+}
+
 export function uploadDocument(
 	file: File,
 	sourceKey?: string,
