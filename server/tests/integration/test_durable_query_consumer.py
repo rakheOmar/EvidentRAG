@@ -586,6 +586,8 @@ async def test_live_api_query_completes_through_durable_pipeline(
     app.state.redis = redis
     app.state.llm_client = llm_client
     app.state.outbox_dispatch = SimpleNamespace(available=True)
+    owner_id = str(uuid4())
+    app.dependency_overrides[get_owner_id] = lambda: owner_id
 
     consumer = create_rabbitmq_consumers(
         consumer_settings,
@@ -663,7 +665,7 @@ async def test_live_api_query_completes_through_durable_pipeline(
             request,
             job_database,
             redis,
-            owner_id=get_owner_id(),
+            owner_id=owner_id,
         )
         stream = streaming_response.body_iterator.__aiter__()
         stream_iterator = stream
