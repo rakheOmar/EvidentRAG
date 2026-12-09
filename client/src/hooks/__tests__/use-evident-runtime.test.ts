@@ -731,14 +731,25 @@ describe("useEvidentRuntime", () => {
 		});
 
 		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Before reconnect", type: "text" }],
+			});
+		});
 
 		act(() => {
 			eventSource.emitTransportError();
+		});
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "After reconnect", type: "text" }],
+			});
 		});
 
 		await waitFor(() => {
 			expect(result.current.isRunning).toBe(true);
 			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: "After reconnect", type: "text" }],
 				messageId: "assistant-1",
 				role: "assistant",
 				status: "running",
@@ -1424,6 +1435,16 @@ describe("useEvidentRuntime", () => {
 		expect(resumedStream.url).toBe(
 			"/api/v1/threads/thread-running/messages/assistant-running/events",
 		);
+		act(() => {
+			resumedStream.emit("content_parts", {
+				parts: [{ text: "Resumed snapshot", type: "text" }],
+			});
+		});
+		await waitFor(() => {
+			expect(result.current.messages[1]?.contentParts).toEqual([
+				{ text: "Resumed snapshot", type: "text" },
+			]);
+		});
 
 		await act(async () => {
 			await result.current.adapter.onCancel?.();

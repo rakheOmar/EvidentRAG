@@ -21,6 +21,7 @@ import { asAppError } from "@/lib/errors";
 import { setMessageEvidence } from "@/lib/evidence-store";
 import { convertEvidentMessage } from "@/lib/message-utils";
 import { setMessageSegments } from "@/lib/segments-store";
+import { createStreamBatcher, type StreamBatcher } from "@/lib/stream-batcher";
 import type {
 	ContentPartsEvent,
 	ContextUsage,
@@ -135,12 +136,9 @@ function mergeHydratedAnswer(
 	return {
 		...entry,
 		contentParts: hydrated.contentParts,
-		contextUsage: hydrated.contextUsage ?? entry.contextUsage,
-		hopProgress:
-			entry.hopProgress && entry.hopProgress.length > 0
-				? entry.hopProgress
-				: hydrated.hopProgress,
-		reasoningTrace: hydrated.reasoningTrace ?? entry.reasoningTrace,
+		contextUsage: hydrated.contextUsage,
+		hopProgress: hydrated.hopProgress,
+		reasoningTrace: hydrated.reasoningTrace,
 		...(status !== undefined && { status }),
 	};
 }
@@ -237,6 +235,9 @@ interface RuntimeLifecycle {
 	activeMessageId: string | undefined;
 	activeThreadId: string | undefined;
 	eventSource: EventSource | null;
+	streamBatcher: StreamBatcher<
+		(current: EvidentChatMessage[]) => EvidentChatMessage[]
+	> | null;
 	loadToken: number;
 	mounted: boolean;
 	runPhase: RunPhase;
@@ -250,6 +251,8 @@ export function useEvidentRuntime() {
 	const [currentThreadId, setCurrentThreadId] = useState<string | undefined>();
 	const [isRunning, setIsRunning] = useState(false);
 	const [messages, setMessages] = useState<EvidentChatMessage[]>([]);
+	const messagesRef = useRef(messages);
+	messagesRef.current = messages;
 	const lifecycleRef = useRef<RuntimeLifecycle>({
 		activeMessageId: undefined,
 		activeThreadId: undefined,
@@ -259,6 +262,7 @@ export function useEvidentRuntime() {
 		runPhase: "idle",
 		runToken: 0,
 		cancelledSubmissionTokens: new Set(),
+		streamBatcher: null,
 	});
 	const queryClient = useQueryClient();
 	const { notify } = useErrorFeedback();
@@ -272,6 +276,8 @@ export function useEvidentRuntime() {
 		}
 		current.close();
 		lifecycleRef.current.eventSource = null;
+		lifecycleRef.current.streamBatcher?.cancel();
+		lifecycleRef.current.streamBatcher = null;
 	}, []);
 
 	const cancelActiveRun = useCallback(() => {
@@ -567,13 +573,35 @@ export function useEvidentRuntime() {
 
 			const updateAssistantMessage = (
 				updater: (message: EvidentChatMessage) => EvidentChatMessage,
+				coalesceKey?: string,
 			) => {
+				lifecycleRef.current.streamBatcher?.push(
+					(current) =>
+						current.map((entry) =>
+							entry.id === assistantMessageId ? updater(entry) : entry,
+						),
+					coalesceKey,
+				);
+			};
+			lifecycleRef.current.streamBatcher = createStreamBatcher((updates) => {
+				if (
+					!isRunCurrent(runToken) ||
+					lifecycleRef.current.runPhase !== "streaming"
+				) {
+					return;
+				}
+				setMessages((current) =>
+					updates.reduce((messages, update) => update(messages), current),
+				);
+			});
+			const applyAssistantMessage = (
+				updater: (message: EvidentChatMessage) => EvidentChatMessage,
+			) =>
 				setMessages((current) =>
 					current.map((entry) =>
 						entry.id === assistantMessageId ? updater(entry) : entry,
 					),
 				);
-			};
 
 			eventSource.addEventListener(
 				"route_selected",
@@ -655,7 +683,7 @@ export function useEvidentRuntime() {
 									: trace,
 							status: "running",
 						};
-					});
+					}, "content_parts");
 				},
 			);
 
@@ -666,6 +694,7 @@ export function useEvidentRuntime() {
 				) {
 					return;
 				}
+				lifecycleRef.current.streamBatcher?.flush();
 				closeEventSource(eventSource);
 				lifecycleRef.current.activeMessageId = undefined;
 				lifecycleRef.current.runPhase = "hydrating";
@@ -674,12 +703,12 @@ export function useEvidentRuntime() {
 					const payload = JSON.parse(event.data) as DoneEvent;
 
 					if (payload.cancelled) {
-						updateAssistantMessage((entry) => ({
+						applyAssistantMessage((entry) => ({
 							...entry,
 							status: "cancelled",
 						}));
 					} else if (payload.error) {
-						updateAssistantMessage((entry) => ({
+						applyAssistantMessage((entry) => ({
 							...entry,
 							contentParts: payload.error_message
 								? [{ text: payload.error_message, type: "text" }]
@@ -692,7 +721,7 @@ export function useEvidentRuntime() {
 							return;
 						}
 						applyAnswerStores(assistantMessageId, hydrated);
-						updateAssistantMessage((entry) =>
+						applyAssistantMessage((entry) =>
 							mergeHydratedAnswer(entry, hydrated, "complete"),
 						);
 					}
@@ -710,7 +739,7 @@ export function useEvidentRuntime() {
 					closeEventSource(eventSource);
 					lifecycleRef.current.activeMessageId = undefined;
 					lifecycleRef.current.runPhase = "idle";
-					updateAssistantMessage((entry) => ({
+					applyAssistantMessage((entry) => ({
 						...entry,
 						contentParts: [{ text: asAppError(error).message, type: "text" }],
 						status: "error",
@@ -747,7 +776,7 @@ export function useEvidentRuntime() {
 		) {
 			return;
 		}
-		const runningMessage = messages.find(
+		const runningMessage = messagesRef.current.find(
 			(message) =>
 				message.role === "assistant" &&
 				message.status === "running" &&
@@ -764,10 +793,43 @@ export function useEvidentRuntime() {
 			`/api/v1/threads/${currentThreadId}/messages/${runningMessage.messageId}/events`,
 		);
 		lifecycleRef.current.eventSource = eventSource;
+		lifecycleRef.current.streamBatcher = createStreamBatcher((updates) => {
+			if (
+				!isRunCurrent(runToken) ||
+				lifecycleRef.current.runPhase !== "streaming"
+			) {
+				return;
+			}
+			setMessages((current) =>
+				updates.reduce((messages, update) => update(messages), current),
+			);
+		});
+		eventSource.addEventListener(
+			"content_parts",
+			(event: MessageEvent<string>) => {
+				if (
+					!isRunCurrent(runToken) ||
+					lifecycleRef.current.runPhase !== "streaming"
+				) {
+					return;
+				}
+				const payload = JSON.parse(event.data) as ContentPartsEvent;
+				lifecycleRef.current.streamBatcher?.push(
+					(current) =>
+						current.map((message) =>
+							message.id === runningMessage.id
+								? { ...message, contentParts: payload.parts }
+								: message,
+						),
+					"content_parts",
+				);
+			},
+		);
 		const handleDone = () => {
 			if (!isRunCurrent(runToken)) {
 				return;
 			}
+			lifecycleRef.current.streamBatcher?.flush();
 			closeEventSource(eventSource);
 			lifecycleRef.current.activeMessageId = undefined;
 			lifecycleRef.current.runPhase = "idle";
@@ -790,7 +852,6 @@ export function useEvidentRuntime() {
 		isRunCurrent,
 		isRunning,
 		loadThread,
-		messages,
 		queryClient,
 	]);
 
