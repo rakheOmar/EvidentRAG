@@ -219,6 +219,52 @@ def test_ingestion_admission_rejects_upload_before_side_effects(
     client.portal.call(_assert_one_document_and_job)
 
 
+def test_ingestion_admission_enforces_per_owner_cap_without_blocking_other_owner(
+    client, monkeypatch
+) -> None:
+    first_owner = "per-owner-admission-first"
+    second_owner = "per-owner-admission-second"
+    _override_owner(client, monkeypatch, first_owner)
+    _configure_document_dependencies(client)
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        messaging=replace(
+            client.app.state.settings.messaging,
+            ingestion_admission_enabled=True,
+            ingestion_global_limit=3,
+            ingestion_per_owner_limit=1,
+        ),
+    )
+
+    first = client.post(
+        "/api/v1/documents",
+        files={"file": ("first.pdf", b"%PDF-1.7\nfirst", "application/pdf")},
+    )
+    rejected = client.post(
+        "/api/v1/documents",
+        files={"file": ("second.pdf", b"%PDF-1.7\nsecond", "application/pdf")},
+    )
+    _override_owner(client, monkeypatch, second_owner)
+    accepted_for_second_owner = client.post(
+        "/api/v1/documents",
+        files={"file": ("third.pdf", b"%PDF-1.7\nthird", "application/pdf")},
+    )
+
+    assert first.status_code == 201
+    assert rejected.status_code == 429
+    assert accepted_for_second_owner.status_code == 201
+
+    async def _assert_owners_and_counts() -> None:
+        async with client.app.state.session_factory() as session:
+            jobs = list(await session.scalars(select(JobRecord)))
+            assert len(jobs) == 2
+            assert {job.owner_id for job in jobs} == {first_owner, second_owner}
+            documents = list(await session.scalars(select(Document)))
+            assert len(documents) == 2
+
+    client.portal.call(_assert_owners_and_counts)
+
+
 def test_ingestion_admission_counts_queued_jobs_against_retry(
     client, monkeypatch
 ) -> None:
