@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import replace
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -25,12 +25,6 @@ class _RecordingStorage:
 
 
 def _enable_durable_ingestion_without_dispatcher(client) -> None:
-    settings = client.app.state.settings
-    client.app.state.settings = replace(
-        settings,
-        messaging=replace(settings.messaging, durable_ingestion_dispatch=True),
-    )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = None
 
 
@@ -66,17 +60,7 @@ def test_durable_upload_is_rejected_before_side_effects_without_dispatcher(
 def test_durable_retry_is_rejected_before_state_change_without_dispatcher(
     client,
 ) -> None:
-    settings = client.app.state.settings
-    client.app.state.settings = replace(
-        settings,
-        messaging=replace(settings.messaging, durable_ingestion_dispatch=False),
-    )
-
-    class _Queue:
-        async def enqueue_job(self, *args, **kwargs) -> None:
-            return None
-
-    client.app.state.job_queue = _Queue()
+    client.app.state.outbox_dispatch = SimpleNamespace(available=True)
     created = client.post(
         "/api/v1/documents",
         files={"file": ("retry.pdf", b"%PDF-1.7\ncontent", "application/pdf")},
@@ -92,11 +76,6 @@ def test_durable_retry_is_rejected_before_state_change_without_dispatcher(
             await session.commit()
 
     client.portal.call(_mark_failed)
-    client.app.state.settings = replace(
-        settings,
-        messaging=replace(settings.messaging, durable_ingestion_dispatch=True),
-    )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = None
     before = _counts(client)
 

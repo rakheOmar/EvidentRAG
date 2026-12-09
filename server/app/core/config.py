@@ -109,8 +109,6 @@ class MessagingSettings:
     rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
     exchange: str = "jobs"
     dead_letter_exchange: str = "jobs.dead"
-    durable_query_dispatch: bool = False
-    durable_ingestion_dispatch: bool = False
     query_admission_enabled: bool = False
     query_global_limit: int | None = None
     query_per_owner_limit: int | None = None
@@ -286,14 +284,6 @@ def get_settings() -> Settings:
             dead_letter_exchange=os.getenv(
                 "RABBITMQ_DEAD_LETTER_EXCHANGE",
                 _MESSAGING_DEFAULTS.dead_letter_exchange,
-            ),
-            durable_query_dispatch=_get_bool(
-                "DURABLE_QUERY_DISPATCH",
-                _MESSAGING_DEFAULTS.durable_query_dispatch,
-            ),
-            durable_ingestion_dispatch=_get_bool(
-                "DURABLE_INGESTION_DISPATCH",
-                _MESSAGING_DEFAULTS.durable_ingestion_dispatch,
             ),
             query_admission_enabled=_get_bool("QUERY_ADMISSION_ENABLED", False),
             query_global_limit=(

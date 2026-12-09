@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Annotated, Protocol, cast
 
-from arq.connections import ArqRedis
 from fastapi import Depends, Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -30,7 +29,6 @@ class AppState(Protocol):
     model_catalog: list[object]
     rerank_client: RerankClient | None
     redis: Redis
-    job_queue: ArqRedis | None
     document_storage: LocalDocumentStorage
     telemetry: TelemetryRuntime | None
 
@@ -50,10 +48,6 @@ def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
 
 def get_qdrant_store(request: Request) -> QdrantStore:
     return get_app_state(request).qdrant_store
-
-
-def get_job_queue(request: Request) -> ArqRedis | None:
-    return getattr(request.app.state, "job_queue", None)
 
 
 def get_document_storage(request: Request) -> LocalDocumentStorage:
@@ -89,7 +83,6 @@ SessionFactoryDep = Annotated[
     async_sessionmaker[AsyncSession], Depends(get_session_factory)
 ]
 QdrantStoreDep = Annotated[QdrantStore, Depends(get_qdrant_store)]
-JobQueueDep = Annotated[ArqRedis | None, Depends(get_job_queue)]
 DocumentStorageDep = Annotated[LocalDocumentStorage, Depends(get_document_storage)]
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 RedisDep = Annotated[Redis, Depends(get_redis)]

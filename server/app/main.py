@@ -5,7 +5,6 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 
-from arq.connections import ArqRedis
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from redis.asyncio import Redis
@@ -56,11 +55,6 @@ async def start_outbox_dispatch(
     settings: Settings,
     redis: Redis,
 ) -> OutboxDispatch | None:
-    if not (
-        settings.messaging.durable_query_dispatch
-        or settings.messaging.durable_ingestion_dispatch
-    ):
-        return None
     publisher = RabbitMQPublisher(
         exchange=settings.messaging.exchange,
         url=settings.messaging.rabbitmq_url,
@@ -100,7 +94,6 @@ _LIFESPAN_STATE_KEYS = (
     "model_catalog",
     "rerank_client",
     "redis",
-    "job_queue",
     "outbox_dispatch",
     "document_storage",
     "telemetry",
@@ -135,7 +128,6 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
     if not hasattr(app.state, "telemetry"):
         app.state.telemetry = configure_telemetry(app, resolved_settings)
 
-    job_queue: ArqRedis | None = None
     outbox_dispatch: OutboxDispatch | None = None
     outbox_dispatch_retry: asyncio.Task[None] | None = None
     runtime: Runtime | None = None
@@ -157,7 +149,6 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             startup_event["database_schema_ready"] = True
 
             runtime = await create_runtime(resolved_settings, app.state.telemetry)
-            job_queue = ArqRedis.from_url(resolved_settings.redis.url)
             model_catalog = await load_model_catalog(
                 runtime.llm_client, startup_event, set_empty_on_error=True
             )
@@ -174,7 +165,6 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             app.state.model_catalog = model_catalog
             app.state.rerank_client = runtime.rerank_client
             app.state.redis = runtime.redis
-            app.state.job_queue = job_queue
             app.state.document_storage = LocalDocumentStorage(
                 resolved_settings.ingestion.storage_path
             )
@@ -195,10 +185,7 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             app.state.outbox_dispatch = outbox_dispatch
             startup_event["outbox_dispatch_started"] = outbox_dispatch is not None
 
-            if outbox_dispatch is None and (
-                resolved_settings.messaging.durable_query_dispatch
-                or resolved_settings.messaging.durable_ingestion_dispatch
-            ):
+            if outbox_dispatch is None:
 
                 async def retry_outbox_dispatch() -> None:
                     nonlocal outbox_dispatch
@@ -236,14 +223,6 @@ async def lifespan(app: FastAPI, default_settings: Settings | None = None):
             with wide_event_scope("app_shutdown", logger) as shutdown_event:
                 telemetry = getattr(app.state, "telemetry", None)
                 extra_cleanups = []
-                if job_queue is not None:
-
-                    async def shutdown_queue() -> None:
-                        await job_queue.aclose()
-                        shutdown_event["job_queue_closed"] = True
-
-                    extra_cleanups.append(shutdown_queue)
-
                 if outbox_dispatch_retry is not None:
 
                     async def stop_outbox_dispatch_retry() -> None:

@@ -46,7 +46,5 @@ def test_configure_logging_suppresses_duplicate_framework_events() -> None:
         "uvicorn.error",
         "httpx",
         "httpcore",
-        "arq",
-        "arq.worker",
     ):
         assert logging.getLogger(logger_name).level == logging.ERROR

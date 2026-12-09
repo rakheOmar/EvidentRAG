@@ -151,8 +151,6 @@ def configure_logging(settings: Settings) -> None:
                     "uvicorn.error",
                     "httpx",
                     "httpcore",
-                    "arq",
-                    "arq.worker",
                 )
             },
             "root": {"level": settings.log.level, "handlers": ["default"]},

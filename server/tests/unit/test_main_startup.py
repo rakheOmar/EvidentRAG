@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -17,19 +16,7 @@ app = main_module.app
 
 
 def _durable_settings():
-    base = build_runtime_settings()
-    return replace(
-        base,
-        messaging=replace(base.messaging, durable_query_dispatch=True),
-    )
-
-
-def _durable_ingestion_settings():
-    base = build_runtime_settings()
-    return replace(
-        base,
-        messaging=replace(base.messaging, durable_ingestion_dispatch=True),
-    )
+    return build_runtime_settings()
 
 
 class _FakeDispatchPublisher:
@@ -117,7 +104,7 @@ def test_lifespan_retries_outbox_dispatch_after_startup_failure(monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_durable_ingestion_alone_starts_outbox_dispatch(monkeypatch) -> None:
+async def test_ingestion_starts_outbox_dispatch(monkeypatch) -> None:
     dispatched = asyncio.Event()
     publisher = _FakeDispatchPublisher()
     dispatcher = _FakeDispatcher(dispatched)
@@ -126,7 +113,7 @@ async def test_durable_ingestion_alone_starts_outbox_dispatch(monkeypatch) -> No
 
     handle = await main_module.start_outbox_dispatch(
         session_factory=cast(Any, object()),
-        settings=_durable_ingestion_settings(),
+        settings=build_runtime_settings(),
         redis=cast(Any, object()),
     )
 
@@ -249,48 +236,6 @@ async def test_outbox_dispatch_startup_cancellation_closes_publisher(
     assert publisher.closed is True
 
 
-@pytest.mark.asyncio
-async def test_outbox_dispatch_is_not_started_unless_durable_mode_enabled(
-    monkeypatch,
-) -> None:
-    created: list[str] = []
-    monkeypatch.setattr(
-        main_module, "RabbitMQPublisher", lambda **_: created.append("publisher")
-    )
-
-    handle = await main_module.start_outbox_dispatch(
-        session_factory=cast(Any, object()),
-        settings=build_runtime_settings(),
-        redis=cast(Any, object()),
-    )
-
-    assert handle is None
-    assert created == []
-
-
-def test_shutdown_continues_after_job_queue_close_failure(monkeypatch) -> None:
-    runtime = ApplicationRuntimeHarness()
-    runtime.patch_main(monkeypatch, main_module)
-    app.state.telemetry = runtime.telemetry
-
-    async def fail_close():
-        raise RuntimeError("queue close failed")
-
-    runtime.job_queue.aclose = fail_close
-    with pytest.raises(RuntimeError, match="queue close failed"), TestClient(app):
-        pass
-
-    assert runtime.lifecycle == [
-        "rerank_closed",
-        "llm_closed",
-        "embedding_closed",
-        "redis_closed",
-        "qdrant_closed",
-        "engine_disposed",
-        "telemetry_shutdown",
-    ]
-
-
 def test_shutdown_flushes_telemetry_after_runtime_close_failure(monkeypatch) -> None:
     runtime = ApplicationRuntimeHarness()
     runtime.patch_main(monkeypatch, main_module)
@@ -303,7 +248,7 @@ def test_shutdown_flushes_telemetry_after_runtime_close_failure(monkeypatch) -> 
     with pytest.raises(RuntimeError, match="runtime close failed"), TestClient(app):
         pass
 
-    assert runtime.lifecycle == ["job_queue_closed", "telemetry_shutdown"]
+    assert runtime.lifecycle == ["telemetry_shutdown"]
 
 
 @pytest.mark.asyncio
@@ -320,18 +265,13 @@ async def test_startup_keeps_primary_error_when_cleanup_fails(
     async def fail_startup(_self):
         raise primary
 
-    async def fail_queue():
-        raise RuntimeError("queue failed")
-
     from tests.support.runtime_fakes import FakeQdrantStore
 
     monkeypatch.setattr(FakeQdrantStore, "ensure_collection", fail_startup)
-    runtime.job_queue.aclose = fail_queue
     with pytest.raises(type(primary)) as caught:
         async with main_module.lifespan(app):
             pass
     assert caught.value is primary
-    assert "queue failed" in "\n".join(primary.__notes__)
     assert "telemetry_shutdown" in runtime.lifecycle
 
 
@@ -339,21 +279,32 @@ def test_shutdown_keeps_first_failure_and_reports_later_failure(monkeypatch) -> 
     runtime = ApplicationRuntimeHarness()
     runtime.patch_main(monkeypatch, main_module)
     app.state.telemetry = runtime.telemetry
-    first = RuntimeError("queue failed")
-
-    async def fail_queue():
-        raise first
+    first = RuntimeError("runtime failed")
 
     async def fail_runtime(_runtime):
-        raise RuntimeError("runtime failed")
+        raise first
 
-    runtime.job_queue.aclose = fail_queue
+    telemetry_shutdown: list[str] = []
+
+    def fail_telemetry() -> None:
+        telemetry_shutdown.append("called")
+        raise RuntimeError("telemetry failed")
+
+    class _DispatchHandle:
+        async def stop(self) -> None:
+            return None
+
+    async def start_dispatch(**_kwargs: Any):
+        return _DispatchHandle()
+
     monkeypatch.setattr(main_module, "close_runtime", fail_runtime)
+    monkeypatch.setattr(runtime.telemetry, "shutdown", fail_telemetry)
+    monkeypatch.setattr(main_module, "start_outbox_dispatch", start_dispatch)
     with pytest.raises(RuntimeError) as caught, TestClient(app):
         pass
     assert caught.value is first
-    assert "runtime failed" in "\n".join(first.__notes__)
-    assert "telemetry_shutdown" in runtime.lifecycle
+    assert "telemetry failed" in "\n".join(first.__notes__)
+    assert telemetry_shutdown == ["called"]
 
 
 def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
@@ -384,7 +335,6 @@ def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
         assert app.state.llm_client is runtime.llm_client
         assert app.state.rerank_client is runtime.rerank_client
         assert app.state.redis is runtime.redis
-        assert app.state.job_queue is runtime.job_queue
         assert app.state.model_catalog == ["model-test"]
 
     assert runtime.created_db_settings is runtime.settings.db
@@ -407,7 +357,6 @@ def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
     assert runtime.embedding_client.scheduler is runtime.llm_client.scheduler
     assert runtime.embedding_client.scheduler is runtime.rerank_client.scheduler
     assert runtime.redis_url == runtime.settings.redis.url
-    assert runtime.job_queue_url == runtime.settings.redis.url
     assert seed_calls == [
         {
             "session_factory": runtime.session_factory,
@@ -416,7 +365,6 @@ def test_startup_initializes_runtime_seeds_and_cleans_up(monkeypatch) -> None:
         }
     ]
     assert runtime.lifecycle == [
-        "job_queue_closed",
         "rerank_closed",
         "llm_closed",
         "embedding_closed",
@@ -450,7 +398,6 @@ def test_startup_skips_demo_seeding_when_disabled(monkeypatch) -> None:
 
     with TestClient(app):
         assert app.state.session_factory is runtime.session_factory
-        assert app.state.job_queue is runtime.job_queue
         assert app.state.embedding_client is runtime.embedding_client
         assert app.state.llm_client is runtime.llm_client
         assert app.state.rerank_client is runtime.rerank_client
@@ -463,7 +410,6 @@ def test_startup_skips_demo_seeding_when_disabled(monkeypatch) -> None:
     assert runtime.llm_client is not None
     assert runtime.llm_client.catalog == ["model-test"]
     assert runtime.lifecycle == [
-        "job_queue_closed",
         "rerank_closed",
         "llm_closed",
         "embedding_closed",

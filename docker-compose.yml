@@ -79,8 +79,6 @@ services:
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: ${RABBITMQ_URL:?Set RABBITMQ_URL with URL-encoded credentials and the deployment broker hostname}
-      DURABLE_QUERY_DISPATCH: "true"
-      DURABLE_INGESTION_DISPATCH: "true"
       DOCUMENT_STORAGE_PATH: /app/data/documents
     volumes:
       - ./corpus:/app/corpus:ro
@@ -113,8 +111,6 @@ services:
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: ${RABBITMQ_URL:?Set RABBITMQ_URL with URL-encoded credentials and the deployment broker hostname}
-      DURABLE_QUERY_DISPATCH: "true"
-      DURABLE_INGESTION_DISPATCH: "true"
       DOCUMENT_STORAGE_PATH: /app/data/documents
     volumes:
       - ./corpus:/app/corpus:ro

@@ -86,7 +86,6 @@ async def test_exhausted_durable_job_fails_expired_document_without_changing_cur
 
     app = client._transport.app
     app.state.outbox_dispatch = SimpleNamespace(available=True)
-    app.state.settings.messaging.durable_ingestion_dispatch = True
     replacement = await client.post(
         "/api/v1/documents",
         data={"source_key": first.json()["source_key"]},
@@ -141,7 +140,6 @@ async def test_exhausted_job_is_revisited_after_document_lease_expires(
     first_id = UUID(first.json()["id"])
 
     app = client._transport.app
-    app.state.settings.messaging.durable_ingestion_dispatch = True
     app.state.outbox_dispatch = SimpleNamespace(available=True)
     replacement = await client.post(
         "/api/v1/documents",
@@ -557,10 +555,6 @@ async def publication_app(tmp_path, monkeypatch, request):
     await qdrant.ensure_collection()
     storage = LocalDocumentStorage(str(tmp_path))
 
-    class Queue:
-        async def enqueue_job(self, *args):
-            pass
-
     class Embeddings:
         async def embed_texts_async(self, texts):
             return [[1.0, 0.0] for _ in texts]
@@ -579,10 +573,8 @@ async def publication_app(tmp_path, monkeypatch, request):
     app.state.session_factory = sessions
     app.state.qdrant_store = qdrant
     app.state.document_storage = storage
-    app.state.job_queue = Queue()
     app.state.settings = SimpleNamespace(
         ingestion=SimpleNamespace(max_upload_bytes=10000),
-        messaging=SimpleNamespace(durable_ingestion_dispatch=False),
     )
     pipeline = DocumentIngestionPipeline(
         session_factory=sessions,
@@ -667,7 +659,6 @@ async def test_live_durable_upload_publishes_and_ingests_new_current_version(
             rabbitmq_url=rabbitmq_test_url,
             exchange=exchange,
             dead_letter_exchange=consumer_settings.dead_letter_exchange,
-            durable_ingestion_dispatch=True,
         ),
     )
     app = client._transport.app
@@ -700,9 +691,6 @@ async def test_live_durable_upload_publishes_and_ingests_new_current_version(
     )
     app.state.outbox_dispatch = SimpleNamespace(available=True)
     try:
-        await consumer.start()
-        await publisher.start()
-
         second = await client.post(
             "/api/v1/documents",
             data={"source_key": first.json()["source_key"]},
@@ -729,7 +717,11 @@ async def test_live_durable_upload_publishes_and_ingests_new_current_version(
             assert old is not None and old.status == "ready" and old.is_current
             assert new is not None and new.status == "queued" and not new.is_current
             assert job is not None and job.status == "queued"
-            assert event is not None
+            assert event is not None and event.dispatched_at is None
+        # Resume durable dispatch after confirming the accepted work is
+        # represented by its JobRecord and undispatched outbox event.
+        await consumer.start()
+        await publisher.start()
 
         await _dispatch_specific_outbox_event(
             dispatcher, pipeline._session_factory, event.id
@@ -911,7 +903,6 @@ async def test_live_durable_ingestion_retries_to_terminal_without_promoting_fail
             rabbitmq_url=rabbitmq_test_url,
             exchange=exchange,
             dead_letter_exchange=consumer_settings.dead_letter_exchange,
-            durable_ingestion_dispatch=True,
         ),
     )
     app = client._transport.app

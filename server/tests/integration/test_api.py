@@ -171,41 +171,6 @@ def test_create_thread_returns_pending_turn(client) -> None:
     assert body["assistant_message"]["status"] == "pending"
 
 
-def test_append_message_enqueues_pipeline_job(client) -> None:
-    class FakeJobQueue:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, str, dict[str, str]]] = []
-
-        async def enqueue_job(
-            self,
-            function_name: str,
-            message_id: str,
-            trace_context: dict[str, str],
-        ) -> None:
-            self.calls.append((function_name, message_id, trace_context))
-
-    job_queue = FakeJobQueue()
-    client.app.state.job_queue = job_queue
-
-    create_response = client.post(
-        "/api/v1/threads",
-        json={"content": "First message"},
-    )
-    thread_id = create_response.json()["thread"]["id"]
-
-    response = client.post(
-        f"/api/v1/threads/{thread_id}/messages",
-        json={"content": "Second message"},
-    )
-
-    assert response.status_code == 201
-    message_id = response.json()["assistant_message"]["id"]
-    function_name, queued_message_id, trace_context = job_queue.calls[-1]
-    assert function_name == "run_message_pipeline"
-    assert queued_message_id == message_id
-    assert trace_context["x-request-id"] == response.headers["x-request-id"]
-
-
 def test_list_threads_returns_created_threads(client) -> None:
     first_response = client.post("/api/v1/threads", json={"content": "First thread"})
     second_response = client.post("/api/v1/threads", json={"content": "Second thread"})
@@ -733,11 +698,6 @@ def test_get_thread_returns_not_found_for_missing_thread(client) -> None:
 
 
 def test_thread_api_is_scoped_to_demo_owner_and_ignores_owner_input(client) -> None:
-    class FakeJobQueue:
-        async def enqueue_job(self, *args) -> None:
-            return None
-
-    client.app.state.job_queue = FakeJobQueue()
     created = client.post(
         "/api/v1/threads",
         json={"content": "My thread", "owner_id": "attacker"},
@@ -786,15 +746,15 @@ def test_thread_api_is_scoped_to_demo_owner_and_ignores_owner_input(client) -> N
     )
 
 
-def test_thread_turn_submission_rejects_missing_job_queue_without_orphans(
+def test_thread_turn_submission_rejects_missing_dispatcher_without_orphans(
     client,
 ) -> None:
     created = client.post("/api/v1/threads", json={"content": "Seed thread"})
     assert created.status_code == 201
     seed_thread_id = created.json()["thread"]["id"]
 
-    original_queue = client.app.state.job_queue
-    client.app.state.job_queue = None
+    original_dispatch = client.app.state.outbox_dispatch
+    client.app.state.outbox_dispatch = None
     try:
         create_fail = client.post("/api/v1/threads", json={"content": "Orphan thread"})
         assert create_fail.status_code == 503
@@ -805,7 +765,7 @@ def test_thread_turn_submission_rejects_missing_job_queue_without_orphans(
         )
         assert append_fail.status_code == 503
     finally:
-        client.app.state.job_queue = original_queue
+        client.app.state.outbox_dispatch = original_dispatch
 
     async def _assert_no_orphans() -> None:
         async with client.app.state.session_factory() as session:

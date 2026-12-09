@@ -15,19 +15,6 @@ from app.infrastructure.storage.local import LocalDocumentStorage
 pytestmark = pytest.mark.integration
 
 
-class _JobQueue:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, dict[str, str]]] = []
-
-    async def enqueue_job(
-        self,
-        function_name: str,
-        document_id: str,
-        trace_context: dict[str, str],
-    ) -> None:
-        self.calls.append((function_name, document_id, trace_context))
-
-
 class _DocumentStorage:
     def __init__(self) -> None:
         self.writes: dict[str, bytes] = {}
@@ -49,14 +36,13 @@ class _QdrantStore:
 
 def _configure_document_dependencies(
     client,
-) -> tuple[_JobQueue, _DocumentStorage, _QdrantStore]:
-    queue = _JobQueue()
+) -> tuple[_DocumentStorage, _QdrantStore]:
     storage = _DocumentStorage()
     qdrant_store = _QdrantStore()
-    client.app.state.job_queue = queue
+    client.app.state.outbox_dispatch = SimpleNamespace(available=True)
     client.app.state.document_storage = storage
     client.app.state.qdrant_store = qdrant_store
-    return queue, storage, qdrant_store
+    return storage, qdrant_store
 
 
 def _upload(client) -> dict[str, object]:
@@ -108,7 +94,7 @@ def test_document_upload_validates_pdf_inputs(client) -> None:
     "filename", ["../notes.pdf", "folder\\notes.pdf", "a" * 252 + ".pdf"]
 )
 def test_document_upload_rejects_unsafe_filenames(client, filename: str) -> None:
-    queue, storage, _ = _configure_document_dependencies(client)
+    storage, _ = _configure_document_dependencies(client)
 
     response = client.post(
         "/api/v1/documents",
@@ -116,22 +102,28 @@ def test_document_upload_rejects_unsafe_filenames(client, filename: str) -> None
     )
 
     assert response.status_code == 400
-    assert not queue.calls
     assert not storage.writes
 
 
 def test_document_upload_list_and_detail(client) -> None:
-    queue, storage, _ = _configure_document_dependencies(client)
+    storage, _ = _configure_document_dependencies(client)
     uploaded = _upload(client)
     document_id = uploaded["document_id"]
     assert isinstance(document_id, str)
 
     assert uploaded["id"] == document_id
     assert uploaded["status"] == "queued"
-    function_name, queued_document_id, trace_context = queue.calls[0]
-    assert function_name == "run_document_ingestion"
-    assert queued_document_id == document_id
-    UUID(trace_context["x-request-id"])
+
+    async def _assert_job() -> None:
+        async with client.app.state.session_factory() as session:
+            job = await session.scalar(
+                select(JobRecord).where(JobRecord.job_type == "ingestion")
+            )
+            assert job is not None
+            assert job.payload["document_id"] == document_id
+            UUID(job.payload["trace_context"]["x-request-id"])
+
+    client.portal.call(_assert_job)
     assert list(storage.writes.values()) == [b"%PDF-1.7\ncontent"]
 
     listing = client.get("/api/v1/documents")
@@ -144,13 +136,14 @@ def test_document_upload_list_and_detail(client) -> None:
     assert detail.json()["id"] == document_id
 
 
-def test_durable_document_upload_commits_job_and_outbox_without_arq(client) -> None:
-    queue, _, _ = _configure_document_dependencies(client)
-    client.app.state.outbox_dispatch = SimpleNamespace(available=True)
+def test_document_upload_commits_job_and_outbox(client) -> None:
+    _configure_document_dependencies(client)
+    configured_retry_attempts = 7
     client.app.state.settings = replace(
         client.app.state.settings,
-        messaging=replace(
-            client.app.state.settings.messaging, durable_ingestion_dispatch=True
+        ingestion=replace(
+            client.app.state.settings.ingestion,
+            retry_attempts=configured_retry_attempts,
         ),
     )
     uploaded = _upload(client)
@@ -171,10 +164,10 @@ def test_durable_document_upload_commits_job_and_outbox_without_arq(client) -> N
             )
             assert document is not None and document.status == "queued"
             assert job is not None and job.payload["document_id"] == str(document_id)
+            assert job.max_attempts == configured_retry_attempts
             assert event is not None
 
     client.portal.call(_assert_durable_intent)
-    assert queue.calls == []
 
 
 def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:
@@ -235,20 +228,51 @@ def test_document_api_scopes_sources_to_trusted_demo_owner(client) -> None:
 
 
 def test_document_retry_and_delete_tombstones_source(client) -> None:
-    queue, _, qdrant_store = _configure_document_dependencies(client)
+    _, qdrant_store = _configure_document_dependencies(client)
+    configured_retry_attempts = 7
+    client.app.state.settings = replace(
+        client.app.state.settings,
+        ingestion=replace(
+            client.app.state.settings.ingestion,
+            retry_attempts=configured_retry_attempts,
+        ),
+    )
     uploaded = _upload(client)
     document_id = uploaded["document_id"]
     assert isinstance(document_id, str)
     _set_document_status(client, document_id, "failed")
 
+    async def _initial_job_id() -> UUID:
+        async with client.app.state.session_factory() as session:
+            job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "ingestion",
+                    JobRecord.payload["document_id"].astext == document_id,
+                )
+            )
+            assert job is not None
+            return job.id
+
+    initial_job_id = client.portal.call(_initial_job_id)
+
     retry = client.post(f"/api/v1/documents/{document_id}/retries")
 
     assert retry.status_code == 200
     assert retry.json()["status"] == "queued"
-    function_name, queued_document_id, trace_context = queue.calls[-1]
-    assert function_name == "run_document_ingestion"
-    assert queued_document_id == document_id
-    assert trace_context["x-request-id"] == retry.headers["x-request-id"]
+
+    async def _assert_retry_job() -> None:
+        async with client.app.state.session_factory() as session:
+            jobs = list(
+                await session.scalars(
+                    select(JobRecord).where(JobRecord.job_type == "ingestion")
+                )
+            )
+            assert len(jobs) == 2
+            retry_job = next(job for job in jobs if job.id != initial_job_id)
+            assert retry_job.payload["document_id"] == document_id
+            assert retry_job.max_attempts == configured_retry_attempts
+
+    client.portal.call(_assert_retry_job)
 
     deleted = client.delete(f"/api/v1/documents/{document_id}")
     missing = client.delete("/api/v1/documents/00000000-0000-0000-0000-000000000000")
@@ -275,10 +299,9 @@ def test_document_retry_and_delete_tombstones_source(client) -> None:
 
 
 def test_concurrent_document_retries_enqueue_only_once(client) -> None:
-    queue, _, _ = _configure_document_dependencies(client)
+    _configure_document_dependencies(client)
     document_id = str(_upload(client)["document_id"])
     _set_document_status(client, document_id, "failed")
-    queue.calls.clear()
 
     async def _retry_concurrently() -> list[int]:
         async with client.app.state.session_factory() as session:
@@ -322,7 +345,6 @@ def test_concurrent_document_retries_enqueue_only_once(client) -> None:
         return sorted(response.status_code for response in responses)
 
     assert client.portal.call(_retry_concurrently) == [200, 409]
-    assert len(queue.calls) == 1
 
 
 def test_document_asset_serves_requested_png(client, tmp_path) -> None:
@@ -351,7 +373,7 @@ def test_document_retry_accepts_repairable_and_rejects_active_ready_deleted(
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
 
-    queue, _, _ = _configure_document_dependencies(client)
+    _configure_document_dependencies(client)
     session_factory = client.app.state.session_factory
 
     def _set_state(
@@ -378,7 +400,6 @@ def test_document_retry_accepts_repairable_and_rejects_active_ready_deleted(
 
     now = datetime.now(UTC)
     doc_id = str(_upload(client)["document_id"])
-    queue.calls.clear()
 
     assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
 
@@ -406,8 +427,6 @@ def test_document_retry_accepts_repairable_and_rejects_active_ready_deleted(
         assert retried.status_code == 200
         assert retried.json()["status"] == "queued"
 
-    assert len(queue.calls) == 2
-
     assert client.delete(f"/api/v1/documents/{doc_id}").status_code == 204
     assert client.post(f"/api/v1/documents/{doc_id}/retries").status_code == 409
 
@@ -416,9 +435,8 @@ def test_concurrent_expired_publishing_retries_enqueue_only_once(client) -> None
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
 
-    queue, _, _ = _configure_document_dependencies(client)
+    _configure_document_dependencies(client)
     document_id = str(_upload(client)["document_id"])
-    queue.calls.clear()
 
     async def _prepare_and_retry() -> list[int]:
         async with client.app.state.session_factory() as session:
@@ -469,4 +487,3 @@ def test_concurrent_expired_publishing_retries_enqueue_only_once(client) -> None
         return sorted(response.status_code for response in responses)
 
     assert client.portal.call(_prepare_and_retry) == [200, 409]
-    assert len(queue.calls) == 1

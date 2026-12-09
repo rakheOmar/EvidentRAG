@@ -1,17 +1,22 @@
-# Durable dispatch cutover and ARQ retirement runbook
+# Durable dispatch cutover history and rollback runbook
 
-**Status: procedure for planning, not authorization to cut over.** The
-production queue and database state have not been inspected or verified. Do
-not remove ARQ or delete queue data until the gates below are met and the
-operator explicitly approves each destructive or irreversible action.
+**Current code:** Query and ingestion dispatch use the durable PostgreSQL
+job/outbox and RabbitMQ path unconditionally. ARQ application dispatch code and
+the durable-dispatch flags have been removed. Redis remains for non-queue uses
+and standalone maintenance remains. This documentation does not establish what
+release or queue state is deployed: production state has not been inspected or
+verified. No production drain, cutover, rollback, or operational completion is
+claimed. Do not run destructive commands.
 
-## What is running today
+## Current code and historical transition
 
-- Compose now defaults API producers to durable Query and ingestion dispatch
-  and runs the standalone RabbitMQ consumer/scheduler (`python -m app.worker`).
-  The legacy ARQ code/dependency remains available for explicitly configured
-  rollback and queue inventory. This Compose change is not a production cutover
-  or evidence about deployed configuration.
+- Current Compose/application definitions run durable dispatch and the
+  standalone RabbitMQ consumer/scheduler (`python -m app.worker`); they do not
+  configure ARQ dispatch flags or an ARQ worker.
+- Older, pre-removal releases used ARQ fallbacks and durable-dispatch flags.
+  The flag-based instructions below are historical and apply only when
+  operating that exact compatible release. They are not steps for configuring
+  the current release.
 - `docker-compose.dev.yml` and the production Compose definition include
   RabbitMQ with a persistent data volume. These files do not establish the
   deployed topology or production backup/restore policy.
@@ -30,13 +35,11 @@ operator explicitly approves each destructive or irreversible action.
   interpolation does not URL-encode credentials. Choose credentials that avoid
   URL-reserved characters or percent-encode them before constructing the URL.
   Never use the development credentials in production.
-- `DURABLE_QUERY_DISPATCH` and `DURABLE_INGESTION_DISPATCH` default to false.
-  The API starts the outbox dispatcher if either is true. Query and document
-  routes otherwise enqueue through the ARQ Redis handle. The ARQ worker also
-  owns `cleanup_deleted_documents` (03:00 UTC) and
-  `reconcile_document_eligibility` (hourly); durable job-lease reconciliation
-  is enabled when either durable flag is enabled. Removing the worker before
-  moving/verifying those scheduled duties loses their execution owner.
+- The current API starts the outbox dispatcher for durable work; Query and
+  document routes do not fall back to ARQ. The standalone worker/scheduler owns
+  durable consumers and maintenance duties. Verify deployed worker and schedule
+  ownership in the target environment; code configuration alone is not proof
+  that deployed duties are running.
 - PostgreSQL `job_records` and `outbox_events` are authoritative for durable
   work. RabbitMQ delivery is at-least-once. ARQ job/results are separate and
   cannot be assumed represented in those tables.
@@ -49,10 +52,11 @@ operator explicitly approves each destructive or irreversible action.
 
 Do not begin until all of these are evidenced in the target environment:
 
-1. Both durable flags, their consumer configuration, deployment replicas,
-   secrets, broker topology and rollback image/configuration are known. Check
-   the effective settings on every API and worker instance; do not infer them
-   from a local `.env` or Compose file.
+1. Deployed release/image, API and worker replicas, secrets, broker topology,
+   and prior compatible rollback image/configuration are known. Check the
+   effective runtime configuration on every instance; do not infer it from a
+   local `.env` or Compose file. For a pre-removal release only, record that
+   release's effective durable flags and routing behavior.
 2. Durable ingestion and Query, lease/retry/exhaustion recovery, outbox retry,
    duplicate delivery and worker crash/recovery have passed the agreed
    production-equivalent checks. Required cron duties have a named owner and
@@ -77,14 +81,15 @@ application exchanges and queues. API lifespan also logs
 `outbox_dispatch_unavailable` and continues if its initial publisher connection
 fails, so an API container being up is not proof of broker readiness.
 
-Before enabling submissions, verify using each deployed API and worker
+Before accepting submissions, verify using each deployed API and worker
 replica's actual runtime/network and its resolved application configuration
 (including the effective `RABBITMQ_URL` without printing or recording that
 secret):
 
-1. Confirm the API replica's durable flags and `RABBITMQ_JOB_EXCHANGE` match
-   the intended deployment. Its startup must report the outbox dispatcher
-   started and show no `outbox_dispatch_unavailable` event. This proves initial
+1. Confirm the API replica's durable dispatch configuration and
+   `RABBITMQ_JOB_EXCHANGE` match the intended deployment. Its startup must
+   report the outbox dispatcher started and show no
+   `outbox_dispatch_unavailable` event. This proves initial
    connection/authentication, not publish permission.
 2. Confirm each durable worker replica starts its RabbitMQ broker successfully
    and registers the expected durable Query/ingestion consumers without
@@ -110,8 +115,9 @@ logs/change records. A successful broker-node ping, container health, or
 
 ## Read-only inventory (before changing traffic)
 
-Capture timestamp, environment, deployment/image identifiers, effective flag
-values, replica counts, database migration revision, Redis endpoint/database,
+Capture timestamp, environment, deployment/image identifiers, effective
+dispatch configuration (and legacy flag values only for a pre-removal release),
+replica counts, database migration revision, Redis endpoint/database,
 RabbitMQ vhost, and command output in the change record. Use approved
 credentials and the deployment's actual Compose/project names. The following
 are examples using this repository's development Compose file, not production
@@ -167,7 +173,13 @@ deployed management/CLI tooling. Do not purge queues. Reconcile observed
 messages with database job/outbox IDs where supported; broker counts alone do
 not establish completion.
 
-## Controlled cutover ordering
+## Historical controlled cutover ordering (pre-removal releases only)
+
+This procedure records the transition from a compatible release that still
+contained ARQ to durable dispatch. It is not a set of configuration steps for
+the current code, which has no ARQ fallback or durable-dispatch flags. If that
+historical release's exact settings and behavior are unknown, stop and consult
+its versioned configuration/source rather than guessing.
 
 1. **Freeze and inventory.** Announce the write freeze/window. Stop or gate new
    Query and ingestion submissions at the API/load balancer; confirm no
@@ -179,22 +191,22 @@ not establish completion.
    otherwise explicitly accounted for. Track in-flight provider operations
    separately. If drain stalls or a job cannot be classified, stop the
    procedure and escalate; do not delete it or mark it complete.
-3. **Start durable consumers before durable producers.** Deploy and health-check
-   the durable Query/ingestion consumer(s) and RabbitMQ topology while
-   submissions remain gated. Confirm consumer counts and queue bindings. The
-   outbox dispatcher starts with the API when either durable flag is enabled;
-   there is no independently configurable dispatcher role in the current
-   settings. Therefore, enabling a durable flag on API replicas also changes
-   producer routing, even while traffic is gated. Keep all submissions gated
-   throughout this configuration transition, enable the approved durable mode
-   on every relevant API replica, and verify effective settings, dispatcher
-   connectivity/health, and consumer readiness before accepting traffic.
+3. **Start durable consumers before durable producers.** In the pre-removal
+   release, deploy and health-check the durable Query/ingestion consumer(s) and
+   RabbitMQ topology while submissions remain gated. Confirm consumer counts
+   and queue bindings. The historical outbox dispatcher starts with the API
+   when either durable flag is enabled; there is no independently configurable
+   dispatcher role in that release. Enabling a flag also changes producer
+   routing. Keep all submissions gated through that release-specific
+   configuration transition and verify effective settings, dispatcher
+   connectivity/health, and consumer readiness before accepting traffic. These
+   flags do not exist in current code.
 4. **Canary with submissions still controlled.** Once routing and dispatcher
    health are verified, issue only the explicitly approved controlled Query
    and ingestion canaries. Check PostgreSQL job state, outbox dispatch,
    RabbitMQ delivery/acknowledgment, worker result, and user-visible terminal
    state. If gating cannot reliably prevent all producers from submitting,
-   stop; do not toggle the flags in a live mixed-producer window.
+    stop; do not change routing in a live mixed-producer window.
 5. **Resume traffic gradually.** Monitor pending/failed outbox events, queued
    and running `job_records`, expired leases, RabbitMQ ready/unacked/DLQ counts,
    worker errors, latency, API rejections, and document publication/current
@@ -203,7 +215,12 @@ not establish completion.
    durable-mode submissions.
 6. **Close the window only after reconciliation.** Account for every old ARQ
    job, every accepted durable job, retries, and scheduled duties. Record
-   evidence and operator approval before removing any compatibility path.
+   evidence and operator approval before removing any compatibility path. The
+   release immediately before ARQ code removal must not be approved until the
+   legacy ARQ queues have been drained and their queued, running, deferred,
+   retry, and retained-result work has been inventoried and explicitly
+   accounted for. Keep the compatible ARQ release and its required inspection
+   tools available through the approved retention window.
 
 Do not declare success solely because a queue length is zero: include running
 work, deferred/retry jobs, unacknowledged broker deliveries, failed outbox
@@ -211,29 +228,49 @@ rows, and non-terminal database jobs.
 
 ## Rollback
 
-Rollback is a traffic/configuration decision, not a queue purge. Gate all new
-submissions first and keep the API replicas on durable settings while draining
-and reconciling every accepted durable job, outbox event, broker delivery, and
-in-flight operation. Do not disable either durable flag or stop the durable
-consumers/dispatcher during this drain: the same flags select API producer
-routing and start the API outbox dispatcher. Confirm durable work is terminal
-or otherwise explicitly accounted for, with no pending dispatch or
-unacknowledged delivery, before considering ARQ resumption. A durable job may
-already have committed effects or be `queued`/`running`; sending it to ARQ as
-well can execute it twice. Never blindly replay durable jobs into ARQ or reset
-their database state.
+Rollback capability depends on which release is deployed. Before ARQ code is
+removed, rollback to a compatible release may restore the legacy path only
+after the durable-work safeguards below are met. Once ARQ code has been removed,
+the new release cannot itself resume ARQ: rollback requires deploying the prior
+compatible release (and its matching configuration and dependencies). Do not
+assume that release is available or operationally compatible until verified
+for the target environment. Production release state is currently unknown; this
+runbook records no production drain, rollback, or completion.
+
+Rollback is a traffic/release decision, not a queue purge. Gate all new
+submissions first. On the current release, keep the durable dispatcher and
+consumers running while draining and reconciling every accepted durable job,
+outbox event, broker delivery, and in-flight operation. Confirm durable work is
+terminal or explicitly accounted for, with no pending dispatch or
+unacknowledged delivery, before switching producers in a prior compatible
+release back to ARQ. The current release has no ARQ routing flags to toggle. A
+durable job may already have committed effects or be `queued`/`running`; sending
+it to ARQ as well can execute it twice. Never blindly replay durable jobs into
+ARQ or reset their database state.
+
+Once ARQ code is removed, rollback requires deploying the prior compatible
+release with its matching dependencies and configuration; the current release
+cannot itself resume ARQ. Keep new submissions gated and first use the current
+durable-compatible release and consumers to carefully finish and reconcile all
+work accepted by the durable path. Include queued/running jobs, outbox events,
+retries, broker deliveries, and in-flight operations. Do not switch producers
+to ARQ until that work is terminal or explicitly accounted for and the
+dispatcher/consumer transition is understood for the exact prior release.
+Never replay accepted durable jobs into ARQ: committed effects and at-least-once
+delivery make blind replay unsafe. If the durable work cannot be safely drained
+or classified, keep submissions gated and escalate rather than attempting
+rollback by replay, purge, or state reset.
 
 Only after accepted durable work is safe (or an independently deployed,
-role-specific durable dispatcher/consumer arrangement has been proven for this
-exact release and topology) may an approved operator change producer routing
-back to ARQ. Under the current shared-role settings, switching the API flags
-back to false also stops the API-started outbox dispatcher; it is **not** a
-way to keep draining durable jobs while routing new submissions to ARQ. Thus,
-if any accepted durable work remains, keep submissions gated and repair/finish
-the durable path. Do not resume ARQ submissions concurrently with durable
-draining unless role separation has been independently proven and prevents a
-submission from reaching both systems. The current implementation does not
-migrate accepted durable jobs to ARQ.
+role-specific durable dispatcher/consumer arrangement has been proven for the
+exact release and topology) may an approved operator using the prior compatible
+release route new producers back to ARQ. Historical shared-role settings tied
+API routing and dispatcher startup together; changing those settings is not a
+current-release instruction or a way to drain work. If any accepted durable
+work remains, keep submissions gated and repair/finish the durable path. Do not
+resume ARQ submissions concurrently with durable draining unless role
+separation is proven to prevent a submission reaching both systems. The
+current implementation does not migrate accepted durable jobs to ARQ.
 
 Classify every non-terminal durable job and its related outbox event using the
 application lifecycle and supported recovery tooling. The supported
@@ -244,7 +281,11 @@ output. It is not a job replay, does not start a dispatcher, and must not be
 used to clear failures indiscriminately. Do not issue ad hoc SQL updates,
 terminalize accepted work, or delete broker messages as rollback shortcuts.
 
-## ARQ dependency removal gates
+## Historical ARQ dependency removal gates
+
+These gates describe the decision required before removing ARQ from a release;
+they do not authorize a cutover now or establish that a production deployment
+has completed one. The current source already omits ARQ application dispatch.
 
 Remove ARQ code, dependency, Redis queue access, Compose worker service, and
 related configuration only when all are true:

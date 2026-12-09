@@ -69,8 +69,8 @@ class RabbitMQConsumerHandlers:
         query_worker: Worker,
         ingestion_worker: Worker,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
-        durable: bool = False,
-        durable_ingestion: bool = False,
+        durable: bool = True,
+        durable_ingestion: bool = True,
         lease_seconds: int = 60,
     ) -> None:
         if (durable or durable_ingestion) and session_factory is None:
@@ -97,20 +97,6 @@ class RabbitMQConsumerHandlers:
             query_worker=run_message_pipeline,
             ingestion_worker=run_document_ingestion,
             session_factory=getattr(runtime, "session_factory", None),
-            durable=bool(
-                getattr(
-                    getattr(settings, "messaging", None),
-                    "durable_query_dispatch",
-                    False,
-                )
-            ),
-            durable_ingestion=bool(
-                getattr(
-                    getattr(settings, "messaging", None),
-                    "durable_ingestion_dispatch",
-                    False,
-                )
-            ),
             lease_seconds=int(
                 getattr(
                     getattr(settings, "ingestion", None),

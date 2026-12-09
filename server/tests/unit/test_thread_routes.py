@@ -14,10 +14,7 @@ from starlette.requests import Request
 from app.api.routes.threads import (
     _generate_thread_title,
     _replay_terminal_message_event,
-    append_message,
-    create_thread,
 )
-from app.api.schemas.threads import MessageCreate, ThreadCreate
 from app.application.query_pipeline.presentation import (
     build_done_sse_payload,
     build_live_evidence_dict,
@@ -30,7 +27,6 @@ from app.infrastructure.db.models import (
     Segment,
     Thread,
 )
-from tests.support.settings import build_runtime_settings
 
 
 class _FakeSession:
@@ -97,16 +93,6 @@ class _FakeSession:
         return None
 
 
-class _CountingSessionFactory:
-    def __init__(self, session: _FakeSession) -> None:
-        self._session = session
-        self.open_count = 0
-
-    def __call__(self) -> _FakeSessionContext:
-        self.open_count += 1
-        return _FakeSessionContext(self._session)
-
-
 class _FakeSessionContext:
     def __init__(self, session: _FakeSession) -> None:
         self._session = session
@@ -124,24 +110,6 @@ class _FakeSessionFactory:
 
     def __call__(self) -> _FakeSessionContext:
         return _FakeSessionContext(self._session)
-
-
-class _FakeJobQueue:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, dict[str, str]]] = []
-
-    async def enqueue_job(
-        self,
-        function_name: str,
-        message_id: str,
-        trace_context: dict[str, str],
-    ) -> None:
-        self.calls.append((function_name, message_id, trace_context))
-
-
-class _FakeLLMClient:
-    async def generate(self, messages, model=None) -> str:
-        return "Thread title"
 
 
 class _MarkdownTitleLLMClient:
@@ -175,129 +143,6 @@ async def test_generate_thread_title_strips_markdown_from_fallback() -> None:
     title = await _generate_thread_title(request, "## Explain BERT\n\nMore detail")
 
     assert title == "Explain BERT"
-
-
-@pytest.mark.asyncio
-async def test_create_thread_enqueues_message_pipeline_job_when_queue_is_configured() -> (
-    None
-):
-    session = _FakeSession()
-    session_factory = _CountingSessionFactory(session)
-    job_queue = _FakeJobQueue()
-    request = cast(
-        Request,
-        SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(
-                    session_factory=session_factory,
-                    job_queue=job_queue,
-                    llm_client=_FakeLLMClient(),
-                    settings=build_runtime_settings(),
-                )
-            )
-        ),
-    )
-
-    response = await create_thread(
-        ThreadCreate(content="Queue this thread"), request, owner_id="demo-owner"
-    )
-
-    assert session.committed is True
-    assert session_factory.open_count == 1
-    assert response.thread.title == "Thread title"
-    assert response.user_message.role == "user"
-    assert response.assistant_message.role == "assistant"
-    assert job_queue.calls == [
-        ("run_message_pipeline", str(response.assistant_message.id), {})
-    ]
-
-
-@pytest.mark.asyncio
-async def test_append_message_enqueues_job_without_extra_refetch_roundtrip() -> None:
-    thread = Thread(
-        id=uuid.uuid4(),
-        owner_id="demo-owner",
-        title="Existing thread",
-        summary="",
-        created_at=datetime.now(UTC),
-        updated_at=datetime.now(UTC),
-    )
-    session = _FakeSession(threads=[thread])
-    session_factory = _CountingSessionFactory(session)
-    job_queue = _FakeJobQueue()
-    request = cast(
-        Request,
-        SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(
-                    session_factory=session_factory,
-                    job_queue=job_queue,
-                    settings=build_runtime_settings(),
-                )
-            )
-        ),
-    )
-
-    response = await append_message(
-        thread.id,
-        MessageCreate(content="Follow-up"),
-        request,
-        owner_id="demo-owner",
-    )
-
-    assert session.committed is True
-    assert session_factory.open_count == 1
-    assert response.thread.id == thread.id
-    assert response.user_message.content_text == "Follow-up"
-    assert response.assistant_message.status == "pending"
-    assert job_queue.calls == [
-        ("run_message_pipeline", str(response.assistant_message.id), {})
-    ]
-
-
-@pytest.mark.asyncio
-async def test_submit_thread_turn_rejects_missing_job_queue_before_commit() -> None:
-    thread = Thread(
-        id=uuid.uuid4(),
-        owner_id="demo-owner",
-        title="Existing thread",
-        summary="",
-        created_at=datetime.now(UTC),
-        updated_at=datetime.now(UTC),
-    )
-    session = _FakeSession(threads=[thread])
-    session_factory = _CountingSessionFactory(session)
-    request = cast(
-        Request,
-        SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(
-                    session_factory=session_factory,
-                    job_queue=None,
-                    llm_client=_FakeLLMClient(),
-                    settings=build_runtime_settings(),
-                )
-            )
-        ),
-    )
-
-    with pytest.raises(HTTPException) as create_exc:
-        await create_thread(
-            ThreadCreate(content="Should fail"), request, owner_id="demo-owner"
-        )
-    assert create_exc.value.status_code == 503
-
-    with pytest.raises(HTTPException) as append_exc:
-        await append_message(
-            thread.id,
-            MessageCreate(content="Should also fail"),
-            request,
-            owner_id="demo-owner",
-        )
-    assert append_exc.value.status_code == 503
-    assert session.committed is False
-    assert session.added == []
-    assert session_factory.open_count == 0
 
 
 @pytest.mark.asyncio

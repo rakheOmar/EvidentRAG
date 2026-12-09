@@ -7,11 +7,8 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import Any
 
-from arq import func
-from arq.connections import RedisSettings
-from arq.cron import cron
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind
@@ -101,29 +98,25 @@ async def startup(ctx: dict) -> None:
                 resolved_settings.ingestion.storage_path
             )
 
-            if (
-                resolved_settings.messaging.durable_query_dispatch
-                or resolved_settings.messaging.durable_ingestion_dispatch
-            ):
-                broker = create_rabbitmq_consumers(
-                    RabbitMQConsumerSettings(
-                        url=resolved_settings.messaging.rabbitmq_url,
-                        exchange=resolved_settings.messaging.exchange,
-                        dead_letter_exchange=(
-                            resolved_settings.messaging.dead_letter_exchange
-                        ),
+            broker = create_rabbitmq_consumers(
+                RabbitMQConsumerSettings(
+                    url=resolved_settings.messaging.rabbitmq_url,
+                    exchange=resolved_settings.messaging.exchange,
+                    dead_letter_exchange=(
+                        resolved_settings.messaging.dead_letter_exchange
                     ),
-                    RabbitMQConsumerHandlers.from_worker_context(ctx),
-                )
+                ),
+                RabbitMQConsumerHandlers.from_worker_context(ctx),
+            )
+            try:
+                await broker.start()
+            except BaseException:
                 try:
-                    await broker.start()
-                except BaseException:
-                    try:
-                        await broker.stop()
-                    except Exception:
-                        logger.exception("rabbitmq_consumer_stop_failed")
-                    raise
-                ctx["rabbitmq_broker"] = broker
+                    await broker.stop()
+                except Exception:
+                    logger.exception("rabbitmq_consumer_stop_failed")
+                raise
+            ctx["rabbitmq_broker"] = broker
     except BaseException as exc:
         await teardown_resources(
             runtime=runtime,
@@ -378,9 +371,6 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
 
 
 async def reconcile_job_leases(ctx: dict) -> None:
-    messaging = ctx["settings"].messaging
-    if not (messaging.durable_query_dispatch or messaging.durable_ingestion_dispatch):
-        return
     with _job_observability("job_lease_reconciliation", {}, None) as event:
         await reconcile_jobs(ctx["runtime"].session_factory, redis=ctx["runtime"].redis)
         event["outcome"] = "success"
@@ -531,51 +521,6 @@ async def run_worker_runtime() -> None:
 
 def main() -> None:
     asyncio.run(run_worker_runtime())
-
-
-def create_worker_settings(app_settings: Settings | None = None) -> type:
-    resolved_settings = app_settings or settings or get_settings()
-    configured_cron_jobs = [
-        cron(cleanup_deleted_documents, hour=3, minute=0, unique=True),
-        cron(reconcile_document_eligibility, minute=0, unique=True),
-    ]
-    if (
-        resolved_settings.messaging.durable_query_dispatch
-        or resolved_settings.messaging.durable_ingestion_dispatch
-    ):
-        configured_cron_jobs.append(cron(reconcile_job_leases, unique=True))
-
-    class WorkerSettings:
-        functions: ClassVar[list] = [
-            run_message_pipeline,
-            func(
-                run_document_ingestion,
-                max_tries=resolved_settings.ingestion.retry_attempts,
-                timeout=resolved_settings.ingestion.job_timeout_seconds,
-            ),
-        ]
-        cron_jobs: ClassVar[list] = configured_cron_jobs
-        on_startup = staticmethod(startup)
-        on_shutdown = staticmethod(shutdown)
-        redis_settings = RedisSettings.from_dsn(resolved_settings.redis.url)
-
-    return WorkerSettings
-
-
-if TYPE_CHECKING:
-
-    class WorkerSettings:
-        functions: ClassVar[list]
-        cron_jobs: ClassVar[list]
-        on_startup: Any
-        on_shutdown: Any
-        redis_settings: RedisSettings
-
-
-def __getattr__(name: str) -> Any:
-    if name == "WorkerSettings":
-        return create_worker_settings()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":

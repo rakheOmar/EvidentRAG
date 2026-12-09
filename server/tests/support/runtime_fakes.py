@@ -149,7 +149,6 @@ class ApplicationRuntimeHarness:
     engine: FakeEngine = field(init=False)
     session_factory: object = field(default_factory=object)
     redis: FakeAsyncResource = field(init=False)
-    job_queue: FakeAsyncResource = field(init=False)
     telemetry: FakeTelemetryRuntime = field(init=False)
     qdrant_store: FakeQdrantStore | None = None
     embedding_client: FakeEmbeddingClient | None = None
@@ -159,7 +158,6 @@ class ApplicationRuntimeHarness:
     created_db_settings: object | None = None
     session_engine: object | None = None
     redis_url: str | None = None
-    job_queue_url: str | None = None
     migration_settings: object | None = None
     telemetry_app: object | None = None
     telemetry_settings: object | None = None
@@ -167,7 +165,6 @@ class ApplicationRuntimeHarness:
     def __post_init__(self) -> None:
         self.engine = FakeEngine(self)
         self.redis = FakeAsyncResource(self, "redis")
-        self.job_queue = FakeAsyncResource(self, "job_queue")
         self.telemetry = FakeTelemetryRuntime(self)
 
     def create_engine(self, settings: object) -> FakeEngine:
@@ -208,10 +205,6 @@ class ApplicationRuntimeHarness:
         self.redis_url = url
         return self.redis
 
-    def create_job_queue(self, url: str) -> FakeAsyncResource:
-        self.job_queue_url = url
-        return self.job_queue
-
     def upgrade_database(self, settings: object) -> None:
         self.migration_settings = settings
 
@@ -247,9 +240,6 @@ class ApplicationRuntimeHarness:
     def patch_main(self, monkeypatch: MonkeyPatch, module: Any) -> None:
         self._patch_runtime_dependencies(monkeypatch, module)
         monkeypatch.setattr(module, "upgrade_database", self.upgrade_database)
-        monkeypatch.setattr(
-            module.ArqRedis, "from_url", staticmethod(self.create_job_queue)
-        )
 
     def patch_worker(self, monkeypatch: MonkeyPatch, module: Any) -> None:
         self._patch_runtime_dependencies(monkeypatch, module)

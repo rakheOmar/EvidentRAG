@@ -34,8 +34,9 @@ flowchart LR
 
     C["React client"]:::client
     API["FastAPI<br/>REST and SSE"]:::api
-    Redis[("Redis<br/>queue and events")]:::store
-    subgraph Worker["ARQ worker"]
+    Redis[("Redis<br/>events and coordination")]:::store
+    RabbitMQ[("RabbitMQ<br/>durable job delivery")]:::store
+    subgraph Worker["Standalone worker and scheduler"]
         Ingest["PDF ingestion"]:::pipeline
         Query["Adaptive query pipeline<br/>retrieve, rerank, generate"]:::pipeline
     end
@@ -45,8 +46,9 @@ flowchart LR
     Models["Gemini and Cohere APIs"]:::external
 
     C -->|"HTTP / SSE"| API
-    API -->|"enqueue jobs"| Redis
-    Redis -->|"jobs"| Worker
+    API -->|"commit job and outbox"| PG
+    PG -->|"outbox dispatch"| RabbitMQ
+    RabbitMQ -->|"durable jobs"| Worker
     Worker -->|"events"| Redis
     Redis -->|"stream events"| API
     API <--> PG
@@ -60,17 +62,24 @@ flowchart LR
     Query --> Models
 ```
 
-The API enqueues ingestion and query jobs in Redis. The worker processes them,
-uses PostgreSQL, Qdrant and document storage, and publishes events for the API
-to stream back to the client.
+Query and ingestion use durable PostgreSQL job/outbox records and RabbitMQ
+consumers unconditionally; the application no longer has ARQ dispatch paths or
+durable-dispatch flags. Redis remains for events and coordination, not job
+dispatch. This describes the current code, not verified production deployment
+state: production queue and release state are unknown. See the [durable dispatch
+cutover and ARQ retirement runbook](docs/agents/durable-dispatch-cutover.md)
+for the historical pre-removal drain procedure and prior-release rollback
+safeguards. After code removal, rollback requires a prior compatible release;
+accepted durable work must be carefully drained and reconciled, never blindly
+replayed into ARQ.
 
 ## Tech stack
 
 | Layer | Choices |
 |---|---|
-| Backend | FastAPI, SQLAlchemy, ARQ, Python 3.13 and uv |
+| Backend | FastAPI, SQLAlchemy, Python 3.13 and uv |
 | Frontend | React 19, Vite, assistant-ui, Tailwind and Bun |
-| Storage | PostgreSQL, Qdrant, Redis and document storage |
+| Storage | PostgreSQL, RabbitMQ, Qdrant, Redis and document storage |
 | Models | Gemini embeddings and generation; Cohere reranking |
 | Infrastructure | Docker Compose |
 
@@ -143,10 +152,13 @@ Qdrant, Redis and document-storage addresses.
 The development stack also includes RabbitMQ. `RABBITMQ_URL` is
 `amqp://guest:guest@localhost:5672/` in `.env.example` and
 `amqp://guest:guest@rabbitmq:5672/` in `.env.docker`; `RABBITMQ_JOB_EXCHANGE` and
-`RABBITMQ_DEAD_LETTER_EXCHANGE` default to `jobs` and `jobs.dead`, and durable
-query dispatch is opt-in and off by default in development
-(`DURABLE_QUERY_DISPATCH=false`); stopping a running message requires durable
-query dispatch, and the ARQ queue is the legacy path. `SERVICE_VERSION`, `COMMIT_SHA`,
+`RABBITMQ_DEAD_LETTER_EXCHANGE` default to `jobs` and `jobs.dead`. Query and
+ingestion dispatch use the durable PostgreSQL outbox and RabbitMQ path
+unconditionally; there is no `DURABLE_QUERY_DISPATCH` runtime flag or ARQ
+fallback in the current code. Stopping a running message requires the durable
+dispatch path. Older pre-removal releases used different flag-based behavior;
+see the [cutover and rollback runbook](docs/agents/durable-dispatch-cutover.md)
+before applying guidance to one of those releases. `SERVICE_VERSION`, `COMMIT_SHA`,
 `SERVICE_INSTANCE_ID` and `REGION` are optional runtime metadata for logs and
 OpenTelemetry; when empty, the package version, git short hash, a generated
 instance ID and `unknown` region are used.

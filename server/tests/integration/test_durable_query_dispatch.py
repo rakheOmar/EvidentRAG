@@ -20,19 +20,6 @@ from app.infrastructure.db.models import JobRecord, Message, OutboxEvent, Thread
 from app.infrastructure.messaging.outbox_dispatcher import reconcile_jobs
 
 
-class _FakeJobQueue:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, dict[str, str]]] = []
-
-    async def enqueue_job(
-        self,
-        function_name: str,
-        message_id: str,
-        trace_context: dict[str, str],
-    ) -> None:
-        self.calls.append((function_name, message_id, trace_context))
-
-
 class _FakeDispatch:
     def __init__(self, *, available: bool = True) -> None:
         self.available = available
@@ -42,11 +29,9 @@ class _FakeDispatch:
 def _restore_app_state(client):
     state = client.app.state
     settings = state.settings
-    job_queue = state.job_queue
     outbox_dispatch = getattr(state, "outbox_dispatch", None)
     yield
     state.settings = settings
-    state.job_queue = job_queue
     state.outbox_dispatch = outbox_dispatch
 
 
@@ -75,47 +60,14 @@ def _query_intent(client, assistant_message_id: str) -> dict[str, object] | None
 
 
 @pytest.mark.integration
-def test_thread_submission_default_path_enqueues_arq_without_stranding_turn(
-    client,
-) -> None:
-    queue = _FakeJobQueue()
-    client.app.state.job_queue = queue
-
-    created = client.post(
-        "/api/v1/threads", json={"content": "What is durable dispatch?"}
-    )
-    assert created.status_code == 201, created.text
-    created_body = created.json()
-
-    appended = client.post(
-        f"/api/v1/threads/{created_body['thread']['id']}/messages",
-        json={"content": "And how does retry work?"},
-    )
-    assert appended.status_code == 201, appended.text
-    appended_body = appended.json()
-
-    assistant_message_ids = [
-        created_body["assistant_message"]["id"],
-        appended_body["assistant_message"]["id"],
-    ]
-    assert [call[:2] for call in queue.calls] == [
-        ("run_message_pipeline", assistant_message_id)
-        for assistant_message_id in assistant_message_ids
-    ]
-    for assistant_message_id in assistant_message_ids:
-        assert _query_intent(client, assistant_message_id) is None
-
-
-@pytest.mark.integration
 def test_thread_submission_with_durable_dispatch_persists_job_and_outbox(
     client,
 ) -> None:
     settings = client.app.state.settings
     client.app.state.settings = replace(
         settings,
-        messaging=replace(settings.messaging, durable_query_dispatch=True),
+        messaging=settings.messaging,
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         created = client.post(
@@ -152,13 +104,11 @@ def test_durable_query_admission_rejects_when_global_capacity_is_full(client) ->
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=1,
             query_per_owner_limit=1,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -212,7 +162,6 @@ def test_durable_query_admission_rejects_when_global_capacity_is_full(client) ->
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=1,
             query_per_owner_limit=1,
@@ -236,13 +185,11 @@ def test_query_admission_allows_only_one_outstanding_query_per_thread(client) ->
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=4,
             query_per_owner_limit=4,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         initial = client.post(
@@ -307,13 +254,11 @@ def test_query_admission_fails_closed_for_malformed_thread_attribution(client) -
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=10,
             query_per_owner_limit=10,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         accepted = client.post(
@@ -354,13 +299,11 @@ def test_query_admission_matches_legacy_job_through_message_thread(client) -> No
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=10,
             query_per_owner_limit=10,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         accepted = client.post(
@@ -405,13 +348,11 @@ def test_valid_persisted_thread_id_survives_thread_deletion_without_blocking_oth
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=10,
             query_per_owner_limit=10,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         accepted = client.post(
@@ -452,13 +393,11 @@ def test_query_admission_fails_closed_when_payload_disagrees_with_message_thread
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=10,
             query_per_owner_limit=10,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         thread_ids = []
@@ -511,13 +450,11 @@ def test_stalled_title_generation_does_not_block_admitted_query_or_call_for_reje
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=2,
             query_per_owner_limit=2,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     entered = Event()
     release = Event()
@@ -571,13 +508,11 @@ def test_query_admission_keeps_owner_attribution_after_thread_deletion(client) -
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=10,
             query_per_owner_limit=1,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
     try:
         first = client.post("/api/v1/threads", json={"content": "Keep my owner?"})
@@ -620,13 +555,11 @@ def test_title_persistence_failure_still_returns_accepted_query(client) -> None:
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=2,
             query_per_owner_limit=2,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
 
     class _TitleClient:
@@ -666,13 +599,11 @@ def test_title_generation_failure_still_returns_accepted_query(client) -> None:
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=2,
             query_per_owner_limit=2,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch()
 
     class _FailingTitleClient:
@@ -703,9 +634,8 @@ def test_durable_submission_is_busy_without_a_running_dispatcher(client) -> None
     settings = client.app.state.settings
     client.app.state.settings = replace(
         settings,
-        messaging=replace(settings.messaging, durable_query_dispatch=True),
+        messaging=settings.messaging,
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = None
     try:
         response = client.post(
@@ -728,9 +658,8 @@ def test_durable_submission_is_busy_when_dispatch_loop_is_unavailable(client) ->
     settings = client.app.state.settings
     client.app.state.settings = replace(
         settings,
-        messaging=replace(settings.messaging, durable_query_dispatch=True),
+        messaging=settings.messaging,
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _FakeDispatch(available=False)
     try:
         response = client.post(
@@ -761,10 +690,7 @@ class _RecordingRedis:
 
 def _enable_durable_mode(client) -> None:
     settings = client.app.state.settings
-    client.app.state.settings = replace(
-        settings, messaging=replace(settings.messaging, durable_query_dispatch=True)
-    )
-    client.app.state.job_queue = None
+    client.app.state.settings = replace(settings, messaging=settings.messaging)
     client.app.state.outbox_dispatch = _FakeDispatch()
 
 

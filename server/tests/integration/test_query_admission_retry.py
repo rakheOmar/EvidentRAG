@@ -20,13 +20,11 @@ def test_query_admission_retains_capacity_across_retry_until_terminal(client) ->
         settings,
         messaging=replace(
             settings.messaging,
-            durable_query_dispatch=True,
             query_admission_enabled=True,
             query_global_limit=1,
             query_per_owner_limit=1,
         ),
     )
-    client.app.state.job_queue = None
     client.app.state.outbox_dispatch = _AvailableDispatch()
     try:
         accepted = client.post(

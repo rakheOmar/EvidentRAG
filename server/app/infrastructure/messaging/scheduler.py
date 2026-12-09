@@ -83,9 +83,7 @@ def _due_actions(ctx: Mapping[str, Any], now: datetime) -> list[tuple[str, Calla
         )
     if now.hour == 3 and now.minute == 0:
         actions.append(("deleted_document_cleanup", cleanup_deleted_documents))
-    messaging = ctx["settings"].messaging
-    if messaging.durable_query_dispatch or messaging.durable_ingestion_dispatch:
-        actions.append(("job_lease_reconciliation", reconcile_job_leases))
+    actions.append(("job_lease_reconciliation", reconcile_job_leases))
     return actions
 
 

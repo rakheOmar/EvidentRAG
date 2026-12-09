@@ -13,7 +13,6 @@ pytestmark = pytest.mark.integration
 def test_upload_and_query_are_isolated_by_trusted_owner_dependency(client) -> None:
     current_owner = "owner-a"
     client.app.dependency_overrides[get_owner_id] = lambda: current_owner
-    client.app.state.job_queue = _JobQueue()
     try:
         upload_a = client.post(
             "/api/v1/documents?owner_id=owner-b",
@@ -80,8 +79,3 @@ def test_upload_and_query_are_isolated_by_trusted_owner_dependency(client) -> No
         client.portal.call(assert_persisted_owners)
     finally:
         client.app.dependency_overrides.pop(get_owner_id, None)
-
-
-class _JobQueue:
-    async def enqueue_job(self, function_name: str, *args, **kwargs) -> None:
-        return None

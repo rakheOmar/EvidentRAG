@@ -529,7 +529,8 @@ async def test_live_rabbitmq_worker_terminalizes_durable_query_failure(
 
 @pytest.mark.integration
 async def test_live_api_query_completes_through_durable_pipeline(
-    job_database: async_sessionmaker, rabbitmq_test_url: str
+    job_database: async_sessionmaker,
+    rabbitmq_test_url: str,
 ) -> None:
     """Submit through the API and complete a query through live durable delivery."""
 
@@ -568,7 +569,6 @@ async def test_live_api_query_completes_through_durable_pipeline(
             rabbitmq_url=rabbitmq_test_url,
             exchange=exchange,
             dead_letter_exchange=consumer_settings.dead_letter_exchange,
-            durable_query_dispatch=True,
         ),
     )
     redis = Redis.from_url(settings.redis.url)
@@ -607,8 +607,6 @@ async def test_live_api_query_completes_through_durable_pipeline(
     stream_iterator: AsyncIterator[Any] | None = None
     first_stream_event_task: asyncio.Task[Any] | None = None
     try:
-        await consumer.start()
-        await publisher.start()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
@@ -620,6 +618,27 @@ async def test_live_api_query_completes_through_durable_pipeline(
         thread_id = UUID(turn["thread"]["id"])
         user_message_id = UUID(turn["user_message"]["id"])
         message_id = UUID(turn["assistant_message"]["id"])
+
+        # Accepted work remains durably represented while traffic is held.
+        async with job_database() as session:
+            job = await session.scalar(
+                select(JobRecord).where(
+                    JobRecord.job_type == "query",
+                    JobRecord.payload["message_id"].astext == str(message_id),
+                )
+            )
+            event = (
+                await session.scalar(
+                    select(OutboxEvent).where(OutboxEvent.aggregate_id == job.id)
+                )
+                if job is not None
+                else None
+            )
+            assert job is not None and job.status == "queued"
+            assert event is not None and event.dispatched_at is None
+        # Resume the durable producer/consumer path after accounting for work.
+        await consumer.start()
+        await publisher.start()
 
         path = f"/api/v1/threads/{thread_id}/messages/{message_id}/events"
         request = Request(
@@ -707,7 +726,6 @@ async def test_live_api_query_completes_through_durable_pipeline(
                 break
             await asyncio.sleep(0.05)
         assert terminal_state == ("completed", "completed")
-
         async with job_database() as session:
             user_message = await session.get(Message, user_message_id)
             answer = await session.scalar(

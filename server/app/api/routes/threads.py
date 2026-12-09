@@ -18,7 +18,6 @@ from sqlalchemy.orm import selectinload
 from app.api.dependencies import (
     RedisDep,
     SessionFactoryDep,
-    get_job_queue,
     get_llm_client,
     get_owner_id,
     get_session_factory,
@@ -497,10 +496,6 @@ async def _create_turn(
     return user_message, assistant_message
 
 
-def _durable_dispatch_enabled(request: Request) -> bool:
-    return get_settings(request).messaging.durable_query_dispatch
-
-
 async def _submit_thread_turn(
     request: Request,
     *,
@@ -509,15 +504,11 @@ async def _submit_thread_turn(
     thread_id: UUID | None = None,
     action: str,
 ) -> ThreadTurnResponse:
-    job_queue = get_job_queue(request)
-    durable_dispatch = _durable_dispatch_enabled(request)
     outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
     durable_available = outbox_dispatch is not None and getattr(
         outbox_dispatch, "available", False
     )
-    if (job_queue is None and not durable_dispatch) or (
-        durable_dispatch and not durable_available
-    ):
+    if not durable_available:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Message processing is unavailable"},
@@ -525,7 +516,7 @@ async def _submit_thread_turn(
 
     session_factory = get_session_factory(request)
     messaging = get_settings(request).messaging
-    admission_enabled = durable_dispatch and messaging.query_admission_enabled
+    admission_enabled = messaging.query_admission_enabled
     # Admission-enabled title generation happens after the accepted turn is
     # committed. Other paths may generate before opening a database transaction.
     title = (
@@ -659,21 +650,20 @@ async def _submit_thread_turn(
             session, thread=thread, content=content
         )
         trace_context = inject_job_context()
-        if durable_dispatch:
-            payload = dict(
-                query_job_payload(
-                    message_id=assistant_message.id,
-                    trace_context=trace_context,
-                )
+        payload = dict(
+            query_job_payload(
+                message_id=assistant_message.id,
+                trace_context=trace_context,
             )
-            if admission_enabled:
-                payload["thread_id"] = str(thread.id)
-            await create_job(
-                session,
-                job_type="query",
-                owner_id=owner_id,
-                payload=payload,
-            )
+        )
+        if admission_enabled:
+            payload["thread_id"] = str(thread.id)
+        await create_job(
+            session,
+            job_type="query",
+            owner_id=owner_id,
+            payload=payload,
+        )
         await session.commit()
         await session.refresh(thread)
         await session.refresh(user_message)
@@ -704,12 +694,6 @@ async def _submit_thread_turn(
         else:
             turn_response.thread.title = generated_title
 
-    if not durable_dispatch and job_queue is not None:
-        await job_queue.enqueue_job(
-            "run_message_pipeline",
-            str(turn_response.assistant_message.id),
-            trace_context,
-        )
     enrich_wide_event(
         action=action,
         thread={
@@ -843,12 +827,6 @@ async def stop_message(
     session_factory: SessionFactoryDep,
     owner_id: str = Depends(get_owner_id),
 ) -> MessageResponse:
-    if not _durable_dispatch_enabled(request):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={"message": "Stopping a message requires durable query dispatch"},
-        )
-
     async with session_factory() as session:
         await _owned_thread(session, thread_id, owner_id)
         message = await session.scalar(

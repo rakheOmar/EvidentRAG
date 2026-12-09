@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -284,6 +283,21 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
 
     runtime = ApplicationRuntimeHarness(qdrant_degradation=True)
     runtime.patch_worker(monkeypatch, worker_module)
+
+    class _Broker:
+        started = False
+        stopped = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    broker = _Broker()
+    monkeypatch.setattr(
+        worker_module, "create_rabbitmq_consumers", lambda *_args, **_kwargs: broker
+    )
     log_records: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         worker_module.logger,
@@ -294,6 +308,7 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     ctx: dict[str, object] = {}
 
     await worker_module.startup(ctx)
+    assert broker.started is True
 
     assert runtime.created_db_settings is runtime.settings.db
     assert runtime.session_engine is runtime.engine
@@ -332,6 +347,7 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
         "settings": runtime.settings,
         "arag_router": runtime.arag_router,
         "telemetry": runtime.telemetry,
+        "rabbitmq_broker": broker,
     }
     startup_records = [
         record for record in log_records if record[0] == "worker_startup"
@@ -343,6 +359,7 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
         {"stage": "qdrant_payload_index", "field": "source_id"}
     ]
     await worker_module.shutdown(ctx)
+    assert broker.stopped is True
     assert "embedding_closed" in runtime.lifecycle
 
 
@@ -362,89 +379,42 @@ class _FakeConsumerBroker:
 
 
 @pytest.mark.asyncio
-async def test_worker_reconciles_leases_when_durable_dispatch_is_enabled(
-    monkeypatch,
-) -> None:
+async def test_worker_reconciles_leases_unconditionally(monkeypatch) -> None:
     from app import worker as worker_module
     from tests.support.settings import build_runtime_settings
 
     base = build_runtime_settings()
-    durable_settings = replace(
-        base, messaging=replace(base.messaging, durable_query_dispatch=True)
-    )
-    ingestion_settings = replace(
-        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
-    )
     reconciled: list[object] = []
 
     async def fake_reconcile_jobs(session_factory: object, *, redis: object) -> None:
         reconciled.append((session_factory, redis))
 
     monkeypatch.setattr(worker_module, "reconcile_jobs", fake_reconcile_jobs)
-    ctx = _runtime_context(settings=durable_settings)
-    ingestion_ctx = _runtime_context(settings=ingestion_settings)
+    ctx = _runtime_context(settings=base)
 
     await worker_module.reconcile_job_leases(ctx)
-    await worker_module.reconcile_job_leases(ingestion_ctx)
-    await worker_module.reconcile_job_leases(_runtime_context(settings=base))
 
     runtime = cast(Any, ctx["runtime"])
-    ingestion_runtime = cast(Any, ingestion_ctx["runtime"])
-    assert reconciled == [
-        (runtime.session_factory, runtime.redis),
-        (ingestion_runtime.session_factory, ingestion_runtime.redis),
-    ]
+    assert reconciled == [(runtime.session_factory, runtime.redis)]
 
 
-def test_worker_schedules_lease_reconciliation_only_in_durable_mode() -> None:
-    from app import worker as worker_module
-    from tests.support.settings import build_runtime_settings
-
-    base = build_runtime_settings()
-    durable_settings = replace(
-        base, messaging=replace(base.messaging, durable_query_dispatch=True)
-    )
-    ingestion_settings = replace(
-        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
-    )
-
-    def cron_coroutines(settings) -> list[object]:
-        return [
-            job.coroutine
-            for job in worker_module.create_worker_settings(settings).cron_jobs
-        ]
-
-    assert worker_module.reconcile_job_leases in cron_coroutines(durable_settings)
-    assert worker_module.reconcile_job_leases in cron_coroutines(ingestion_settings)
-    assert worker_module.reconcile_job_leases not in cron_coroutines(base)
-
-
-def test_standalone_schedule_preserves_maintenance_cadence_and_durable_gate() -> None:
+def test_standalone_schedule_preserves_maintenance_cadence() -> None:
     from datetime import UTC, datetime
 
     from app.infrastructure.messaging.scheduler import _due_actions
     from tests.support.settings import build_runtime_settings
 
     base = build_runtime_settings()
-    durable = replace(
-        base, messaging=replace(base.messaging, durable_ingestion_dispatch=True)
-    )
     base_ctx = {"settings": base}
-    durable_ctx = {"settings": durable}
 
     at_hourly_boundary = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
     assert [name for name, _ in _due_actions(base_ctx, at_hourly_boundary)] == [
-        "document_eligibility_reconciliation"
-    ]
-    assert [name for name, _ in _due_actions(durable_ctx, at_hourly_boundary)] == [
         "document_eligibility_reconciliation",
         "job_lease_reconciliation",
     ]
     assert [
         name
-        for name, _ in _due_actions(
-            durable_ctx, datetime(2026, 12, 8, 3, 0, tzinfo=UTC)
-        )
+        for name, _ in _due_actions(base_ctx, datetime(2026, 12, 8, 3, 0, tzinfo=UTC))
     ] == [
         "document_eligibility_reconciliation",
         "deleted_document_cleanup",
@@ -459,11 +429,7 @@ async def test_worker_startup_starts_and_stops_consumers_in_durable_mode(
     from app import worker as worker_module
     from tests.support.settings import build_runtime_settings
 
-    base = build_runtime_settings()
-    durable_settings = replace(
-        base, messaging=replace(base.messaging, durable_query_dispatch=True)
-    )
-    runtime = ApplicationRuntimeHarness(settings=durable_settings)
+    runtime = ApplicationRuntimeHarness(settings=build_runtime_settings())
     runtime.patch_worker(monkeypatch, worker_module)
     broker = _FakeConsumerBroker()
     monkeypatch.setattr(
@@ -487,11 +453,7 @@ async def test_worker_startup_stops_partially_started_consumers(
     from app import worker as worker_module
     from tests.support.settings import build_runtime_settings
 
-    base = build_runtime_settings()
-    durable_settings = replace(
-        base, messaging=replace(base.messaging, durable_query_dispatch=True)
-    )
-    runtime = ApplicationRuntimeHarness(settings=durable_settings)
+    runtime = ApplicationRuntimeHarness(settings=build_runtime_settings())
     runtime.patch_worker(monkeypatch, worker_module)
     broker = _FakeConsumerBroker(start_error=ConnectionError("broker unavailable"))
     monkeypatch.setattr(
@@ -654,6 +616,11 @@ async def test_worker_startup_records_model_catalog_degradation(monkeypatch) -> 
         model_catalog_error=RuntimeError("model service unavailable")
     )
     runtime.patch_worker(monkeypatch, worker_module)
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda *_args, **_kwargs: _FakeConsumerBroker(),
+    )
     log_records: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         worker_module.logger,
@@ -809,20 +776,6 @@ async def test_worker_startup_preserves_primary_and_both_cleanup_failures(
     assert caught.value is primary
     notes = "\n".join(primary.__notes__)
     assert "runtime failed" in notes and "telemetry failed" in notes
-
-
-def test_worker_settings_registers_message_pipeline() -> None:
-    from app import worker as worker_module
-
-    assert (
-        worker_module.WorkerSettings.functions[0] is worker_module.run_message_pipeline
-    )
-    document_function = worker_module.WorkerSettings.functions[1]
-    assert document_function.name == "run_document_ingestion"
-    assert document_function.max_tries == 3
-    assert worker_module.WorkerSettings.cron_jobs[0].name == (
-        "cron:cleanup_deleted_documents"
-    )
 
 
 @pytest.mark.asyncio
@@ -1017,4 +970,4 @@ def test_importing_worker_has_no_settings_or_logging_side_effects(
 
     worker_module = importlib.import_module("app.worker")
     assert callable(worker_module.run_message_pipeline)
-    assert callable(worker_module.create_worker_settings)
+    assert callable(worker_module.reconcile_job_leases)
