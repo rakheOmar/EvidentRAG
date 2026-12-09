@@ -11,7 +11,8 @@ deployment without explicit operator approval and capacity/provider quotas.
 The harness posts unique new conversations to `POST /api/v1/threads` using the
 Query submission API, then follows `GET /api/v1/threads/{thread_id}/messages/{assistant_message_id}/events`
 and records time to a terminal SSE event separately from submission-response
-latency. `--completion-timeout` bounds each SSE connection's read timeout. It
+latency. `--completion-timeout` is a total monotonic deadline for opening and
+reading the SSE stream; heartbeat traffic does not extend it. It
 reports accepted 2xx submissions, HTTP rejections, transport/completion errors,
 submission latency, and terminal-event completion latency. This is completion
 of a `done` event, not an independent verification of Answer quality or provider
@@ -23,9 +24,23 @@ that scheduled tick rather than delaying/replaying it. Output reports scheduled
 ticks, attempted request count, actual submissions/second, cap-saturated ticks,
 and missed scheduling ticks; offered `--rate` is not actual throughput. Queue
 age is not returned by the public API and is not measurable here.
-A future authenticated deployment can provide `EVIDENTRAG_BEARER_TOKEN`; no
-credential is accepted on the command line or printed. The current development
-identity seam may not require authentication.
+Live runs authenticate by posting `EVIDENTRAG_USERNAME` and
+`EVIDENTRAG_PASSWORD` environment variables to `/api/v1/auth/login`; the server's
+`evidentrag_session` cookie is retained in memory and reused for both Query POST
+and SSE GET requests. Do not put credentials in command-line arguments. The
+harness never prints credentials, cookie values, or login response bodies. Set
+`--origin` to an HTTP(S) origin configured in the server's allowed-origin list
+(for example `--origin https://app.example.test`); it defaults to `--target`.
+Origin is sent on login, submission, and SSE requests. Dry runs do not inspect
+credentials or make network requests; live runs still require
+`--confirm-live-load`.
+The login endpoint's redirects are rejected; credentials are never forwarded
+to a redirect destination. SSE uses a direct HTTP(S) connection so it can enforce
+the total completion deadline. If the configured HTTP(S) proxy would handle the
+target, the harness fails before login rather than silently bypassing the proxy.
+Run only against a target reachable directly, or configure a proxy bypass for
+that target when direct access is explicitly allowed; this harness does not
+support proxy-routed SSE.
 
 The final realistic test remains an operator-run acceptance exercise from a
 separate machine after production-like topology, authentication, dashboards and
