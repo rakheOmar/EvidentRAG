@@ -138,6 +138,27 @@ describe("AuthGate", () => {
 		expect(replacementDraft).toHaveValue("");
 	});
 
+	it("keeps drafts concealed through transient focus failures and restores them on retry", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValue({ username: "alice" });
+		renderGate(<DraftWorkspace />);
+		const draft = await screen.findByLabelText("Draft");
+		fireEvent.change(draft, { target: { value: "unsaved work" } });
+		vi.mocked(fetchCurrentUser).mockRejectedValueOnce(
+			new ApiError("Service unavailable", 503),
+		);
+
+		fireEvent.focus(window);
+		const retry = await screen.findByRole("button", { name: "Retry" });
+		expect(screen.getByRole("alert")).toHaveTextContent("Service unavailable");
+		expect(draft).not.toBeVisible();
+
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "alice" });
+		fireEvent.click(retry);
+		await waitFor(() => expect(draft).toBeVisible());
+		expect(screen.getByLabelText("Draft")).toBe(draft);
+		expect(draft).toHaveValue("unsaved work");
+	});
+
 	it("ignores a stale initial session response after focus revalidation", async () => {
 		let resolveInitial!: (user: { username: string }) => void;
 		const initial = new Promise<{ username: string }>((resolve) => {

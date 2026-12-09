@@ -1109,7 +1109,7 @@ describe("useEvidentRuntime", () => {
 		]);
 	});
 
-	it("ignores async SSE done hydration when cancelled before image hydration completes", async () => {
+	it("preserves a terminal answer when stopped during image hydration", async () => {
 		const originalCreateObjectUrl = URL.createObjectURL;
 		Object.defineProperty(URL, "createObjectURL", {
 			configurable: true,
@@ -1185,7 +1185,8 @@ describe("useEvidentRuntime", () => {
 			await act(async () => {
 				await result.current.adapter.onCancel?.();
 			});
-			expect(result.current.isRunning).toBe(false);
+			expect(result.current.isRunning).toBe(true);
+			expect(stopMessageMock).not.toHaveBeenCalled();
 
 			await act(async () => {
 				resolveImageFetch({
@@ -1196,13 +1197,18 @@ describe("useEvidentRuntime", () => {
 				await Promise.resolve();
 			});
 
-			expect(result.current.isRunning).toBe(false);
-			expect(result.current.messages[1]?.status).toBe("running");
-			expect(result.current.messages[1]?.contentParts).toEqual([
-				{ text: "Starting...", type: "reasoning" },
-			]);
-			expect(getMessageEvidence("assistant-cancel-race")).toBeNull();
-			expect(getMessageSegments("assistant-cancel-race")).toBeNull();
+			await waitFor(() => {
+				expect(result.current.isRunning).toBe(false);
+				expect(result.current.messages[1]).toMatchObject({
+					contentParts: [
+						{ image: "blob:cancel-race", type: "image" },
+						{ text: "Completed answer", type: "text" },
+					],
+					status: "complete",
+				});
+			});
+			expect(getMessageEvidence("assistant-cancel-race")).not.toBeNull();
+			expect(getMessageSegments("assistant-cancel-race")).not.toBeNull();
 		} finally {
 			Object.defineProperty(URL, "createObjectURL", {
 				configurable: true,

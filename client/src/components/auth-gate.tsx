@@ -24,6 +24,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	const [restoring, setRestoring] = useState(true);
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState("");
+	const [focusValidationFailed, setFocusValidationFailed] = useState(false);
 
 	function clearPrivateState() {
 		queryClient.clear();
@@ -60,6 +61,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			const check = ++identityCheck.current;
 			setRestoring(true);
 			setError("");
+			setFocusValidationFailed(false);
 			try {
 				const current = await fetchCurrentUser();
 				if (check !== identityCheck.current) return;
@@ -67,9 +69,14 @@ export function AuthGate({ children }: { children: ReactNode }) {
 				setUser(current);
 			} catch (cause) {
 				if (check !== identityCheck.current) return;
-				clearPrivateState();
-				setUser(null);
-				setError(asAppError(cause).message);
+				const failure = asAppError(cause);
+				if (failure.status === 401) {
+					clearPrivateState();
+					setUser(null);
+				} else {
+					setFocusValidationFailed(true);
+					setError(failure.message);
+				}
 			} finally {
 				if (check === identityCheck.current) setRestoring(false);
 			}
@@ -179,10 +186,31 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
 	return (
 		<div key={user.username}>
-			{restoring && <p role="status">Restoring session…</p>}
+			{(restoring || focusValidationFailed) && (
+				<div role="status">
+					<p>
+						{focusValidationFailed
+							? "Could not verify session."
+							: "Restoring session…"}
+					</p>
+					{focusValidationFailed && (
+						<>
+							{error && <p role="alert">{error}</p>}
+							<button
+								onClick={() => window.dispatchEvent(new Event("focus"))}
+								type="button"
+							>
+								Retry
+							</button>
+						</>
+					)}
+				</div>
+			)}
 			<div
-				aria-hidden={restoring}
-				style={restoring ? { display: "none" } : undefined}
+				aria-hidden={restoring || focusValidationFailed}
+				style={
+					restoring || focusValidationFailed ? { display: "none" } : undefined
+				}
 			>
 				<div className="flex items-center justify-end gap-3 border-b p-2">
 					<span>{user.username}</span>

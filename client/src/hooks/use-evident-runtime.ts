@@ -347,6 +347,9 @@ export function useEvidentRuntime() {
 	}, [historyQuery.error, notify]);
 
 	const onCancel = useCallback(async () => {
+		if (lifecycleRef.current.runPhase === "hydrating") {
+			return;
+		}
 		const { activeMessageId, activeThreadId } = lifecycleRef.current;
 		if (lifecycleRef.current.runPhase === "submitting") {
 			lifecycleRef.current.cancelledSubmissionTokens.add(

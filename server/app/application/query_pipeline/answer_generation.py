@@ -110,7 +110,9 @@ class AnswerGenerator:
         last_stream_publish_at: float | None = None
         last_stream_payload: dict[str, object] | None = None
 
-        async def publish_stream_snapshot(step: str, text: str, *, force: bool = False) -> None:
+        async def publish_stream_snapshot(
+            step: str, text: str, *, force: bool = False
+        ) -> None:
             nonlocal last_stream_publish_at, last_stream_payload
             now = perf_counter()
             payload: dict[str, object] = {
@@ -124,9 +126,7 @@ class AnswerGenerator:
                 return
             if force and payload == last_stream_payload:
                 return
-            await self._publish(
-                message.id, "content_parts", payload, throttle=False
-            )
+            await self._publish(message.id, "content_parts", payload, throttle=False)
             last_stream_publish_at = now
             last_stream_payload = payload
 
