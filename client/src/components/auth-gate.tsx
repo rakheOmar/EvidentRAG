@@ -123,7 +123,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		}
 	}
 
-	if (restoring) return <p role="status">Restoring session…</p>;
+	if (restoring && !user) return <p role="status">Restoring session…</p>;
 	if (!user) {
 		return (
 			<main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-4 p-6">
@@ -179,19 +179,25 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
 	return (
 		<div key={user.username}>
-			<div className="flex items-center justify-end gap-3 border-b p-2">
-				<span>{user.username}</span>
-				<button
-					className="rounded border px-3 py-1"
-					disabled={busy}
-					onClick={signOut}
-					type="button"
-				>
-					Sign out
-				</button>
+			{restoring && <p role="status">Restoring session…</p>}
+			<div
+				aria-hidden={restoring}
+				style={restoring ? { display: "none" } : undefined}
+			>
+				<div className="flex items-center justify-end gap-3 border-b p-2">
+					<span>{user.username}</span>
+					<button
+						className="rounded border px-3 py-1"
+						disabled={busy}
+						onClick={signOut}
+						type="button"
+					>
+						Sign out
+					</button>
+				</div>
+				{error && <p role="alert">{error}</p>}
+				{children}
 			</div>
-			{error && <p role="alert">{error}</p>}
-			{children}
 		</div>
 	);
 }

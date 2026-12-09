@@ -7,6 +7,7 @@ import {
 	screen,
 	waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthGate } from "@/components/auth-gate";
 import { fetchCurrentUser, login, logout } from "@/lib/api";
@@ -19,18 +20,26 @@ vi.mock("@/lib/api", () => ({
 	register: vi.fn(),
 }));
 
-function renderGate() {
+function renderGate(children = <p>Private workspace</p>) {
 	const client = new QueryClient({
 		defaultOptions: { queries: { retry: false } },
 	});
 	const result = render(
 		<QueryClientProvider client={client}>
-			<AuthGate>
-				<p>Private workspace</p>
-			</AuthGate>
+			<AuthGate>{children}</AuthGate>
 		</QueryClientProvider>,
 	);
 	return { ...result, client };
+}
+
+function DraftWorkspace() {
+	const [draft, setDraft] = useState("");
+	return (
+		<label>
+			Draft
+			<input value={draft} onChange={(event) => setDraft(event.target.value)} />
+		</label>
+	);
 }
 
 describe("AuthGate", () => {
@@ -90,6 +99,43 @@ describe("AuthGate", () => {
 
 		expect(await screen.findByText("bob")).toBeInTheDocument();
 		expect(client.getQueryData(["private"])).toBeUndefined();
+	});
+
+	it("retains the mounted workspace and draft while same-account focus revalidates", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValue({ username: "alice" });
+		renderGate(<DraftWorkspace />);
+		const draft = await screen.findByLabelText("Draft");
+		fireEvent.change(draft, { target: { value: "unsaved work" } });
+		let finishCheck!: (user: { username: string }) => void;
+		vi.mocked(fetchCurrentUser).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishCheck = resolve;
+			}),
+		);
+
+		fireEvent.focus(window);
+		expect(screen.getByRole("status")).toHaveTextContent("Restoring session");
+		expect(draft).not.toBeVisible();
+		await act(async () => finishCheck({ username: "alice" }));
+
+		expect(screen.getByLabelText("Draft")).toBe(draft);
+		expect(draft).toHaveValue("unsaved work");
+		expect(draft).toBeVisible();
+	});
+
+	it("discards the mounted workspace and draft when focus changes accounts", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValue({ username: "alice" });
+		renderGate(<DraftWorkspace />);
+		const draft = await screen.findByLabelText("Draft");
+		fireEvent.change(draft, { target: { value: "alice draft" } });
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "bob" });
+
+		fireEvent.focus(window);
+		await screen.findByText("bob");
+
+		const replacementDraft = screen.getByLabelText("Draft");
+		expect(replacementDraft).not.toBe(draft);
+		expect(replacementDraft).toHaveValue("");
 	});
 
 	it("ignores a stale initial session response after focus revalidation", async () => {
