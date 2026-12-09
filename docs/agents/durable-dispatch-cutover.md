@@ -40,13 +40,54 @@ claimed. Do not run destructive commands.
   durable consumers and maintenance duties. Verify deployed worker and schedule
   ownership in the target environment; code configuration alone is not proof
   that deployed duties are running.
+- The deployment Compose file defines `worker` with `WORKER_WORKLOAD=query`
+  (Query consumer and scheduled maintenance) and `worker-ingestion` with
+  `WORKER_WORKLOAD=ingestion` (ingestion consumer, no scheduled maintenance).
+  The API owns outbox dispatch. Prefetch defaults are Query 4 and ingestion 1;
+  they are tuning defaults, not capacity guarantees. The development Compose
+  project has its own topology; inspect the exact file and effective environment
+  for the target release rather than assuming these deployment roles exist
+  there.
 - PostgreSQL `job_records` and `outbox_events` are authoritative for durable
   work. RabbitMQ delivery is at-least-once. ARQ job/results are separate and
   cannot be assumed represented in those tables.
 - Migration history in `server/migrations/versions/` includes the transactional
   outbox (`20261206_06`), job records (`20261206_07`), retry lifecycle
-  (`20261206_08`), and later lifecycle changes. Verify the deployed Alembic
-  revision; this list is not a migration instruction.
+  (`20261206_08`), and later lifecycle changes, including local authentication
+  (`20261209_12`). The backend currently runs Alembic upgrade-to-head during
+  startup. For a release, verify a restorable PostgreSQL backup, inspect the
+  current revision and migration set, and coordinate one migration/release
+  operation; do not let independently rolling releases race startup migrations.
+  Verify the resulting revision before accepting submissions. This description
+  is not evidence that production migration or restore has been rehearsed.
+
+## Private-account launch gate
+
+Local-account authentication is implemented, but this runbook records no
+production security validation or launch approval. Before allowing private users,
+require HTTPS at a trusted edge, a unique stable `AUTH_SESSION_SECRET` (at least
+32 characters), `AUTH_COOKIE_SECURE=true`, and an exact `AUTH_ALLOWED_ORIGINS`
+allowlist matching the browser origin. Keep signup disabled except for a
+controlled account-creation window. Verify session cookie behavior and login,
+logout, authenticated document assets, and SSE using the real HTTPS origin.
+Legacy `demo-owner` data is not automatically assigned to an account; decide and
+audit any explicit ownership transfer before promising access. Do not treat
+successful authentication as a substitute for dispatch, migration, backup, or
+recovery gates.
+
+## Recovery evidence boundary
+
+Repository tests exercise selected durable-work paths, but they do not establish
+production recovery or cutover readiness. In particular, successful query,
+ingestion, retry, or isolated worker-crash tests do not prove recovery for every
+live worker failure, broker redelivery/acknowledgment race, scheduled maintenance
+failure, or restore scenario. Before a target-environment cutover, require
+production-equivalent evidence for Query and ingestion crash/retry/exhaustion,
+outbox and broker redelivery, lease fencing, maintenance ownership, and backup
+restore; retain correlated job, outbox, broker, and worker evidence. Realistic
+load and capacity limits are not established by configured prefetch or isolated
+tests. If a gate is not demonstrated in the target topology, keep submissions
+gated and report it as unresolved rather than claiming readiness.
 
 ## Preconditions / stop gate
 

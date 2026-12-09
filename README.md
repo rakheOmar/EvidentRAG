@@ -130,6 +130,27 @@ restarts. Existing data with legacy `demo-owner` attribution is not reassigned
 automatically: it remains inaccessible until an administrator performs a
 deliberate ownership assignment.
 
+Treat authentication as a private-launch prerequisite, not as evidence that a
+deployment is production-ready. Terminate HTTPS at a trusted edge, serve the
+browser and API from the intended origin, and configure that exact origin in
+`AUTH_ALLOWED_ORIGINS`; secure cookies will not work over plain HTTP. Keep the
+session secret stable across API replicas and releases (rotating it invalidates
+existing sessions). Leave signup disabled except during a controlled account
+creation window. Before granting access, explicitly decide whether legacy
+`demo-owner` documents/chats are to remain inaccessible or be assigned to a
+specific account through a reviewed, auditable operation; never assign them
+implicitly to the first registrant. Confirm login, logout, authenticated
+document assets, and SSE paths through the real HTTPS origin before launch.
+
+The backend currently runs Alembic upgrade-to-head during startup. For an
+existing deployment, take and verify a restorable PostgreSQL backup, inspect the
+current revision and pending migrations, and plan migration as a coordinated
+release step before bringing up API/worker processes. Do not have multiple
+independent releases migrate the same database concurrently. Verify the resulting
+revision and service behavior before accepting submissions; a successful
+container start is not a substitute for migration or recovery evidence. This
+repository does not establish a production migration/restore rehearsal.
+
 ```powershell
 # Inspect services and logs
 docker compose --env-file .env.docker -f docker-compose.dev.yml ps -a
@@ -151,6 +172,14 @@ For deployment, `docker compose --env-file .env.docker up -d --build` uses
 Qdrant version against existing data, back it up and follow the
 [Qdrant upgrade guidance](docs/previous-operations-guide.md#upgrading-an-existing-qdrant-volume);
 never upgrade across minor versions blindly.
+
+The deployment Compose definition has two worker services: `worker` runs with
+`WORKER_WORKLOAD=query` and owns Query consumers plus scheduled maintenance;
+`worker-ingestion` runs with `WORKER_WORKLOAD=ingestion` and owns ingestion
+consumers, without scheduled maintenance. Their prefetch defaults are 4 and 1
+respectively and are configurable; these defaults are not capacity guarantees.
+The API owns outbox dispatch. Scale or roll these roles only with a deployment-
+specific plan and verified broker, database, storage, and recovery behavior.
 
 ## Model configuration
 
