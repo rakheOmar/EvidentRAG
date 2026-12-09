@@ -188,6 +188,15 @@ count against these limits; full capacity returns HTTP 429 before upload storage
 or retry state changes. Outstanding ingestion jobs without an owner block new
 admission until investigated. These limits do not bound provider concurrency.
 
+To inspect missing ready/current document points without modifying data, run
+`uv run python -m app.application.operator.missing_points --owner-id <owner-id>`
+from `server/` using the target database and Qdrant configuration. Optional
+`--max-documents`, `--max-points`, `--batch-size`, and `--max-requests` bound
+the scan. The JSON distinguishes absent IDs from document-payload mismatches;
+`scan_complete` means the configured bounds were not exceeded, not that the
+result is an atomic snapshot. The diagnostic does not validate vector contents
+or repair data; investigate findings before taking action.
+
 ## Model configuration
 
 `.env.example` lists the configuration defaults. Compose uses `.env.docker` for
