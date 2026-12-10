@@ -7,10 +7,44 @@ from uuid import uuid4
 import httpx
 import pytest
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.models import PointStruct, SparseVector
 
 from app.core.config import QdrantSettings
-from app.infrastructure.qdrant.client import QdrantStore
+from app.infrastructure.qdrant.client import EvidenceVectorRecord, QdrantStore
+
+
+@pytest.mark.integration
+async def test_document_point_verification_requires_named_dense_vector() -> None:
+    client = AsyncQdrantClient(":memory:")
+    store = QdrantStore(
+        QdrantSettings(
+            url="", evidence_collection=f"test_{uuid4().hex}", vector_dimensions=3
+        ),
+        client,
+    )
+    document_id = str(uuid4())
+    evidence_id = str(uuid4())
+    try:
+        await store.ensure_collection()
+        await store.upsert_evidence(
+            [
+                EvidenceVectorRecord(
+                    evidence_id=evidence_id,
+                    document_id=document_id,
+                    source_id=str(uuid4()),
+                    owner_id="test-owner",
+                    eligible=False,
+                    dense_vector=[1.0, 0.0, 0.0],
+                    sparse_text="evidence retrieval",
+                )
+            ]
+        )
+        assert await store.has_document_points(document_id, [evidence_id]) is True
+        await client.delete_vectors(
+            store.collection, points=[evidence_id], vectors=["dense"], wait=True
+        )
+        assert await store.has_document_points(document_id, [evidence_id]) is False
+    finally:
+        await client.close()
 
 
 @pytest.mark.integration
@@ -31,35 +65,39 @@ async def test_eligible_evidence_is_retrievable_from_qdrant() -> None:
     store = QdrantStore(settings, client)
     try:
         await store.ensure_collection()
-        await store.upsert_points(
+        eligible_id = str(uuid4())
+        hidden_id = str(uuid4())
+        await store.upsert_evidence(
             [
-                PointStruct(
-                    id=1,
-                    vector={
-                        "dense": [1.0, 0.0, 0.0],
-                        "sparse": SparseVector(
-                            indices=[3256819748, 2299776251], values=[1.0, 1.0]
-                        ),
-                    },
-                    payload={"eligible": True, "content": "evidence retrieval"},
+                EvidenceVectorRecord(
+                    evidence_id=eligible_id,
+                    document_id=str(uuid4()),
+                    source_id=str(uuid4()),
+                    owner_id="test-owner",
+                    eligible=True,
+                    dense_vector=[1.0, 0.0, 0.0],
+                    sparse_text="evidence retrieval",
+                    locator="eligible-c0",
                 ),
-                PointStruct(
-                    id=2,
-                    vector={
-                        "dense": [1.0, 0.0, 0.0],
-                        "sparse": SparseVector(
-                            indices=[3256819748, 2299776251], values=[1.0, 1.0]
-                        ),
-                    },
-                    payload={"eligible": False, "content": "hidden evidence"},
+                EvidenceVectorRecord(
+                    evidence_id=hidden_id,
+                    document_id=str(uuid4()),
+                    source_id=str(uuid4()),
+                    owner_id="test-owner",
+                    eligible=False,
+                    dense_vector=[1.0, 0.0, 0.0],
+                    sparse_text="hidden evidence",
+                    locator="hidden-c0",
                 ),
             ]
         )
         results = await store.hybrid_search(
-            query_text="evidence retrieval", dense_vector=[1.0, 0.0, 0.0]
+            query_text="evidence retrieval",
+            dense_vector=[1.0, 0.0, 0.0],
+            owner_id="test-owner",
         )
-        assert [point.payload["content"] for point in results if point.payload] == [
-            "evidence retrieval"
+        assert [point.payload["locator"] for point in results if point.payload] == [
+            "eligible-c0"
         ]
     finally:
         await client.delete_collection(collection)

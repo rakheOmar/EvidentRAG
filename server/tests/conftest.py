@@ -11,54 +11,35 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 
 from app import main as main_module
-from app.core.config import DatabaseSettings, Settings
+from app.core.config import Settings, get_settings
 from app.infrastructure.db.session import create_engine
+from tests.support.settings import integration_database_settings
 
 
-def _is_disposable_database(database_name: str) -> bool:
-    normalized = database_name.casefold()
-    return normalized.startswith("test_") or normalized.endswith("_test")
-
-
-def _destructive_schema_reset_enabled() -> bool:
-    return os.getenv("TEST_ALLOW_DESTRUCTIVE_SCHEMA_RESET", "").casefold() == "true"
+@pytest.fixture
+def rabbitmq_test_url() -> str:
+    url = os.environ.get("RABBITMQ_TEST_URL")
+    if not url:
+        pytest.skip("set RABBITMQ_TEST_URL to run RabbitMQ integration tests")
+    return url
 
 
 def _integration_settings(settings: Settings) -> Settings:
-    database_name = os.getenv("TEST_POSTGRES_DB")
-    if database_name is None:
-        pytest.skip(
-            "integration tests require TEST_POSTGRES_DB to name a disposable database"
-        )
-
-    if not _is_disposable_database(database_name):
-        pytest.fail(
-            "refusing destructive integration setup: TEST_POSTGRES_DB must "
-            "start with 'test_' or end with '_test'"
-        )
-    if not _destructive_schema_reset_enabled():
-        pytest.skip(
-            "integration tests require TEST_ALLOW_DESTRUCTIVE_SCHEMA_RESET=true"
-        )
-
-    database = DatabaseSettings(
-        host=os.getenv("TEST_POSTGRES_HOST", settings.db.host),
-        port=int(os.getenv("TEST_POSTGRES_PORT", str(settings.db.port))),
-        user=os.getenv("TEST_POSTGRES_USER", settings.db.user),
-        password=os.getenv("TEST_POSTGRES_PASSWORD", settings.db.password),
-        db=database_name,
+    database = integration_database_settings(
+        purpose="integration tests", fallback=settings.db
     )
     return replace(settings, db=database)
 
 
 def _test_client(*, reset_schema: bool) -> Iterator[TestClient]:
     original_settings = main_module.settings
-    main_module.settings = _integration_settings(original_settings)
+    resolved_settings = _integration_settings(original_settings or get_settings())
+    main_module.settings = resolved_settings
     try:
         if reset_schema:
 
             async def _reset_schema() -> None:
-                engine = create_engine(main_module.settings.db)
+                engine = create_engine(resolved_settings.db)
                 try:
                     async with engine.begin() as conn:
                         await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))

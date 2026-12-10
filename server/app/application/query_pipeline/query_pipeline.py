@@ -1,42 +1,48 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import cast
+from typing import Literal, cast
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
 from app.application.query_pipeline.answer_generation import AnswerGenerator
-from app.application.query_pipeline.content_parts import (
-    answer_content_parts,
-    reasoning_part,
-)
+from app.application.query_pipeline.content_parts import reasoning_part
 from app.application.query_pipeline.conversation_context import ConversationMemory
 from app.application.query_pipeline.errors import (
     AnswerGenerationError,
     NonRetryablePipelineError,
     NoRelevantEvidenceError,
 )
-from app.application.query_pipeline.retrieval import (
-    EvidenceRetriever,
-    FusedRerankOutcome,
-    candidate_rows,
+from app.application.query_pipeline.presentation import (
+    build_done_sse_payload,
+    build_sse_event,
 )
+from app.application.query_pipeline.retrieval import EvidenceRetriever, load_evidence
 from app.core.logging import enrich_wide_event
+from app.core.provider_workload import query_provider_workload
 from app.core.telemetry import record_degradation
+from app.infrastructure.db.job_lifecycle import (
+    JobLease,
+    StaleJobAttemptError,
+    renew_job_lease,
+)
 from app.infrastructure.db.models import (
-    Evidence,
     Message,
     MessageEvidenceCandidate,
     Thread,
 )
 from app.infrastructure.llm.context_manager import ContextManager
+from app.infrastructure.messaging.message_events import (
+    is_message_cancelled,
+    message_events_channel,
+)
 
 MARKDOWN_SEGMENT_INSTRUCTION = (
     'Each object must have a "text" key and an "evidence_ids" key. '
@@ -100,6 +106,8 @@ MAX_SUB_QUERIES = 4
 
 MIN_EVENT_INTERVAL_S = 2.0
 
+HEARTBEAT_MIN_INTERVAL_S = 1.0
+
 CLIENT_ERROR_MESSAGE = "The answer pipeline failed. Please try again."
 
 AGGREGATION_SYSTEM_PROMPT = (
@@ -156,6 +164,8 @@ class QueryPipeline:
         self._conversation = ConversationMemory(llm_client)
         self._arag_router = arag_router
         self._last_publish_at: float | None = None
+        self._lease_active = False
+        self._lease_lost = asyncio.Event()
         self._answer_generator = AnswerGenerator(
             llm_client=llm_client,
             context_manager=getattr(
@@ -165,8 +175,14 @@ class QueryPipeline:
             default_system_prompt=SIMPLE_SYSTEM_PROMPT,
         )
 
-    async def run(self, message_id) -> None:
+    async def run(self, message_id, *, lease: JobLease | None = None) -> None:
+        with query_provider_workload():
+            await self._run(message_id, lease=lease)
+
+    async def _run(self, message_id, *, lease: JobLease | None = None) -> None:
         started_at = perf_counter()
+        self._lease_active = lease is not None
+        self._lease_lost.clear()
         wide_event: dict[str, object] = {
             "event": "message_pipeline_run",
             "message_id": str(message_id),
@@ -182,34 +198,56 @@ class QueryPipeline:
                 raise NonRetryablePipelineError(
                     f"Assistant message not found: {message_id}"
                 )
-            if assistant_message.reply_to_message_id is None:
-                raise NonRetryablePipelineError(
-                    f"Assistant message missing user turn: {assistant_message.id}"
-                )
 
-            user_message = await session.get(
-                Message, assistant_message.reply_to_message_id
-            )
-            thread = await session.get(Thread, assistant_message.thread_id)
-            if user_message is None or thread is None:
-                raise NonRetryablePipelineError(
-                    f"Thread context not found for message: {message_id}"
-                )
+            # The message completion is committed with the answer. A worker can
+            # die before the enclosing durable Job is completed, so redelivery
+            # must treat that committed result as success rather than rerunning
+            # the pipeline (which could conflict with the answer's unique key).
+            if assistant_message.status == "completed":
+                return
+
             assistant_message_id = assistant_message.id
             assistant_message_id_str = str(assistant_message_id)
-            thread_id_str = str(thread.id)
-
-            context = await self._conversation.build_context(
-                session, thread, user_message
-            )
-            effective_query_text = context["effective_query_text"]
-            context_prefix = context["context_prefix"]
-            conversation_history = context["conversation_history"]
-
-            assistant_message.status = "running"
-            await session.commit()
-
+            thread_id_str = str(assistant_message.thread_id)
+            heartbeat: asyncio.Task[None] | None = None
             try:
+                if assistant_message.reply_to_message_id is None:
+                    raise NonRetryablePipelineError(
+                        f"Assistant message missing user turn: {assistant_message.id}"
+                    )
+
+                user_message = await session.get(
+                    Message, assistant_message.reply_to_message_id
+                )
+                thread = await session.get(Thread, assistant_message.thread_id)
+                if user_message is None or thread is None:
+                    raise NonRetryablePipelineError(
+                        f"Thread context not found for message: {message_id}"
+                    )
+
+                if lease is not None and not await renew_job_lease(
+                    session, lease=lease, lease_seconds=lease.lease_seconds
+                ):
+                    self._lease_lost.set()
+                    raise StaleJobAttemptError(
+                        f"job attempt {lease.attempt} no longer owns {lease.job_id}"
+                    )
+
+                heartbeat = (
+                    asyncio.create_task(self._renew_lease(lease))
+                    if lease is not None
+                    else None
+                )
+                context = await self._conversation.build_context(
+                    session, thread, user_message
+                )
+                effective_query_text = context["effective_query_text"]
+                context_prefix = context["context_prefix"]
+                conversation_history = context["conversation_history"]
+
+                assistant_message.status = "running"
+                await session.commit()
+
                 route = "simple"
                 sub_queries: list[str] = []
                 if self._arag_router is not None:
@@ -242,26 +280,19 @@ class QueryPipeline:
                         sub_queries,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
-                elif route == "comparison":
-                    done_payload = await self._run_comparison_route(
+                elif route in ("comparison", "aggregation"):
+                    done_payload = await self._run_multi_query_route(
                         session,
                         assistant_message,
                         effective_query_text,
                         context_prefix,
                         sub_queries,
-                        wide_event,
-                        reasoning_trace,
-                    )
-                elif route == "aggregation":
-                    done_payload = await self._run_aggregation_route(
-                        session,
-                        assistant_message,
-                        effective_query_text,
-                        context_prefix,
-                        sub_queries,
-                        wide_event,
-                        reasoning_trace,
+                        route=cast(Literal["comparison", "aggregation"], route),
+                        wide_event=wide_event,
+                        reasoning_trace=reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
                 elif route == "conversation":
                     done_payload = await self._run_conversation_route(
@@ -281,6 +312,7 @@ class QueryPipeline:
                         context_prefix,
                         wide_event,
                         reasoning_trace,
+                        owner_id=thread.owner_id,
                     )
 
                 if done_payload is None and self._llm_client is not None:
@@ -294,32 +326,88 @@ class QueryPipeline:
                     )
 
                 wide_event["outcome"] = "success"
+            except StaleJobAttemptError:
+                await session.rollback()
+                raise
             except Exception as exc:
-                await self._mark_message_failed(
-                    session,
-                    assistant_message_id,
-                    CLIENT_ERROR_MESSAGE,
+                if self._lease_lost.is_set():
+                    await session.rollback()
+                    raise StaleJobAttemptError(
+                        "job attempt no longer owns the message"
+                    ) from exc
+                retrying = (
+                    lease is not None
+                    and lease.attempt < lease.max_attempts
+                    and not isinstance(exc, NonRetryablePipelineError)
                 )
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": [],
-                        "error": True,
-                        "error_message": CLIENT_ERROR_MESSAGE,
-                    },
-                )
+                if retrying and lease is not None:
+                    await session.rollback()
+                    await self._publish(
+                        assistant_message_id,
+                        "content_parts",
+                        {
+                            "parts": [
+                                reasoning_part(
+                                    "Previous attempt failed. "
+                                    f"Retrying ({lease.attempt + 1} of "
+                                    f"{lease.max_attempts})."
+                                )
+                            ]
+                        },
+                        throttle=False,
+                    )
+                    await self._publish(
+                        assistant_message_id,
+                        "content_parts",
+                        {"parts": []},
+                        throttle=False,
+                    )
+                else:
+                    terminal = await self._mark_message_failed(
+                        session,
+                        assistant_message_id,
+                        CLIENT_ERROR_MESSAGE,
+                        lease=lease,
+                    )
+                    if not terminal:
+                        raise StaleJobAttemptError(
+                            f"job attempt no longer owns {assistant_message_id}"
+                        ) from exc
+                    await self._publish(
+                        assistant_message_id,
+                        "done",
+                        build_done_sse_payload(
+                            thread_id=thread_id_str,
+                            message_id=assistant_message_id_str,
+                            error=True,
+                            error_message=CLIENT_ERROR_MESSAGE,
+                        ),
+                    )
                 wide_event["outcome"] = "error"
                 wide_event["error_type"] = type(exc).__name__
                 wide_event["error_message"] = str(exc)
                 raise
             finally:
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await heartbeat
                 wide_event["duration_ms"] = round(
                     (perf_counter() - started_at) * 1000, 2
                 )
                 enrich_wide_event(pipeline=wide_event)
+
+            if lease is not None and (
+                self._lease_lost.is_set()
+                or not await renew_job_lease(
+                    session, lease=lease, lease_seconds=lease.lease_seconds
+                )
+            ):
+                self._lease_lost.set()
+                await session.rollback()
+                raise StaleJobAttemptError(
+                    f"job attempt {lease.attempt} no longer owns {lease.job_id}"
+                )
 
             assistant_message.status = "completed"
             assistant_message.completed_at = assistant_message.updated_at = (
@@ -327,43 +415,21 @@ class QueryPipeline:
             )
             await session.commit()
 
+            await self._publish(
+                assistant_message_id,
+                "done",
+                build_done_sse_payload(
+                    thread_id=thread_id_str,
+                    message_id=assistant_message_id_str,
+                    answer=done_payload,
+                ),
+            )
             if done_payload:
-                cp = answer_content_parts(
-                    cast(str, done_payload["full_text"]),
-                    cast(list[dict[str, object]], done_payload["evidence"]),
-                )
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": cp,
-                        "reasoning_trace": done_payload["reasoning_trace"],
-                        "segments": done_payload["segments"],
-                        "evidence": done_payload["evidence"],
-                        "context_usage": done_payload["context_usage"],
-                        "full_text": done_payload["full_text"],
-                        "id": done_payload["id"],
-                        "error": False,
-                    },
-                )
                 await self._conversation.update_summary(
                     session,
                     thread,
                     user_message.content_text,
                     cast(str, done_payload["full_text"]),
-                )
-            else:
-                await self._publish(
-                    assistant_message_id,
-                    "done",
-                    {
-                        "thread_id": thread_id_str,
-                        "message_id": assistant_message_id_str,
-                        "content_parts": [],
-                        "error": False,
-                    },
                 )
 
     async def _mark_message_failed(
@@ -371,12 +437,19 @@ class QueryPipeline:
         session,
         message_id: uuid.UUID,
         error_message: str,
-    ) -> None:
+        *,
+        lease: JobLease | None = None,
+    ) -> bool:
         await session.rollback()
+
+        if lease is not None and not await renew_job_lease(
+            session, lease=lease, lease_seconds=lease.lease_seconds
+        ):
+            return False
 
         failed_message = await session.get(Message, message_id)
         if failed_message is None:
-            return
+            return False
 
         failed_message.status = "failed"
         failed_message.error_message = error_message
@@ -391,6 +464,8 @@ class QueryPipeline:
                 message_id=str(message_id),
                 outcome="error",
             )
+            return False
+        return True
 
     async def _run_simple_route(
         self,
@@ -400,6 +475,8 @@ class QueryPipeline:
         context_prefix: str | None = None,
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        *,
+        owner_id: str,
     ) -> dict[str, object] | None:
         await self._publish(
             message.id,
@@ -411,74 +488,34 @@ class QueryPipeline:
         if not self._retriever.can_retrieve:
             return None
 
-        search_results, dense_vector = await self._retriever.search(query_text)
-        if isinstance(search_results, dict):
-            search_results = {
-                stage: await self._retriever.filter_retrievable_points(session, points)
-                for stage, points in search_results.items()
-            }
-        else:
-            search_results = await self._retriever.filter_retrievable_points(
-                session, search_results
-            )
         await self._publish(
             message.id,
             "content_parts",
             {"parts": [reasoning_part("Retrieving Evidence from Qdrant...")]},
         )
         self._trace_step(reasoning_trace, "Retrieving Evidence from Qdrant...")
-        await self._stage_candidates(session, message, search_results)
 
-        fused_points = (
-            search_results.get("fused", [])
-            if isinstance(search_results, dict)
-            else search_results
-        )
-        if wide_event is not None:
-            wide_event["retrieval_count"] = len(fused_points)
-
-        trace_evidence_ids: list[uuid.UUID] = []
-        for point in fused_points[:5]:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            trace_evidence_ids.append(uuid.UUID(str(raw_eid)))
-        if trace_evidence_ids and reasoning_trace is not None:
-            trace_rows = (
-                await session.scalars(
-                    select(Evidence)
-                    .where(Evidence.id.in_(trace_evidence_ids))
-                    .options(selectinload(Evidence.document))
+        async def _on_fused(fused_candidates: list[dict[str, object]]) -> None:
+            if fused_candidates and reasoning_trace is not None:
+                self._trace_retrieval(
+                    reasoning_trace,
+                    f"Retrieved {len(fused_candidates)} candidates",
+                    fused_candidates,
                 )
-            ).all()
-            trace_by_id = {row.id: row for row in trace_rows}
-            trace_candidates = [
-                candidate
-                for evidence_id in trace_evidence_ids
-                if evidence_id in trace_by_id
-                for candidate in candidate_rows(trace_by_id, [evidence_id])
-            ]
-            self._trace_retrieval(
-                reasoning_trace,
-                f"Retrieved {len(trace_candidates)} candidates",
-                trace_candidates,
+            await self._publish(
+                message.id,
+                "content_parts",
+                {
+                    "parts": [
+                        reasoning_part("Fusing dense + sparse candidates via RRF...")
+                    ]
+                },
+            )
+            self._trace_step(
+                reasoning_trace, "Fusing dense + sparse candidates via RRF..."
             )
 
-        await self._publish(
-            message.id,
-            "content_parts",
-            {"parts": [reasoning_part("Fusing dense + sparse candidates via RRF...")]},
-        )
-        self._trace_step(reasoning_trace, "Fusing dense + sparse candidates via RRF...")
-
-        selected_evidence_ids: list[uuid.UUID] = []
-        for point in fused_points:
-            raw_eid = (point.payload or {}).get("evidence_id")
-            if raw_eid is None:
-                continue
-            selected_evidence_ids.append(uuid.UUID(str(raw_eid)))
-        evidence_metadata: dict[uuid.UUID, dict[str, object]] = {}
-        if self._retriever.rerank_client is not None and fused_points:
+        async def _on_rerank() -> None:
             await self._publish(
                 message.id,
                 "content_parts",
@@ -491,13 +528,34 @@ class QueryPipeline:
             self._trace_step(
                 reasoning_trace, "Reranking top-20 candidates via Cohere..."
             )
-            outcome = await self._rerank_fused_candidates(
-                session, message, query_text, dense_vector, fused_points
-            )
-            selected_evidence_ids = outcome["evidence_ids"]
-            evidence_metadata = outcome["metadata"]
 
+        outcome = await self._retriever.retrieve(
+            session,
+            query_text,
+            owner_id=owner_id,
+            include_staging=True,
+            on_fused=_on_fused,
+            on_rerank=_on_rerank,
+        )
+
+        for record in outcome.get("staged_records", []):
+            session.add(
+                MessageEvidenceCandidate(
+                    message_id=message.id,
+                    stage=record["stage"],
+                    evidence_id=record["evidence_id"],
+                    rank=record["rank"],
+                    score=record["score"],
+                    extra=record["extra"],
+                )
+            )
+
+        selected_evidence_ids = outcome["evidence_ids"]
+        evidence_metadata = outcome["metadata"]
         if wide_event is not None:
+            wide_event["retrieval_count"] = outcome.get(
+                "retrieval_count", len(selected_evidence_ids)
+            )
             wide_event["rerank_count"] = len(selected_evidence_ids)
 
         if self._llm_client is not None and selected_evidence_ids:
@@ -521,6 +579,7 @@ class QueryPipeline:
         rerank_query: str | None = None,
         top_n: int = 5,
         rerank: bool = True,
+        owner_id: str,
     ) -> tuple[
         list[uuid.UUID], list[dict[str, object]], dict[uuid.UUID, dict[str, object]]
     ]:
@@ -528,6 +587,7 @@ class QueryPipeline:
             outcome = await self._retriever.retrieve(
                 retrieval_session,
                 query_text,
+                owner_id=owner_id,
                 rerank_query=rerank_query,
                 top_n=top_n,
                 rerank=rerank,
@@ -547,6 +607,8 @@ class QueryPipeline:
         sub_queries: list[str],
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
+        *,
+        owner_id: str,
     ) -> dict[str, object] | None:
         if not sub_queries:
             sub_queries = [query_text]
@@ -568,7 +630,9 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, step_text)
 
-            retrieval = await self._retriever.retrieve(session, sub_query)
+            retrieval = await self._retriever.retrieve(
+                session, sub_query, owner_id=owner_id
+            )
             evidence_ids = retrieval["evidence_ids"]
             candidates = retrieval["candidates"]
             metadata = retrieval["metadata"]
@@ -580,11 +644,14 @@ class QueryPipeline:
 
             intermediate = ""
             if evidence_ids and self._llm_client is not None:
-                evidence_contents: list[str] = []
-                for eid in evidence_ids:
-                    evidence = await session.get(Evidence, eid)
-                    if evidence is not None:
-                        evidence_contents.append(evidence.content)
+                evidence_by_id = await load_evidence(
+                    session, evidence_ids, owner_id=owner_id
+                )
+                evidence_contents = [
+                    evidence_by_id[eid].content
+                    for eid in evidence_ids
+                    if eid in evidence_by_id
+                ]
                 context = context_prefix + "\n\n" if context_prefix else ""
                 if intermediate_answers:
                     context += (
@@ -656,13 +723,16 @@ class QueryPipeline:
 
         return None
 
-    async def _run_comparison_route(
+    async def _run_multi_query_route(
         self,
         session,
         message: Message,
         query_text: str,
         context_prefix: str | None,
         sub_queries: list[str],
+        *,
+        route: Literal["comparison", "aggregation"],
+        owner_id: str,
         wide_event: dict[str, object] | None = None,
         reasoning_trace: list[dict[str, object]] | None = None,
     ) -> dict[str, object] | None:
@@ -670,9 +740,21 @@ class QueryPipeline:
             sub_queries = [query_text]
         sub_queries = sub_queries[:MAX_SUB_QUERIES]
 
-        step_text = (
-            f"Comparison: Retrieving evidence for {len(sub_queries)} entities..."
-        )
+        if route == "comparison":
+            step_text = (
+                f"Comparison: Retrieving evidence for {len(sub_queries)} entities..."
+            )
+            wide_event_key = "comparison_entities"
+            system_prompt = COMPARISON_SYSTEM_PROMPT
+            rerank_query: str | None = query_text
+        else:
+            step_text = (
+                f"Aggregation: Retrieving across {len(sub_queries)} reformulations..."
+            )
+            wide_event_key = "aggregation_reformulations"
+            system_prompt = AGGREGATION_SYSTEM_PROMPT
+            rerank_query = None
+
         await self._publish(
             message.id,
             "content_parts",
@@ -683,9 +765,10 @@ class QueryPipeline:
         tasks = [
             self._retrieve_evidence_isolated(
                 sq,
-                rerank_query=query_text,
+                rerank_query=rerank_query,
                 top_n=20,
                 rerank=False,
+                owner_id=owner_id,
             )
             for sq in sub_queries
         ]
@@ -714,7 +797,11 @@ class QueryPipeline:
             )
             self._trace_step(reasoning_trace, "Ranking merged evidence...")
             reranked = await self._retriever.rerank_evidence_ids(
-                session, query_text, all_evidence_ids, top_n=10
+                session,
+                query_text,
+                all_evidence_ids,
+                top_n=10,
+                owner_id=owner_id,
             )
             all_evidence_ids = reranked["evidence_ids"]
             merged_candidates = reranked["candidates"]
@@ -724,7 +811,7 @@ class QueryPipeline:
             )
 
         if wide_event is not None:
-            wide_event["comparison_entities"] = len(sub_queries)
+            wide_event[wide_event_key] = len(sub_queries)
             wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
 
         if self._llm_client is not None and all_evidence_ids:
@@ -733,87 +820,7 @@ class QueryPipeline:
                 message,
                 query_text,
                 all_evidence_ids,
-                COMPARISON_SYSTEM_PROMPT,
-                context_prefix=context_prefix,
-                evidence_metadata=evidence_metadata_by_id,
-                reasoning_trace=reasoning_trace,
-            )
-
-        return None
-
-    async def _run_aggregation_route(
-        self,
-        session,
-        message: Message,
-        query_text: str,
-        context_prefix: str | None,
-        sub_queries: list[str],
-        wide_event: dict[str, object] | None = None,
-        reasoning_trace: list[dict[str, object]] | None = None,
-    ) -> dict[str, object] | None:
-        if not sub_queries:
-            sub_queries = [query_text]
-        sub_queries = sub_queries[:MAX_SUB_QUERIES]
-
-        step_text = (
-            f"Aggregation: Retrieving across {len(sub_queries)} reformulations..."
-        )
-        await self._publish(
-            message.id,
-            "content_parts",
-            {"parts": [reasoning_part(step_text)]},
-        )
-        self._trace_step(reasoning_trace, step_text)
-
-        tasks = [
-            self._retrieve_evidence_isolated(sq, top_n=20, rerank=False)
-            for sq in sub_queries
-        ]
-        results = await asyncio.gather(*tasks)
-
-        seen: set[uuid.UUID] = set()
-        all_evidence_ids: list[uuid.UUID] = []
-        evidence_metadata_by_id: dict[uuid.UUID, dict[str, object]] = {}
-        for sq, (ev_ids, cands, metadata) in zip(sub_queries, results, strict=True):
-            self._trace_retrieval(
-                reasoning_trace,
-                f"Retrieved candidates for '{sq}'",
-                cands,
-            )
-            evidence_metadata_by_id.update(metadata)
-            for eid in ev_ids:
-                if eid not in seen:
-                    seen.add(eid)
-                    all_evidence_ids.append(eid)
-
-        if self._retriever.rerank_client is not None and all_evidence_ids:
-            await self._publish(
-                message.id,
-                "content_parts",
-                {"parts": [reasoning_part("Ranking merged evidence...")]},
-            )
-            self._trace_step(reasoning_trace, "Ranking merged evidence...")
-            reranked = await self._retriever.rerank_evidence_ids(
-                session, query_text, all_evidence_ids, top_n=10
-            )
-            all_evidence_ids = reranked["evidence_ids"]
-            merged_candidates = reranked["candidates"]
-            evidence_metadata_by_id = reranked["metadata"]
-            self._trace_retrieval(
-                reasoning_trace, "Reranked merged candidates", merged_candidates
-            )
-
-        if wide_event is not None:
-            wide_event["aggregation_reformulations"] = len(sub_queries)
-            wide_event["retrieved_evidence_count"] = len(all_evidence_ids)
-
-        if self._llm_client is not None and all_evidence_ids:
-            return await self._answer_generator.generate_and_persist(
-                session,
-                message,
-                query_text,
-                all_evidence_ids,
-                AGGREGATION_SYSTEM_PROMPT,
+                system_prompt,
                 context_prefix=context_prefix,
                 evidence_metadata=evidence_metadata_by_id,
                 reasoning_trace=reasoning_trace,
@@ -865,57 +872,6 @@ class QueryPipeline:
             reasoning_trace=reasoning_trace,
         )
 
-    async def _stage_candidates(
-        self, session, message: Message, search_results
-    ) -> None:
-        if isinstance(search_results, dict):
-            stages = search_results.items()
-        else:
-            stages = (("fused", search_results),)
-
-        for stage, points in stages:
-            for rank, point in enumerate(points):
-                raw_eid = (point.payload or {}).get("evidence_id")
-                if raw_eid is None:
-                    continue
-                session.add(
-                    MessageEvidenceCandidate(
-                        message_id=message.id,
-                        stage=stage,
-                        evidence_id=uuid.UUID(str(raw_eid)),
-                        rank=rank,
-                        score=point.score,
-                    )
-                )
-
-    async def _rerank_fused_candidates(
-        self,
-        session,
-        message: Message,
-        query_text: str,
-        query_embedding: list[float],
-        fused_points,
-    ) -> FusedRerankOutcome:
-        outcome = await self._retriever.rerank_fused(
-            session,
-            query_text=query_text,
-            query_embedding=query_embedding,
-            fused_points=fused_points,
-        )
-        for stage in ("reranked", "selected"):
-            for rank, item in enumerate(outcome["ranked"]):
-                session.add(
-                    MessageEvidenceCandidate(
-                        message_id=message.id,
-                        stage=stage,
-                        evidence_id=item["evidence_id"],
-                        rank=rank,
-                        score=item["score"],
-                        extra=item["metadata"] or {},
-                    )
-                )
-        return outcome
-
     def _trace_step(
         self,
         reasoning_trace: list[dict[str, object]] | None,
@@ -957,6 +913,40 @@ class QueryPipeline:
             }
         )
 
+    async def _renew_lease(self, lease: JobLease) -> None:
+        """Renew the job lease while the pipeline runs.
+
+        Each renewal uses its own session: the pipeline session may hold an
+        open transaction, and a lost renewal must stop the attempt instead of
+        letting a superseded worker keep streaming or committing.
+        """
+        remaining = (lease.lease_until - datetime.now(UTC)).total_seconds()
+        interval = max(HEARTBEAT_MIN_INTERVAL_S, remaining / 3)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                async with self._session_factory() as session:
+                    renewed = await renew_job_lease(
+                        session,
+                        lease=lease,
+                        lease_seconds=lease.lease_seconds,
+                    )
+                    await session.commit()
+            except Exception:  # noqa: BLE001 - treat renewal failure as lost ownership
+                self._lease_lost.set()
+                return
+            if not renewed:
+                self._lease_lost.set()
+                return
+            interval = max(HEARTBEAT_MIN_INTERVAL_S, lease.lease_seconds / 3)
+
+    async def _raise_if_attempt_stale(self, message_id) -> None:
+        if self._lease_lost.is_set():
+            raise StaleJobAttemptError("job attempt no longer owns the message")
+        if self._lease_active and await is_message_cancelled(self._redis, message_id):
+            self._lease_lost.set()
+            raise StaleJobAttemptError("message was cancelled")
+
     async def _publish(
         self,
         message_id,
@@ -964,6 +954,7 @@ class QueryPipeline:
         data: Mapping[str, object],
         throttle: bool = True,
     ) -> None:
+        await self._raise_if_attempt_stale(message_id)
         if throttle:
             now = perf_counter()
             if self._last_publish_at is not None:
@@ -971,9 +962,10 @@ class QueryPipeline:
                 if elapsed < MIN_EVENT_INTERVAL_S:
                     await asyncio.sleep(MIN_EVENT_INTERVAL_S - elapsed)
             self._last_publish_at = perf_counter()
+        await self._raise_if_attempt_stale(message_id)
 
-        channel = f"message:{message_id}:events"
-        message = json.dumps({"event": event, "data": data})
+        channel = message_events_channel(message_id)
+        message = build_sse_event(event, data)
         try:
             await self._redis.publish(channel, message)
         except Exception as exc:  # noqa: BLE001 - event publishing is best effort

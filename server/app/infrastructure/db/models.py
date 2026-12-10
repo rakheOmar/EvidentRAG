@@ -25,13 +25,48 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+class LocalUser(Base):
+    __tablename__ = "local_users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    username: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_now
+    )
+
+
+class LocalSession(Base):
+    __tablename__ = "local_sessions"
+    __table_args__ = (Index("ix_local_sessions_expires_at", "expires_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("local_users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_now
+    )
+
+
 class Source(Base):
     __tablename__ = "sources"
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
-    source_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    owner_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_key: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), nullable=True
@@ -51,6 +86,9 @@ class Source(Base):
     )
 
     documents: Mapped[list[Document]] = relationship(back_populates="source")
+    __table_args__ = (
+        UniqueConstraint("owner_id", "source_key", name="uq_sources_owner_source_key"),
+    )
 
 
 class Document(Base):
@@ -75,7 +113,7 @@ class Document(Base):
         Integer, nullable=False, default=1, server_default="1"
     )
     status: Mapped[str] = mapped_column(
-        Text, nullable=False, default="pending", server_default="pending", index=True
+        Text, nullable=False, default="queued", server_default="queued", index=True
     )
     is_current: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false", index=True
@@ -86,6 +124,15 @@ class Document(Base):
     byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     ingestion_progress: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ingestion_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
     warnings: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"
     )
@@ -129,6 +176,22 @@ class Document(Base):
             "source_id",
             unique=True,
             postgresql_where=text("is_current"),
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'queued', 'processing', 'publishing', 'ready', "
+            "'ready_with_warnings', 'failed', 'deleted', 'cancelled')",
+            name="ck_documents_status",
+        ),
+        CheckConstraint(
+            "ingestion_attempts >= 0",
+            name="ck_documents_ingestion_attempts",
+        ),
+        CheckConstraint(
+            "(status NOT IN ('processing', 'publishing') "
+            "AND lease_token IS NULL AND lease_until IS NULL) "
+            "OR (status IN ('processing', 'publishing') "
+            "AND (lease_token IS NULL) = (lease_until IS NULL))",
+            name="ck_documents_lease_state",
         ),
     )
 
@@ -181,6 +244,7 @@ class Thread(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    owner_id: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     summary: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
@@ -255,7 +319,7 @@ class Message(Base):
             name="ck_messages_role",
         ),
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed')",
+            "status IN ('pending', 'running', 'completed', 'failed', 'cancelled')",
             name="ck_messages_status",
         ),
         UniqueConstraint("thread_id", "position", name="uq_messages_thread_position"),
@@ -425,3 +489,112 @@ class ErmScore(Base):
 
     query_embedding: Mapped[ErmQueryEmbedding] = relationship(back_populates="scores")
     evidence: Mapped[Evidence] = relationship()
+
+
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    event_type: Mapped[str] = mapped_column(Text, nullable=False)
+    aggregate_type: Mapped[str] = mapped_column(Text, nullable=False)
+    aggregate_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_now, server_default="now()"
+    )
+    dispatched_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    failed_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, default=_now, server_default="now()"
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_outbox_events_pending",
+            "available_at",
+            "created_at",
+            postgresql_where=text("dispatched_at IS NULL AND failed_at IS NULL"),
+        ),
+    )
+
+
+class JobRecord(Base):
+    __tablename__ = "job_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    job_type: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="queued", server_default="queued"
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default="3"
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default="now()"
+    )
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    lease_until: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default="now()"
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+            name="ck_job_records_status",
+        ),
+        CheckConstraint(
+            "attempts >= 0 AND max_attempts > 0 AND attempts <= max_attempts",
+            name="ck_job_records_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'running' AND lease_token IS NOT NULL AND lease_until IS NOT NULL) "
+            "OR (status <> 'running' AND lease_token IS NULL AND lease_until IS NULL)",
+            name="ck_job_records_lease_state",
+        ),
+        Index(
+            "ix_job_records_queued",
+            "available_at",
+            "id",
+            postgresql_where=text("status = 'queued'"),
+        ),
+        Index(
+            "ix_job_records_expired_lease",
+            "lease_until",
+            postgresql_where=text("status = 'running'"),
+        ),
+        Index(
+            "ix_job_records_outstanding_message",
+            text("(payload ->> 'message_id')"),
+            postgresql_where=text("status IN ('queued', 'running')"),
+        ),
+    )

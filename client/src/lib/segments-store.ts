@@ -10,6 +10,10 @@ export function getMessageSegments(messageId: string): Segment[] | null {
 	return store.get(messageId) ?? null;
 }
 
+export function clearMessageSegments() {
+	store.clear();
+}
+
 export function updateSegmentRating(
 	messageId: string,
 	traceId: string,

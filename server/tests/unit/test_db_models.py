@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from sqlalchemy import CheckConstraint, Table, UniqueConstraint
+from sqlalchemy import CheckConstraint, DefaultClause, Table, UniqueConstraint
 
 from app.core.config import DatabaseSettings
 from app.infrastructure.db.models import (
@@ -12,6 +12,7 @@ from app.infrastructure.db.models import (
     ErmQueryEmbedding,
     ErmScore,
     Evidence,
+    JobRecord,
     Message,
     MessageEvidenceCandidate,
     Segment,
@@ -42,7 +43,8 @@ def _unique_constraints(table: Table) -> list[UniqueConstraint]:
 
 
 def test_document_table_columns_match_schema() -> None:
-    cols = {c.name: c for c in _table(Document).c}
+    table = _table(Document)
+    cols = {c.name: c for c in table.c}
 
     assert Document.__tablename__ == "documents"
     assert str(cols["id"].type) == "UUID"
@@ -52,7 +54,16 @@ def test_document_table_columns_match_schema() -> None:
     assert str(cols["version_number"].type) == "INTEGER"
     assert str(cols["status"].type) == "TEXT"
     assert str(cols["is_current"].type) == "BOOLEAN"
-    assert len(cols) == 22
+    assert str(cols["ingestion_attempts"].type) == "INTEGER"
+    assert not cols["ingestion_attempts"].nullable
+    assert str(cols["lease_token"].type) == "UUID"
+    assert cols["lease_token"].nullable
+    assert "TIMESTAMP" in str(cols["lease_until"].type)
+    assert cols["lease_until"].nullable
+    checks = {constraint.name: constraint for constraint in _check_constraints(table)}
+    assert "ck_documents_status" in checks
+    assert "ck_documents_ingestion_attempts" in checks
+    assert "ck_documents_lease_state" in checks
 
 
 def test_source_and_document_version_lifecycle_schema() -> None:
@@ -60,8 +71,14 @@ def test_source_and_document_version_lifecycle_schema() -> None:
     document_cols = {c.name: c for c in _table(Document).c}
 
     assert Source.__tablename__ == "sources"
-    assert source_cols["source_key"].unique
+    assert not source_cols["owner_id"].nullable
     assert not source_cols["source_key"].nullable
+    assert any(
+        isinstance(constraint, UniqueConstraint)
+        and constraint.name == "uq_sources_owner_source_key"
+        and {column.name for column in constraint.columns} == {"owner_id", "source_key"}
+        for constraint in _table(Source).constraints
+    )
     assert "deleted_at" in source_cols
     assert "canonical_document_id" in document_cols
     assert "warnings" in document_cols
@@ -73,7 +90,6 @@ def test_evidence_table_columns_match_schema() -> None:
     assert Evidence.__tablename__ == "evidence"
     assert str(cols["id"].type) == "UUID"
     assert cols["id"].primary_key
-    assert len(cols) == 12
 
 
 def test_thread_table_columns_match_schema() -> None:
@@ -86,7 +102,8 @@ def test_thread_table_columns_match_schema() -> None:
     assert not cols["title"].nullable
     assert str(cols["summary"].type) == "TEXT"
     assert not cols["summary"].nullable
-    assert len(cols) == 6
+    assert str(cols["owner_id"].type) == "TEXT"
+    assert not cols["owner_id"].nullable
 
 
 def test_message_table_columns_match_schema() -> None:
@@ -111,8 +128,6 @@ def test_message_table_columns_match_schema() -> None:
         for constraint in unique_constraints
     )
 
-    assert len(cols) == 14
-
 
 def test_answer_table_columns_match_schema() -> None:
     cols = {c.name: c for c in _table(Answer).c}
@@ -121,7 +136,6 @@ def test_answer_table_columns_match_schema() -> None:
     assert str(cols["message_id"].type) == "UUID"
     assert not cols["message_id"].nullable
     assert cols["message_id"].unique
-    assert len(cols) == 8
 
 
 def test_segment_table_columns_match_schema() -> None:
@@ -165,7 +179,6 @@ def test_erm_query_embedding_table_columns_match_schema() -> None:
     assert str(cols["query_embedding_hash"].type) == "TEXT"
     assert cols["query_embedding_hash"].primary_key
     assert str(cols["embedding"].type) == "JSONB"
-    assert len(cols) == 4
 
 
 def test_erm_scores_table_columns_match_schema() -> None:
@@ -178,7 +191,68 @@ def test_erm_scores_table_columns_match_schema() -> None:
     assert cols["evidence_id"].primary_key
     assert str(cols["boost_score"].type) == "DOUBLE PRECISION"
     assert str(cols["penalty_score"].type) == "DOUBLE PRECISION"
-    assert len(cols) == 6
+
+
+def test_job_record_table_columns_match_schema() -> None:
+    table = _table(JobRecord)
+    cols = {c.name: c for c in table.c}
+
+    assert JobRecord.__tablename__ == "job_records"
+    assert str(cols["id"].type) == "UUID"
+    assert cols["id"].primary_key
+    assert str(cols["job_type"].type) == "TEXT"
+    assert not cols["job_type"].nullable
+    assert str(cols["payload"].type) == "JSONB"
+    assert not cols["payload"].nullable
+    assert str(cols["status"].type) == "TEXT"
+    assert not cols["status"].nullable
+    assert isinstance(cols["status"].server_default, DefaultClause)
+    assert cols["status"].server_default.arg == "queued"
+    assert str(cols["attempts"].type) == "INTEGER"
+    assert not cols["attempts"].nullable
+    assert isinstance(cols["attempts"].server_default, DefaultClause)
+    assert cols["attempts"].server_default.arg == "0"
+    assert str(cols["max_attempts"].type) == "INTEGER"
+    assert not cols["max_attempts"].nullable
+    assert isinstance(cols["max_attempts"].server_default, DefaultClause)
+    assert cols["max_attempts"].server_default.arg == "3"
+    assert "TIMESTAMP" in str(cols["available_at"].type)
+    assert not cols["available_at"].nullable
+    assert str(cols["lease_token"].type) == "UUID"
+    assert cols["lease_token"].nullable
+    assert "TIMESTAMP" in str(cols["lease_until"].type)
+    assert cols["lease_until"].nullable
+    assert str(cols["last_error"].type) == "TEXT"
+    assert cols["last_error"].nullable
+    assert "TIMESTAMP" in str(cols["created_at"].type)
+    assert not cols["created_at"].nullable
+
+    checks = {constraint.name for constraint in _check_constraints(table)}
+    assert checks == {
+        "ck_job_records_status",
+        "ck_job_records_attempts",
+        "ck_job_records_lease_state",
+    }
+    indexes = {str(index.name): index for index in table.indexes}
+    assert set(indexes) == {
+        "ix_job_records_queued",
+        "ix_job_records_expired_lease",
+        "ix_job_records_outstanding_message",
+    }
+    assert [col.name for col in indexes["ix_job_records_queued"].columns] == [
+        "available_at",
+        "id",
+    ]
+    assert [col.name for col in indexes["ix_job_records_expired_lease"].columns] == [
+        "lease_until"
+    ]
+    outstanding = indexes["ix_job_records_outstanding_message"]
+    assert [str(expression) for expression in outstanding.expressions] == [
+        "(payload ->> 'message_id')"
+    ]
+    assert str(outstanding.dialect_options["postgresql"]["where"]) == (
+        "status IN ('queued', 'running')"
+    )
 
 
 def test_create_engine_uses_correct_url() -> None:

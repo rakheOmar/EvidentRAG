@@ -34,8 +34,9 @@ flowchart LR
 
     C["React client"]:::client
     API["FastAPI<br/>REST and SSE"]:::api
-    Redis[("Redis<br/>queue and events")]:::store
-    subgraph Worker["ARQ worker"]
+    Redis[("Redis<br/>events and coordination")]:::store
+    RabbitMQ[("RabbitMQ<br/>durable job delivery")]:::store
+    subgraph Worker["Standalone worker and scheduler"]
         Ingest["PDF ingestion"]:::pipeline
         Query["Adaptive query pipeline<br/>retrieve, rerank, generate"]:::pipeline
     end
@@ -45,8 +46,9 @@ flowchart LR
     Models["Gemini and Cohere APIs"]:::external
 
     C -->|"HTTP / SSE"| API
-    API -->|"enqueue jobs"| Redis
-    Redis -->|"jobs"| Worker
+    API -->|"commit job and outbox"| PG
+    PG -->|"outbox dispatch"| RabbitMQ
+    RabbitMQ -->|"durable jobs"| Worker
     Worker -->|"events"| Redis
     Redis -->|"stream events"| API
     API <--> PG
@@ -60,17 +62,24 @@ flowchart LR
     Query --> Models
 ```
 
-The API enqueues ingestion and query jobs in Redis. The worker processes them,
-uses PostgreSQL, Qdrant and document storage, and publishes events for the API
-to stream back to the client.
+Query and ingestion use durable PostgreSQL job/outbox records and RabbitMQ
+consumers unconditionally; the application no longer has ARQ dispatch paths or
+durable-dispatch flags. Redis remains for events and coordination, not job
+dispatch. This describes the current code, not verified production deployment
+state: production queue and release state are unknown. See the [durable dispatch
+cutover and ARQ retirement runbook](docs/agents/durable-dispatch-cutover.md)
+for the historical pre-removal drain procedure and prior-release rollback
+safeguards. After code removal, rollback requires a prior compatible release;
+accepted durable work must be carefully drained and reconciled, never blindly
+replayed into ARQ.
 
 ## Tech stack
 
 | Layer | Choices |
 |---|---|
-| Backend | FastAPI, SQLAlchemy, ARQ, Python 3.13 and uv |
+| Backend | FastAPI, SQLAlchemy, Python 3.13 and uv |
 | Frontend | React 19, Vite, assistant-ui, Tailwind and Bun |
-| Storage | PostgreSQL, Qdrant, Redis and document storage |
+| Storage | PostgreSQL, RabbitMQ, Qdrant, Redis and document storage |
 | Models | Gemini embeddings and generation; Cohere reranking |
 | Infrastructure | Docker Compose |
 
@@ -97,6 +106,51 @@ PostgreSQL, Qdrant and Redis. The readiness container exits after its checks
 finish. Source changes reload automatically; dependency changes require a rebuild.
 Reloading the worker may interrupt an active job.
 
+Local accounts are created at `/api/v1/auth/register` and sign in at
+`/api/v1/auth/login`; the API sets an HTTP-only session cookie used by API calls,
+document assets, and SSE streams. Passwords are Argon2-hashed, and each account
+gets a separate data owner. Registration is closed by default; an operator may
+temporarily enable it with `AUTH_SIGNUP_ENABLED=true` to create accounts, then
+disable it again. Login and signup are rate-limited per client IP and
+username/IP using Redis; Redis errors fail closed. The client IP is taken from
+the direct connection, not `X-Forwarded-For`. If deployed behind a proxy, only
+configure trusted-proxy handling at the edge/application boundary; do not accept
+client-supplied forwarding headers as identity.
+
+For deployment, set `AUTH_SESSION_SECRET` to a unique random value of at least
+32 characters, `AUTH_COOKIE_SECURE=true`, and `AUTH_ALLOWED_ORIGINS` to a
+comma-separated list of exact browser origins (scheme/host/port, no path or
+wildcards), e.g. `https://rag.example.com`. CORS allows credentials only for
+these origins. Browser clients must send requests with credentials enabled;
+login/signup/logout and every unsafe cookie-authenticated request must include
+an `Origin` exactly matching this allowlist. SameSite cookies are defense in
+depth, not a replacement for Origin validation. A development secret is
+generated at process startup and sessions are invalidated when the server
+restarts. Existing data with legacy `demo-owner` attribution is not reassigned
+automatically: it remains inaccessible until an administrator performs a
+deliberate ownership assignment.
+
+Treat authentication as a private-launch prerequisite, not as evidence that a
+deployment is production-ready. Terminate HTTPS at a trusted edge, serve the
+browser and API from the intended origin, and configure that exact origin in
+`AUTH_ALLOWED_ORIGINS`; secure cookies will not work over plain HTTP. Keep the
+session secret stable across API replicas and releases (rotating it invalidates
+existing sessions). Leave signup disabled except during a controlled account
+creation window. Before granting access, explicitly decide whether legacy
+`demo-owner` documents/chats are to remain inaccessible or be assigned to a
+specific account through a reviewed, auditable operation; never assign them
+implicitly to the first registrant. Confirm login, logout, authenticated
+document assets, and SSE paths through the real HTTPS origin before launch.
+
+The backend currently runs Alembic upgrade-to-head during startup. For an
+existing deployment, take and verify a restorable PostgreSQL backup, inspect the
+current revision and pending migrations, and plan migration as a coordinated
+release step before bringing up API/worker processes. Do not have multiple
+independent releases migrate the same database concurrently. Verify the resulting
+revision and service behavior before accepting submissions; a successful
+container start is not a substitute for migration or recovery evidence. This
+repository does not establish a production migration/restore rehearsal.
+
 ```powershell
 # Inspect services and logs
 docker compose --env-file .env.docker -f docker-compose.dev.yml ps -a
@@ -119,6 +173,30 @@ Qdrant version against existing data, back it up and follow the
 [Qdrant upgrade guidance](docs/previous-operations-guide.md#upgrading-an-existing-qdrant-volume);
 never upgrade across minor versions blindly.
 
+The deployment Compose definition has two worker services: `worker` runs with
+`WORKER_WORKLOAD=query` and owns Query consumers plus scheduled maintenance;
+`worker-ingestion` runs with `WORKER_WORKLOAD=ingestion` and owns ingestion
+consumers, without scheduled maintenance. Their prefetch defaults are 4 and 1
+respectively and are configurable; these defaults are not capacity guarantees.
+The API owns outbox dispatch. Scale or roll these roles only with a deployment-
+specific plan and verified broker, database, storage, and recovery behavior.
+
+Ingestion backlog admission is opt-in. Set `INGESTION_ADMISSION_ENABLED=true`
+and configure positive `INGESTION_GLOBAL_LIMIT` and `INGESTION_PER_OWNER_LIMIT`
+values based on measured capacity. Queued and running jobs, including retries,
+count against these limits; full capacity returns HTTP 429 before upload storage
+or retry state changes. Outstanding ingestion jobs without an owner block new
+admission until investigated. These limits do not bound provider concurrency.
+
+To inspect missing ready/current document points without modifying data, run
+`uv run python -m app.application.operator.missing_points --owner-id <owner-id>`
+from `server/` using the target database and Qdrant configuration. Optional
+`--max-documents`, `--max-points`, `--batch-size`, and `--max-requests` bound
+the scan. The JSON distinguishes absent IDs from document-payload mismatches;
+`scan_complete` means the configured bounds were not exceeded, not that the
+result is an atomic snapshot. The diagnostic does not validate vector contents
+or repair data; investigate findings before taking action.
+
 ## Model configuration
 
 `.env.example` lists the configuration defaults. Compose uses `.env.docker` for
@@ -139,6 +217,20 @@ automatically: all three capabilities must be configured separately. Your
 limits, scheduling, database connections and optional OpenTelemetry; see
 `.env.example`. The development Compose file overrides the internal PostgreSQL,
 Qdrant, Redis and document-storage addresses.
+
+The development stack also includes RabbitMQ. `RABBITMQ_URL` is
+`amqp://guest:guest@localhost:5672/` in `.env.example` and
+`amqp://guest:guest@rabbitmq:5672/` in `.env.docker`; `RABBITMQ_JOB_EXCHANGE` and
+`RABBITMQ_DEAD_LETTER_EXCHANGE` default to `jobs` and `jobs.dead`. Query and
+ingestion dispatch use the durable PostgreSQL outbox and RabbitMQ path
+unconditionally; there is no `DURABLE_QUERY_DISPATCH` runtime flag or ARQ
+fallback in the current code. Stopping a running message requires the durable
+dispatch path. Older pre-removal releases used different flag-based behavior;
+see the [cutover and rollback runbook](docs/agents/durable-dispatch-cutover.md)
+before applying guidance to one of those releases. `SERVICE_VERSION`, `COMMIT_SHA`,
+`SERVICE_INSTANCE_ID` and `REGION` are optional runtime metadata for logs and
+OpenTelemetry; when empty, the package version, git short hash, a generated
+instance ID and `unknown` region are used.
 
 ## API
 
@@ -163,6 +255,34 @@ it is not a safe substitute for a post-ingestion snapshot.
 
 ## Testing
 
+From the repository root, run the server suite against the existing development
+Compose project:
+
+```powershell
+.\scripts\test-dev.ps1
+```
+
+This requires the existing `evidentrag-docker-dev` PostgreSQL, Qdrant and Redis
+containers to be running, plus the project's `rabbitmq` container (the script starts
+it if it is stopped). It never creates containers or a second Compose project. If
+services are stopped, start those existing containers from the repository root with:
+
+```powershell
+docker compose --project-name evidentrag-docker-dev -f docker-compose.dev.yml start postgres qdrant redis rabbitmq
+```
+
+The test runner exposes services on loopback ports for host-run tests, uses a dedicated
+`test_ownership` database, Redis DB 1 and a separate Qdrant collection, and
+creates/removes a temporary database for publication tests. Integration fixtures
+may reset the test database schema, never the app database. RabbitMQ integration
+tests run against the project's `rabbitmq` service; this script sets
+`RABBITMQ_TEST_URL` (`amqp://guest:guest@127.0.0.1:5672/`) after checking
+`rabbitmq-diagnostics -q ping`, and they are skipped only when it is unset. The opt-in
+snapshot round-trip test is also skipped because it starts a separate disposable
+Compose project.
+
+For the fast/offline checks, or when the dev services are unavailable, run:
+
 ```powershell
 # Server, from server/
 uv run basedpyright
@@ -177,9 +297,8 @@ bun run fix
 bun run check
 ```
 
-Integration and end-to-end tests can skip when their disposable services are not
-configured; a passing test command alone does not mean they ran. See
-[`AGENTS.md`](AGENTS.md) for the contributor workflow and
+A plain `uv run pytest` may skip service-dependent tests. See [`AGENTS.md`](AGENTS.md)
+for the contributor workflow and
 [dependency audit instructions](docs/previous-operations-guide.md#dependency-audits).
 
 ## Project structure
@@ -189,7 +308,7 @@ configured; a passing test command alone does not mean they ran. See
 - `docker-compose.dev.yml` — hot-reload development stack
 - `docker-compose.yml` — deployment stack
 - `.env.example` — configuration template
-- `CONTEXT.md` and `docs/` — domain and operational documentation
+- `GLOSSARY.md` and `docs/` — domain and operational documentation
 
 ## License
 

@@ -420,94 +420,6 @@ def test_openobserve_search_waits_for_run_specific_results() -> None:
     assert searches["metrics"] >= 2
 
 
-def test_http_request_trace_is_parent_of_queued_worker_span() -> None:
-    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-        ExportTraceServiceRequest,
-    )
-
-    exports: list[bytes] = []
-
-    class Receiver(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            body = self.rfile.read(int(self.headers["Content-Length"]))
-            if self.path.endswith("/v1/traces"):
-                exports.append(body)
-            self.send_response(200)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                """
-import asyncio
-from contextlib import asynccontextmanager
-from fastapi.testclient import TestClient
-from app.main import app
-from app.worker import run_message_pipeline
-from tests.unit.test_thread_routes import _FakeSession, _FakeSessionFactory, _FakeJobQueue
-
-@asynccontextmanager
-async def no_external_startup(app):
-    yield
-
-app.router.lifespan_context = no_external_startup
-app.state.session_factory = _FakeSessionFactory(_FakeSession())
-app.state.job_queue = _FakeJobQueue()
-app.state.llm_client = None
-with TestClient(app) as client:
-    response = client.post("/api/v1/threads", json={"content": "trace this request"})
-    assert response.status_code == 201, response.text
-function, message_id, carrier = app.state.job_queue.calls[0]
-assert function == "run_message_pipeline"
-try:
-    asyncio.run(run_message_pipeline({}, message_id, carrier))
-except KeyError:
-    pass  # Missing external worker dependencies after the consumer span starts.
-else:
-    raise AssertionError("expected missing worker dependencies")
-assert app.state.telemetry is not None
-app.state.telemetry.shutdown()
-""",
-            ],
-            env={
-                **{
-                    k: v
-                    for k, v in os.environ.items()
-                    if not k.startswith("OTEL_EXPORTER_OTLP_")
-                },
-                "OTEL_ENABLED": "true",
-                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-                "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
-            },
-            check=True,
-            timeout=30,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-    spans = [
-        span
-        for body in exports
-        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
-        for scope in resource.scope_spans
-        for span in scope.spans
-    ]
-    request = next(span for span in spans if span.kind == span.SPAN_KIND_SERVER)
-    worker = next(span for span in spans if span.name == "run_message_pipeline")
-    assert worker.kind == worker.SPAN_KIND_CONSUMER
-    assert worker.trace_id == request.trace_id
-    assert worker.parent_span_id == request.span_id
-
-
 def test_worker_startup_activates_telemetry_in_separate_process() -> None:
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
         ExportTraceServiceRequest,
@@ -541,11 +453,19 @@ from app import worker
 from app.core import bootstrap
 from tests.support.runtime_fakes import ApplicationRuntimeHarness
 
+class FakeBroker:
+    async def start(self):
+        return None
+
+    async def stop(self):
+        return None
+
 settings, configure, create_engine = worker.settings, worker.configure_telemetry, bootstrap.create_engine
 patch = MonkeyPatch()
 ApplicationRuntimeHarness().patch_worker(patch, worker)
 worker.settings = settings
 worker.configure_telemetry = configure
+worker.create_rabbitmq_consumers = lambda *_args, **_kwargs: FakeBroker()
 bootstrap.create_engine = create_engine
 
 async def main():

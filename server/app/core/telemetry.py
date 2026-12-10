@@ -189,6 +189,8 @@ def configure_telemetry(
                 excluded_urls=settings.otel.excluded_urls,
                 exclude_spans=["receive", "send"],
             )
+            if app.middleware_stack is not None:
+                app.middleware_stack = app.build_middleware_stack()
         wide_event["outcome"] = "success"
         return TelemetryRuntime(
             app=app,

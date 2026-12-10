@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import AsyncIterator
-from typing import Literal, cast
+from datetime import UTC, datetime
+from typing import Any, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from redis.asyncio import Redis
+from sqlalchemy import String, func, or_, select, update
+from sqlalchemy import cast as sql_cast
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import (
+    RedisDep,
+    SessionFactoryDep,
+    get_llm_client,
+    get_owner_id,
+    get_session_factory,
+    get_settings,
+)
 from app.api.schemas.threads import (
     AnswerResponse,
     EvidenceResponse,
@@ -23,16 +36,48 @@ from app.api.schemas.threads import (
 )
 from app.api.sse.sse import redis_pubsub_stream, sse_event
 from app.application.query_pipeline.content_parts import answer_content_parts
+from app.application.query_pipeline.presentation import (
+    build_done_sse_event,
+    build_done_sse_payload,
+    build_evidence_response,
+    evidence_response_to_content_dict,
+)
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
+from app.infrastructure.db.job_lifecycle import (
+    cancel_job,
+    create_job,
+    find_outstanding_job,
+)
+from app.infrastructure.db.job_payloads import query_job_payload
 from app.infrastructure.db.models import (
     Answer,
     Evidence,
+    JobRecord,
     Message,
     Thread,
 )
+from app.infrastructure.db.scopes import owned_evidence_ids, owned_evidence_stmt
+from app.infrastructure.messaging.message_events import (
+    mark_message_cancelled,
+    message_events_channel,
+)
 
 router = APIRouter(prefix="/api/v1/threads", tags=["threads"])
+logger = logging.getLogger(__name__)
+
+
+async def _owned_thread(session, thread_id: UUID, owner_id: str) -> Thread:
+    thread = await session.scalar(
+        select(Thread).where(Thread.id == thread_id, Thread.owner_id == owner_id)
+    )
+    if thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"message": "Thread not found"},
+        )
+    return thread
+
 
 _MARKDOWN_LINK_PATTERN = re.compile(r"!?\[([^\]]+)\]\([^)]+\)")
 _MARKDOWN_PREFIX_PATTERN = re.compile(
@@ -59,7 +104,7 @@ def _plain_thread_title(value: str) -> str:
 
 
 async def _generate_thread_title(request: Request, content: str) -> str:
-    llm_client = getattr(request.app.state, "llm_client", None)
+    llm_client = get_llm_client(request)
     fallback = _plain_thread_title(content) or "New Chat"
     if llm_client is None:
         return fallback
@@ -85,15 +130,72 @@ async def _generate_thread_title(request: Request, content: str) -> str:
     return title or fallback
 
 
+_UNSET = object()
+
+
+def _parse_trace_candidate_id(candidate: object) -> UUID | None:
+    if not isinstance(candidate, dict):
+        return None
+    try:
+        return UUID(str(candidate["evidence_id"]))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def _extract_trace_candidate_ids(reasoning_trace: list | None) -> set[UUID]:
+    candidate_ids: set[UUID] = set()
+    for item in reasoning_trace or []:
+        if not isinstance(item, dict) or item.get("type") != "retrieval":
+            continue
+        candidates = item.get("candidates")
+        if not isinstance(candidates, list):
+            continue
+        for candidate in candidates:
+            candidate_id = _parse_trace_candidate_id(candidate)
+            if candidate_id is not None:
+                candidate_ids.add(candidate_id)
+    return candidate_ids
+
+
+def _sanitize_reasoning_trace(
+    reasoning_trace: list | None, owned_candidate_ids: set[UUID]
+) -> list[dict[str, object]]:
+    sanitized: list[dict[str, object]] = []
+    for item in reasoning_trace or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "retrieval":
+            sanitized.append(item)
+            continue
+        candidates = item.get("candidates")
+        if not isinstance(candidates, list):
+            continue
+        safe_candidates = [
+            candidate
+            for candidate in candidates
+            if _parse_trace_candidate_id(candidate) in owned_candidate_ids
+        ]
+        sanitized.append({**item, "candidates": safe_candidates})
+    return sanitized
+
+
+async def _load_message_answer(session, message_id: UUID) -> Answer | None:
+    return await session.scalar(
+        select(Answer)
+        .options(selectinload(Answer.segments))
+        .where(Answer.message_id == message_id)
+    )
+
+
 async def _build_answer_response(
-    session, message: Message, answer: Answer | None = None
+    session,
+    message: Message,
+    *,
+    owner_id: str,
+    answer: Answer | None = None,
 ) -> AnswerResponse | None:
     if answer is None:
-        answer = await session.scalar(
-            select(Answer)
-            .options(selectinload(Answer.segments))
-            .where(Answer.message_id == message.id)
-        )
+        answer = await _load_message_answer(session, message.id)
     if answer is None:
         return None
 
@@ -106,7 +208,6 @@ async def _build_answer_response(
 
     ordered_segments = sorted(answer.segments, key=lambda item: item.segment_index)
     segment_evidence_ids: dict[UUID, list[UUID]] = {}
-    referenced_ids: set[UUID] = set()
     for seg in ordered_segments:
         resolved: list[UUID] = []
         for eid in seg.evidence_ids:
@@ -120,8 +221,15 @@ async def _build_answer_response(
                 )
                 continue
             resolved.append(parsed_eid)
-            referenced_ids.add(parsed_eid)
         segment_evidence_ids[seg.id] = resolved
+
+    ordered_evidence_ids: list[UUID] = []
+    seen_evidence_ids: set[UUID] = set()
+
+    def _add_ordered_evidence_id(eid: UUID) -> None:
+        if eid not in seen_evidence_ids:
+            seen_evidence_ids.add(eid)
+            ordered_evidence_ids.append(eid)
 
     retrieved_evidence_ids = (
         answer.extra.get("retrieved_evidence_ids", [])
@@ -130,75 +238,61 @@ async def _build_answer_response(
     )
     for raw_eid in retrieved_evidence_ids:
         try:
-            referenced_ids.add(UUID(str(raw_eid)))
+            _add_ordered_evidence_id(UUID(str(raw_eid)))
         except ValueError:
             continue
 
-    if referenced_ids:
+    for seg in ordered_segments:
+        for parsed_eid in segment_evidence_ids[seg.id]:
+            _add_ordered_evidence_id(parsed_eid)
+
+    trace_candidate_ids = _extract_trace_candidate_ids(answer.reasoning_trace)
+    owned_trace_candidate_ids = await owned_evidence_ids(
+        session, owner_id, trace_candidate_ids
+    )
+
+    if ordered_evidence_ids:
         evidence_rows = await session.scalars(
-            select(Evidence)
+            owned_evidence_stmt(owner_id)
             .options(selectinload(Evidence.document))
-            .where(Evidence.id.in_(referenced_ids))
+            .where(Evidence.id.in_(ordered_evidence_ids))
         )
         for evidence in evidence_rows:
-            asset_key = (evidence.extra or {}).get("asset_key")
-            evidence_by_id[evidence.id] = EvidenceResponse(
-                id=evidence.id,
-                content=evidence.content,
-                context_header=evidence.context_header,
-                document_title=evidence.document.title,
-                document_slug=evidence.document.slug,
-                page=evidence.page,
-                erm_state=(evidence_metadata.get(str(evidence.id), {}) or {}).get(
-                    "erm_state"
-                ),
-                erm_multiplier=(evidence_metadata.get(str(evidence.id), {}) or {}).get(
-                    "erm_multiplier"
-                ),
-                kind=(evidence.extra or {}).get("kind", "text"),
-                asset_key=asset_key,
-                asset_url=(
-                    f"/api/v1/documents/{evidence.document_id}/assets/"
-                    f"{str(asset_key).rsplit('/', 1)[-1]}"
-                    if asset_key
-                    else None
-                ),
-                bounding_box=(evidence.extra or {}).get("bounding_box"),
+            evidence_by_id[evidence.id] = build_evidence_response(
+                evidence,
+                metadata=evidence_metadata.get(str(evidence.id), {}) or {},
             )
 
+    hydrated_evidence = [
+        evidence_by_id[eid] for eid in ordered_evidence_ids if eid in evidence_by_id
+    ]
     segments = [
         SegmentResponse(
             id=seg.id,
             segment_index=seg.segment_index,
             text=seg.text,
-            evidence_ids=segment_evidence_ids[seg.id],
+            evidence_ids=[
+                evidence_id
+                for evidence_id in segment_evidence_ids[seg.id]
+                if evidence_id in evidence_by_id
+            ],
             rating=cast(Literal["up", "down"] | None, seg.rating),
         )
         for seg in ordered_segments
     ]
 
-    evidence_dicts = [
-        {
-            "id": str(ev.id),
-            "content": ev.content,
-            "document_title": ev.document_title,
-            "document_slug": ev.document_slug,
-            "page": ev.page,
-            "context_header": ev.context_header,
-            "kind": ev.kind,
-            "asset_key": ev.asset_key,
-            "asset_url": ev.asset_url,
-        }
-        for ev in evidence_by_id.values()
-    ]
+    evidence_dicts = [evidence_response_to_content_dict(ev) for ev in hydrated_evidence]
+    reasoning_trace = _sanitize_reasoning_trace(
+        answer.reasoning_trace, owned_trace_candidate_ids
+    )
 
     return AnswerResponse(
         id=answer.id,
         message_id=answer.message_id,
         full_text=answer.full_text,
-        reasoning_trace=answer.reasoning_trace or [],
+        reasoning_trace=reasoning_trace,
         segments=segments,
-        evidence=list(evidence_by_id.values()),
+        evidence=hydrated_evidence,
         content_parts=answer_content_parts(answer.full_text, evidence_dicts),
         context_usage=(
             answer.extra.get("context_usage")
@@ -209,20 +303,38 @@ async def _build_answer_response(
 
 
 async def _build_message_response(
-    session, message: Message, answer: Answer | None = None
+    session,
+    message: Message,
+    *,
+    owner_id: str,
+    answer: Answer | None | object = _UNSET,
 ) -> MessageResponse:
-    answer_response = (
-        await _build_answer_response(session, message, answer)
-        if message.role == "assistant"
-        else None
-    )
+    if message.role == "assistant":
+        resolved_answer = (
+            await _load_message_answer(session, message.id)
+            if answer is _UNSET
+            else cast(Answer | None, answer)
+        )
+        answer_response = (
+            await _build_answer_response(
+                session, message, owner_id=owner_id, answer=resolved_answer
+            )
+            if resolved_answer is not None
+            else None
+        )
+    else:
+        answer_response = None
     return MessageResponse(
         id=message.id,
         thread_id=message.thread_id,
         reply_to_message_id=message.reply_to_message_id,
         position=message.position,
         role=message.role,
-        content_text=answer.full_text if answer is not None else message.content_text,
+        content_text=(
+            answer_response.full_text
+            if answer_response is not None
+            else message.content_text
+        ),
         status=message.status,
         selected_route=message.selected_route,
         sub_queries=list(message.sub_queries or []),
@@ -245,78 +357,103 @@ def _thread_summary_response(thread: Thread) -> ThreadSummaryResponse:
 
 
 async def _thread_turn_response(
-    session, thread: Thread, user_message: Message, assistant_message: Message
+    session,
+    thread: Thread,
+    user_message: Message,
+    assistant_message: Message,
+    *,
+    owner_id: str,
 ) -> ThreadTurnResponse:
     return ThreadTurnResponse(
         thread=_thread_summary_response(thread),
-        user_message=await _build_message_response(session, user_message),
-        assistant_message=await _build_message_response(session, assistant_message),
+        user_message=await _build_message_response(
+            session, user_message, owner_id=owner_id, answer=None
+        ),
+        assistant_message=await _build_message_response(
+            session, assistant_message, owner_id=owner_id, answer=None
+        ),
     )
 
 
 async def _replay_terminal_message_event(
-    request: Request, thread_id: UUID, message_id: UUID
+    request: Request,
+    thread_id: UUID,
+    message_id: UUID,
+    *,
+    owner_id: str,
 ) -> str | None:
-    async with request.app.state.session_factory() as session:
+    session_factory = get_session_factory(request)
+    async with session_factory() as session:
         message = await session.scalar(
-            select(Message).where(
-                Message.id == message_id, Message.thread_id == thread_id
+            select(Message)
+            .join(Thread, Thread.id == Message.thread_id)
+            .where(
+                Message.id == message_id,
+                Message.thread_id == thread_id,
+                Thread.owner_id == owner_id,
             )
         )
         if message is None or message.role != "assistant":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
+        if message.status == "cancelled":
+            return sse_event(
+                "done",
+                build_done_sse_payload(
+                    thread_id=thread_id,
+                    message_id=message.id,
+                    cancelled=True,
+                ),
+            )
+
         if message.status == "failed":
             return sse_event(
                 "done",
-                {
-                    "thread_id": str(thread_id),
-                    "message_id": str(message.id),
-                    "content_parts": [],
-                    "error": True,
-                    "error_message": message.error_message or "Message failed",
-                },
+                build_done_sse_payload(
+                    thread_id=thread_id,
+                    message_id=message.id,
+                    error=True,
+                    error_message=message.error_message or "Message failed",
+                ),
             )
 
         if message.status != "completed":
             return None
 
-        answer = await _build_answer_response(session, message)
-        if answer is None:
-            return sse_event(
-                "done",
-                {
-                    "thread_id": str(thread_id),
-                    "message_id": str(message.id),
-                    "content_parts": [],
-                    "error": False,
-                },
-            )
-
-        payload = answer.model_dump(mode="json")
-        payload["thread_id"] = str(thread_id)
-        payload["message_id"] = str(message.id)
-        payload["error"] = False
-        return sse_event("done", payload)
+        answer = await _build_answer_response(session, message, owner_id=owner_id)
+        return sse_event(
+            "done",
+            build_done_sse_payload(
+                thread_id=thread_id,
+                message_id=message.id,
+                answer=answer,
+            ),
+        )
 
 
 async def _message_events_stream(
-    request: Request, thread_id: UUID, message_id: UUID
+    request: Request,
+    thread_id: UUID,
+    message_id: UUID,
+    *,
+    owner_id: str,
+    redis: Redis,
 ) -> AsyncIterator[str]:
-    async def replay_after_subscribe() -> tuple[list[str], bool]:
+    async def reconcile_message_state() -> tuple[list[str], bool]:
         replayed_event = await _replay_terminal_message_event(
-            request, thread_id, message_id
+            request, thread_id, message_id, owner_id=owner_id
         )
         return (
             [replayed_event] if replayed_event is not None else [],
             replayed_event is not None,
         )
 
-    channel = f"message:{message_id}:events"
+    channel = message_events_channel(message_id)
     async for event in redis_pubsub_stream(
-        request.app.state.redis,
+        redis,
         channel,
-        replay_after_subscribe,
+        reconcile_state=reconcile_message_state,
+        terminal_events=("done", "error"),
     ):
         yield event
 
@@ -359,65 +496,244 @@ async def _create_turn(
     return user_message, assistant_message
 
 
-@router.post("", response_model=ThreadTurnResponse, status_code=status.HTTP_201_CREATED)
-async def create_thread(payload: ThreadCreate, request: Request) -> ThreadTurnResponse:
-    async with request.app.state.session_factory() as session:
-        thread = Thread(
-            title=await _generate_thread_title(request, payload.content),
-            summary="",
+async def _submit_thread_turn(
+    request: Request,
+    *,
+    owner_id: str,
+    content: str,
+    thread_id: UUID | None = None,
+    action: str,
+) -> ThreadTurnResponse:
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if not durable_available:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"message": "Message processing is unavailable"},
         )
-        session.add(thread)
-        await session.flush()
+
+    session_factory = get_session_factory(request)
+    messaging = get_settings(request).messaging
+    admission_enabled = messaging.query_admission_enabled
+    # Admission-enabled title generation happens after the accepted turn is
+    # committed. Other paths may generate before opening a database transaction.
+    title = (
+        None
+        if thread_id is not None or admission_enabled
+        else await _generate_thread_title(request, content)
+    )
+    async with session_factory() as session:
+        if admission_enabled:
+            # Serialize admission transactions across API replicas. Job lifecycle
+            # state is authoritative, so retries remain counted and terminal jobs
+            # release capacity without a separate counter to reconcile.
+            await session.execute(select(func.pg_advisory_xact_lock(734921046)))
+
+        if thread_id is None:
+            thread = Thread(
+                owner_id=owner_id,
+                title=title or _plain_thread_title(content) or "New Chat",
+                summary="",
+            )
+            session.add(thread)
+            await session.flush()
+        else:
+            # Validate ownership before checking per-thread capacity, so admission
+            # cannot reveal activity for a thread the caller does not own.
+            thread = await _owned_thread(session, thread_id, owner_id)
+
+        if admission_enabled:
+            assert messaging.query_global_limit is not None
+            assert messaging.query_per_owner_limit is not None
+            outstanding = JobRecord.status.in_(("queued", "running"))
+            global_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(JobRecord.job_type == "query", outstanding)
+            )
+            owner_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(
+                    JobRecord.job_type == "query",
+                    outstanding,
+                    JobRecord.owner_id == owner_id,
+                )
+            )
+            unattributed_count = await session.scalar(
+                select(func.count())
+                .select_from(JobRecord)
+                .where(
+                    JobRecord.job_type == "query",
+                    outstanding,
+                    JobRecord.owner_id.is_(None),
+                )
+            )
+            thread_count = 0
+            unattributed_thread_count = 0
+            mismatched_thread_count = 0
+            if thread_id is not None:
+                payload_thread_id = JobRecord.payload["thread_id"].astext
+                thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .outerjoin(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        or_(
+                            payload_thread_id == str(thread_id),
+                            Message.thread_id == thread_id,
+                        ),
+                    )
+                )
+                unattributed_thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .outerjoin(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        Message.id.is_(None),
+                        or_(
+                            payload_thread_id.is_(None),
+                            ~payload_thread_id.op("~")(
+                                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+                                r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                                r"[0-9a-fA-F]{12}$"
+                            ),
+                        ),
+                    )
+                )
+                mismatched_thread_count = await session.scalar(
+                    select(func.count())
+                    .select_from(JobRecord)
+                    .join(
+                        Message,
+                        JobRecord.payload["message_id"].astext
+                        == sql_cast(Message.id, String),
+                    )
+                    .where(
+                        JobRecord.job_type == "query",
+                        outstanding,
+                        JobRecord.owner_id == owner_id,
+                        payload_thread_id.is_not(None),
+                        payload_thread_id != sql_cast(Message.thread_id, String),
+                    )
+                )
+            if (
+                (global_count or 0) >= messaging.query_global_limit
+                or (owner_count or 0) >= messaging.query_per_owner_limit
+                or (unattributed_count or 0) > 0
+                or (thread_count or 0) > 0
+                or (unattributed_thread_count or 0) > 0
+                or (mismatched_thread_count or 0) > 0
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={"message": "Query capacity is full"},
+                )
+
         user_message, assistant_message = await _create_turn(
-            session, thread=thread, content=payload.content
+            session, thread=thread, content=content
+        )
+        trace_context = inject_job_context()
+        payload = dict(
+            query_job_payload(
+                message_id=assistant_message.id,
+                trace_context=trace_context,
+            )
+        )
+        if admission_enabled:
+            payload["thread_id"] = str(thread.id)
+        await create_job(
+            session,
+            job_type="query",
+            owner_id=owner_id,
+            payload=payload,
         )
         await session.commit()
         await session.refresh(thread)
         await session.refresh(user_message)
         await session.refresh(assistant_message)
-
-    job_queue = getattr(request.app.state, "job_queue", None)
-    if job_queue is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"message": "Message processing is unavailable"},
+        turn_response = await _thread_turn_response(
+            session,
+            thread,
+            user_message,
+            assistant_message,
+            owner_id=owner_id,
         )
-    await job_queue.enqueue_job(
-        "run_message_pipeline", str(assistant_message.id), inject_job_context()
-    )
+
+    if admission_enabled and thread_id is None:
+        generated_title = await _generate_thread_title(request, content)
+        try:
+            async with session_factory() as session:
+                await session.execute(
+                    update(Thread)
+                    .where(Thread.id == turn_response.thread.id)
+                    .values(title=generated_title)
+                )
+                await session.commit()
+        except Exception:
+            logger.exception(
+                "Could not persist title for accepted Query",
+                extra={"thread_id": str(turn_response.thread.id)},
+            )
+        else:
+            turn_response.thread.title = generated_title
+
     enrich_wide_event(
-        action="thread.create",
+        action=action,
         thread={
-            "id": str(thread.id),
-            "user_message_id": str(user_message.id),
-            "assistant_message_id": str(assistant_message.id),
-            "content_length": len(payload.content),
+            "id": str(turn_response.thread.id),
+            "user_message_id": str(turn_response.user_message.id),
+            "assistant_message_id": str(turn_response.assistant_message.id),
+            "content_length": len(content),
         },
     )
+    return turn_response
 
-    async with request.app.state.session_factory() as session:
-        thread = await session.get(Thread, thread.id)
-        user_message = await session.get(Message, user_message.id)
-        assistant_message = await session.get(Message, assistant_message.id)
-        if thread is None or user_message is None or assistant_message is None:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        return await _thread_turn_response(
-            session, thread, user_message, assistant_message
-        )
+
+@router.post("", response_model=ThreadTurnResponse, status_code=status.HTTP_201_CREATED)
+async def create_thread(
+    payload: ThreadCreate, request: Request, owner_id: str = Depends(get_owner_id)
+) -> ThreadTurnResponse:
+    return await _submit_thread_turn(
+        request,
+        owner_id=owner_id,
+        content=payload.content,
+        action="thread.create",
+    )
 
 
 @router.get("", response_model=list[ThreadSummaryResponse])
 async def list_threads(
-    request: Request, limit: int = 100, offset: int = 0
+    session_factory: SessionFactoryDep,
+    limit: int = 100,
+    offset: int = 0,
+    owner_id: str = Depends(get_owner_id),
 ) -> list[ThreadSummaryResponse]:
     if not 1 <= limit <= 100 or offset < 0:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"message": "limit must be 1..100 and offset must be non-negative"},
         )
-    async with request.app.state.session_factory() as session:
+    async with session_factory() as session:
         result = await session.execute(
             select(Thread)
+            .where(Thread.owner_id == owner_id)
             .order_by(Thread.updated_at.desc(), Thread.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -432,12 +748,16 @@ async def list_threads(
 
 
 @router.get("/{thread_id}", response_model=ThreadDetailResponse)
-async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
-    async with request.app.state.session_factory() as session:
+async def get_thread(
+    thread_id: UUID,
+    session_factory: SessionFactoryDep,
+    owner_id: str = Depends(get_owner_id),
+) -> ThreadDetailResponse:
+    async with session_factory() as session:
         thread = await session.scalar(
             select(Thread)
             .options(selectinload(Thread.messages))
-            .where(Thread.id == thread_id)
+            .where(Thread.id == thread_id, Thread.owner_id == owner_id)
         )
         if thread is None:
             raise HTTPException(
@@ -466,7 +786,10 @@ async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
             **_thread_summary_response(thread).model_dump(),
             messages=[
                 await _build_message_response(
-                    session, message, answer_by_message_id.get(message.id)
+                    session,
+                    message,
+                    owner_id=owner_id,
+                    answer=answer_by_message_id.get(message.id),
                 )
                 for message in ordered_messages
             ],
@@ -479,62 +802,139 @@ async def get_thread(thread_id: UUID, request: Request) -> ThreadDetailResponse:
     status_code=status.HTTP_201_CREATED,
 )
 async def append_message(
-    thread_id: UUID, payload: MessageCreate, request: Request
+    thread_id: UUID,
+    payload: MessageCreate,
+    request: Request,
+    owner_id: str = Depends(get_owner_id),
 ) -> ThreadTurnResponse:
-    async with request.app.state.session_factory() as session:
-        thread = await session.get(Thread, thread_id)
-        if thread is None:
+    return await _submit_thread_turn(
+        request,
+        owner_id=owner_id,
+        content=payload.content,
+        thread_id=thread_id,
+        action="thread.message.create",
+    )
+
+
+@router.post(
+    "/{thread_id}/messages/{message_id}/stop",
+    response_model=MessageResponse,
+)
+async def stop_message(
+    thread_id: UUID,
+    message_id: UUID,
+    request: Request,
+    session_factory: SessionFactoryDep,
+    owner_id: str = Depends(get_owner_id),
+) -> MessageResponse:
+    async with session_factory() as session:
+        await _owned_thread(session, thread_id, owner_id)
+        message = await session.scalar(
+            select(Message).where(
+                Message.id == message_id, Message.thread_id == thread_id
+            )
+        )
+        if message is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail={"message": "Thread not found"},
+                detail={"message": "Message not found"},
             )
-        user_message, assistant_message = await _create_turn(
-            session, thread=thread, content=payload.content
+        if message.role != "assistant":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Only assistant messages can be stopped"},
+            )
+        if message.status not in ("pending", "running"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
+
+        job = await find_outstanding_job(session, message_id=message.id)
+        if job is None or not await cancel_job(session, job_id=job.id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
+
+        cancelled = await session.execute(
+            update(Message)
+            .where(
+                Message.id == message.id,
+                Message.status.in_(("pending", "running")),
+            )
+            .values(
+                status="cancelled",
+                completed_at=datetime.now(UTC),
+                error_message=None,
+            )
         )
+        if cast(CursorResult[Any], cancelled).rowcount != 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"message": "Message has no outstanding work"},
+            )
         await session.commit()
-        await session.refresh(thread)
-        await session.refresh(user_message)
-        await session.refresh(assistant_message)
-
-    job_queue = getattr(request.app.state, "job_queue", None)
-    if job_queue is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"message": "Message processing is unavailable"},
+        await session.refresh(message)
+        response = await _build_message_response(
+            session, message, owner_id=owner_id, answer=None
         )
-    await job_queue.enqueue_job(
-        "run_message_pipeline", str(assistant_message.id), inject_job_context()
-    )
+
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await mark_message_cancelled(redis, message.id)
+            await redis.publish(
+                message_events_channel(message.id),
+                build_done_sse_event(
+                    thread_id=thread_id,
+                    message_id=message.id,
+                    cancelled=True,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - event publishing is best effort
+            record_degradation(
+                "message_event_publish",
+                message_id=str(message.id),
+                published_event="done",
+                error_type=type(exc).__name__,
+            )
+
     enrich_wide_event(
-        action="thread.message.create",
-        thread={
-            "id": str(thread_id),
-            "user_message_id": str(user_message.id),
-            "assistant_message_id": str(assistant_message.id),
-            "content_length": len(payload.content),
-        },
+        action="thread.message.stop",
+        thread={"id": str(thread_id), "message_id": str(message_id)},
     )
-
-    async with request.app.state.session_factory() as session:
-        thread = await session.get(Thread, thread_id)
-        user_message = await session.get(Message, user_message.id)
-        assistant_message = await session.get(Message, assistant_message.id)
-        if thread is None or user_message is None or assistant_message is None:
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        return await _thread_turn_response(
-            session, thread, user_message, assistant_message
-        )
+    return response
 
 
 @router.get("/{thread_id}/messages/{message_id}/events")
 async def get_message_events(
-    thread_id: UUID, message_id: UUID, request: Request
+    thread_id: UUID,
+    message_id: UUID,
+    request: Request,
+    session_factory: SessionFactoryDep,
+    redis: RedisDep,
+    owner_id: str = Depends(get_owner_id),
 ) -> StreamingResponse:
+    async with session_factory() as session:
+        await _owned_thread(session, thread_id, owner_id)
+        message = await session.scalar(
+            select(Message).where(
+                Message.id == message_id, Message.thread_id == thread_id
+            )
+        )
+        if message is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"message": "Message not found"},
+            )
     enrich_wide_event(
         action="thread.message.events",
         thread={"id": str(thread_id), "message_id": str(message_id)},
     )
     return StreamingResponse(
-        _message_events_stream(request, thread_id, message_id),
+        _message_events_stream(
+            request, thread_id, message_id, owner_id=owner_id, redis=redis
+        ),
         media_type="text/event-stream",
     )

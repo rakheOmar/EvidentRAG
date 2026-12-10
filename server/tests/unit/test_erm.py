@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -27,8 +27,10 @@ class _FakeScalarResult:
 class _FakeReadSession:
     def __init__(self, rows: list[ErmScore]) -> None:
         self._rows = rows
+        self.statements: list[Any] = []
 
-    async def execute(self, _statement):
+    async def execute(self, statement):
+        self.statements.append(statement)
         return _FakeScalarResult(self._rows)
 
 
@@ -147,15 +149,33 @@ async def test_load_erm_adjustments_applies_similarity_threshold_and_weighting()
         ),
     ]
 
+    session = _FakeReadSession(rows)
     adjustments = await load_erm_adjustments(
-        _FakeReadSession(rows),
+        session,
         query_embedding=[1.0, 0.0],
         evidence_ids=[evidence_id],
+        owner_id="owner-a",
     )
 
     adjustment = adjustments[evidence_id]
     assert adjustment.state == "boost"
     assert adjustment.multiplier == pytest.approx(1.3)
+    compiled = str(
+        session.statements[0].compile(compile_kwargs={"literal_binds": True})
+    )
+    assert "sources.owner_id" in compiled
+    assert "'owner-a'" in compiled
+
+
+@pytest.mark.asyncio
+async def test_load_erm_adjustments_requires_owner_id() -> None:
+    session = _FakeReadSession([])
+    with pytest.raises(TypeError):
+        await load_erm_adjustments(  # type: ignore[call-arg]
+            session,
+            query_embedding=[1.0, 0.0],
+            evidence_ids=[uuid.uuid4()],
+        )
 
 
 @pytest.mark.asyncio

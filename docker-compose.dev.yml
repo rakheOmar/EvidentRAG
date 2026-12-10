@@ -7,6 +7,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-evidentrag}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evidentrag}
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
+    ports:
+      - "127.0.0.1:15432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -17,16 +19,36 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.20.3
+    ports:
+      - "127.0.0.1:16333:6333"
     volumes:
       - qdrant_storage:/qdrant/storage
 
   redis:
     image: redis:7-alpine
+    ports:
+      - "127.0.0.1:16379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 12
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    environment:
+      RABBITMQ_DEFAULT_USER: evidentrag_dev
+      RABBITMQ_DEFAULT_PASS: evidentrag_dev
+    ports:
+      - "127.0.0.1:5672:5672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
   ready:
     image: python:3.13-slim
@@ -69,6 +91,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-evidentrag}
       QDRANT_URL: http://qdrant:6333
       REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://evidentrag_dev:evidentrag_dev@rabbitmq:5672/
       DOCUMENT_STORAGE_PATH: /app/data/documents
       WATCHFILES_FORCE_POLLING: "true"
     volumes:
@@ -80,15 +103,28 @@ services:
     depends_on:
       ready:
         condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
 
   worker:
     build:
       context: ./server
-    command: ["uv", "run", "--no-sync", "watchfiles", "arq app.worker.WorkerSettings", "/app/app"]
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - --target-type
+      - command
+      - python -m app.worker
     env_file:
       - path: .env.docker
         required: false
-    environment: *app_environment
+    environment:
+      <<: *app_environment
+      WORKER_WORKLOAD: query
+      QUERY_WORKER_PREFETCH_COUNT: ${QUERY_WORKER_PREFETCH_COUNT:-4}
+      INGESTION_WORKER_PREFETCH_COUNT: ${INGESTION_WORKER_PREFETCH_COUNT:-1}
     volumes:
       - ./server/app:/app/app
       - ./corpus:/app/corpus:ro
@@ -96,6 +132,37 @@ services:
     depends_on:
       ready:
         condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  worker-ingestion:
+    build:
+      context: ./server
+    command:
+      - uv
+      - run
+      - --no-sync
+      - watchfiles
+      - --target-type
+      - command
+      - python -m app.worker
+    env_file:
+      - path: .env.docker
+        required: false
+    environment:
+      <<: *app_environment
+      WORKER_WORKLOAD: ingestion
+      QUERY_WORKER_PREFETCH_COUNT: ${QUERY_WORKER_PREFETCH_COUNT:-4}
+      INGESTION_WORKER_PREFETCH_COUNT: ${INGESTION_WORKER_PREFETCH_COUNT:-1}
+    volumes:
+      - ./server/app:/app/app
+      - ./corpus:/app/corpus:ro
+      - document_storage:/app/data/documents
+    depends_on:
+      ready:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
 
   frontend:
     build:
@@ -130,3 +197,4 @@ volumes:
   qdrant_storage:
   document_storage:
   openobserve_data:
+  rabbitmq_data:

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     Form,
     HTTPException,
@@ -18,15 +19,71 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import (
+    DocumentStorageDep,
+    QdrantStoreDep,
+    SessionFactoryDep,
+    SettingsDep,
+    get_owner_id,
+)
 from app.api.schemas.documents import DocumentListResponse, DocumentResponse
+from app.application.documents.lifecycle import document_is_retryable
+from app.core.config import Settings
 from app.core.logging import enrich_wide_event
 from app.core.telemetry import inject_job_context, record_degradation
-from app.infrastructure.db.models import Document, Source
+from app.infrastructure.db.job_lifecycle import create_job
+from app.infrastructure.db.models import Document, JobRecord, Source
+from app.infrastructure.db.scopes import owned_documents_stmt
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 _UPLOAD_READ_SIZE = 1024 * 1024
+_INGESTION_ADMISSION_LOCK = 734921047
+
+
+async def _check_ingestion_admission(
+    session: AsyncSession, settings: Settings, owner_id: str
+) -> None:
+    messaging = settings.messaging
+    if not messaging.ingestion_admission_enabled:
+        return
+    # One transaction-scoped lock serializes counts and job creation across API replicas.
+    await session.execute(select(func.pg_advisory_xact_lock(_INGESTION_ADMISSION_LOCK)))
+    assert messaging.ingestion_global_limit is not None
+    assert messaging.ingestion_per_owner_limit is not None
+    outstanding = JobRecord.status.in_(("queued", "running"))
+    global_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(JobRecord.job_type == "ingestion", outstanding)
+    )
+    owner_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(
+            JobRecord.job_type == "ingestion",
+            outstanding,
+            JobRecord.owner_id == owner_id,
+        )
+    )
+    unattributed_count = await session.scalar(
+        select(func.count())
+        .select_from(JobRecord)
+        .where(
+            JobRecord.job_type == "ingestion", outstanding, JobRecord.owner_id.is_(None)
+        )
+    )
+    if (
+        (global_count or 0) >= messaging.ingestion_global_limit
+        or (owner_count or 0) >= messaging.ingestion_per_owner_limit
+        or (unattributed_count or 0) > 0
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"message": "Document processing capacity is full"},
+        )
 
 
 async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
@@ -44,21 +101,27 @@ async def _read_upload(file: UploadFile, max_bytes: int) -> bytes:
 
 
 @router.get("/{document_id}/assets/{asset_name}")
-async def get_document_asset(document_id: UUID, asset_name: str, request: Request):
+async def get_document_asset(
+    document_id: UUID,
+    asset_name: str,
+    session_factory: SessionFactoryDep,
+    document_storage: DocumentStorageDep,
+    owner_id: str = Depends(get_owner_id),
+):
     if Path(asset_name).name != asset_name or Path(asset_name).suffix.lower() != ".png":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset"
         )
-    async with request.app.state.session_factory() as session:
-        document = await session.get(Document, document_id)
+    async with session_factory() as session:
+        document = await session.scalar(
+            owned_documents_stmt(owner_id).where(Document.id == document_id)
+        )
         if document is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
             )
-    path = request.app.state.document_storage.path(f"assets/{document_id}/{asset_name}")
-    base_dir = request.app.state.document_storage.path(
-        f"assets/{document_id}"
-    ).resolve()
+    path = document_storage.path(f"assets/{document_id}/{asset_name}")
+    base_dir = document_storage.path(f"assets/{document_id}").resolve()
     if base_dir not in path.resolve().parents:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid asset"
@@ -94,10 +157,18 @@ def _response(document: Document) -> DocumentResponse:
 @router.post("", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     request: Request,
+    session_factory: SessionFactoryDep,
+    document_storage: DocumentStorageDep,
+    settings: SettingsDep,
     file: UploadFile = File(...),  # noqa: B008 - FastAPI parameter declaration
     source_key: str | None = Form(None),
+    owner_id: str = Depends(get_owner_id),
 ) -> DocumentResponse:
-    if request.app.state.job_queue is None:
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if not durable_available:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Document processing is unavailable"},
@@ -121,20 +192,21 @@ async def upload_document(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid filename"
         )
-    content = await _read_upload(
-        file, request.app.state.settings.ingestion.max_upload_bytes
-    )
+    content = await _read_upload(file, settings.ingestion.max_upload_bytes)
     if not content.startswith(b"%PDF-"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Upload is not a valid PDF"
         )
     content_hash = hashlib.sha256(content).hexdigest()
-    async with request.app.state.session_factory() as session:
+    async with session_factory() as session:
         source = None
         if source_key:
             source = await session.scalar(
                 select(Source)
-                .where(Source.source_key == source_key.strip())
+                .where(
+                    Source.source_key == source_key.strip(),
+                    Source.owner_id == owner_id,
+                )
                 .with_for_update()
             )
             if source is None or source.deleted_at is not None:
@@ -161,10 +233,17 @@ async def upload_document(
                     },
                 )
                 return _response(existing)
-        else:
-            source = Source(source_key=str(uuid4()), title=Path(filename).stem)
+        if source is None:
+            await _check_ingestion_admission(session, settings, owner_id)
+            source = Source(
+                owner_id=owner_id,
+                source_key=str(uuid4()),
+                title=Path(filename).stem,
+            )
             session.add(source)
             await session.flush()
+        else:
+            await _check_ingestion_admission(session, settings, owner_id)
         version_number = (
             await session.scalar(
                 select(func.coalesce(func.max(Document.version_number), 0) + 1).where(
@@ -173,10 +252,8 @@ async def upload_document(
             )
         ) or 1
         document_id = uuid4()
-        storage_key = request.app.state.document_storage.key_for_original(
-            document_id, filename
-        )
-        request.app.state.document_storage.write(storage_key, content)
+        storage_key = document_storage.key_for_original(document_id, filename)
+        document_storage.write(storage_key, content)
         document = Document(
             id=document_id,
             source_id=source.id,
@@ -195,11 +272,18 @@ async def upload_document(
             is_current=False,
         )
         session.add(document)
+        await create_job(
+            session,
+            job_type="ingestion",
+            owner_id=owner_id,
+            max_attempts=settings.ingestion.retry_attempts,
+            payload={
+                "document_id": str(document_id),
+                "trace_context": inject_job_context(),
+            },
+        )
         await session.commit()
         await session.refresh(document, attribute_names=["source"])
-    await request.app.state.job_queue.enqueue_job(
-        "run_document_ingestion", str(document.id), inject_job_context()
-    )
     enrich_wide_event(
         action="document.upload",
         document={
@@ -216,15 +300,21 @@ async def upload_document(
 
 @router.get("", response_model=DocumentListResponse)
 async def list_documents(
-    request: Request,
+    session_factory: SessionFactoryDep,
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    owner_id: str = Depends(get_owner_id),
 ) -> DocumentListResponse:
-    async with request.app.state.session_factory() as session:
-        total = await session.scalar(select(func.count()).select_from(Document)) or 0
+    async with session_factory() as session:
+        owned_documents = owned_documents_stmt(owner_id)
+        total = (
+            await session.scalar(
+                select(func.count()).select_from(owned_documents.subquery())
+            )
+            or 0
+        )
         result = await session.execute(
-            select(Document)
-            .options(selectinload(Document.source))
+            owned_documents.options(selectinload(Document.source))
             .order_by(Document.created_at.desc())
             .offset(offset)
             .limit(limit)
@@ -245,10 +335,14 @@ async def list_documents(
 
 
 @router.get("/{document_id}", response_model=DocumentResponse)
-async def get_document(document_id: UUID, request: Request) -> DocumentResponse:
-    async with request.app.state.session_factory() as session:
+async def get_document(
+    document_id: UUID,
+    session_factory: SessionFactoryDep,
+    owner_id: str = Depends(get_owner_id),
+) -> DocumentResponse:
+    async with session_factory() as session:
         document = await session.scalar(
-            select(Document)
+            owned_documents_stmt(owner_id)
             .options(selectinload(Document.source))
             .where(Document.id == document_id)
         )
@@ -270,14 +364,37 @@ async def get_document(document_id: UUID, request: Request) -> DocumentResponse:
 
 @router.post("/{document_id}/retries", response_model=DocumentResponse)
 async def create_document_retry(
-    document_id: UUID, request: Request
+    request: Request,
+    document_id: UUID,
+    session_factory: SessionFactoryDep,
+    settings: SettingsDep,
+    owner_id: str = Depends(get_owner_id),
 ) -> DocumentResponse:
-    if request.app.state.job_queue is None:
+    outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
+    durable_available = outbox_dispatch is not None and getattr(
+        outbox_dispatch, "available", False
+    )
+    if not durable_available:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Document processing is unavailable"},
         )
-    async with request.app.state.session_factory() as session:
+    lease_seconds = getattr(
+        getattr(settings, "ingestion", None),
+        "job_timeout_seconds",
+        900,
+    )
+    async with session_factory() as session:
+        source = await session.scalar(
+            select(Source)
+            .join(Document)
+            .where(Document.id == document_id, Source.owner_id == owner_id)
+            .with_for_update(of=Source)
+        )
+        if source is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
+            )
         document = await session.scalar(
             select(Document)
             .options(selectinload(Document.source))
@@ -287,18 +404,29 @@ async def create_document_retry(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
             )
-        if document.status != "failed":
+        if not document_is_retryable(document, source, lease_seconds):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Only failed documents can be retried",
+                detail="Document cannot be retried in its current state",
             )
+        await _check_ingestion_admission(session, settings, owner_id)
         document.status = "queued"
         document.error_message = None
+        document.lease_token = None
+        document.lease_until = None
+        document.is_current = False
+        await create_job(
+            session,
+            job_type="ingestion",
+            owner_id=owner_id,
+            max_attempts=settings.ingestion.retry_attempts,
+            payload={
+                "document_id": str(document_id),
+                "trace_context": inject_job_context(),
+            },
+        )
         await session.commit()
         await session.refresh(document, attribute_names=["source"])
-    await request.app.state.job_queue.enqueue_job(
-        "run_document_ingestion", str(document_id), inject_job_context()
-    )
     enrich_wide_event(
         action="document.retry",
         document={
@@ -312,33 +440,39 @@ async def create_document_retry(
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_document(document_id: UUID, request: Request) -> None:
-    async with request.app.state.session_factory() as session:
-        document = await session.scalar(
-            select(Document)
-            .options(selectinload(Document.source))
-            .where(Document.id == document_id)
+async def delete_document(
+    document_id: UUID,
+    session_factory: SessionFactoryDep,
+    qdrant_store: QdrantStoreDep,
+    owner_id: str = Depends(get_owner_id),
+) -> None:
+    async with session_factory() as session:
+        source = await session.scalar(
+            select(Source)
+            .join(Document)
+            .where(Document.id == document_id, Source.owner_id == owner_id)
+            .with_for_update(of=Source)
         )
-        if document is None:
+        if source is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Document not found"
             )
-        document.source.deleted_at = datetime.now(UTC)
+        source.deleted_at = datetime.now(UTC)
         versions = list(
             await session.scalars(
-                select(Document).where(Document.source_id == document.source_id)
+                select(Document).where(Document.source_id == source.id)
             )
         )
         for version in versions:
             version.status = "deleted"
             version.is_current = False
+            version.lease_token = None
+            version.lease_until = None
         await session.commit()
 
         for version in versions:
             try:
-                await request.app.state.qdrant_store.set_document_eligibility(
-                    str(version.id), False
-                )
+                await qdrant_store.set_document_eligibility(str(version.id), False)
             except Exception as exc:  # noqa: BLE001 - reconciliation must not block deletion
                 record_degradation(
                     "document_delete_index_reconciliation",
@@ -348,8 +482,8 @@ async def delete_document(document_id: UUID, request: Request) -> None:
         enrich_wide_event(
             action="document.delete",
             document={
-                "id": str(document.id),
-                "source_id": str(document.source_id),
+                "id": str(document_id),
+                "source_id": str(source.id),
                 "version_count": len(versions),
                 "status": "deleted",
             },

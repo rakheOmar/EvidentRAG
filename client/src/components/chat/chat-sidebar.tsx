@@ -20,6 +20,7 @@ import {
 	ThreadListNew,
 	ThreadListRoot,
 } from "@/components/assistant-ui/thread-list";
+import { useAuthAccount } from "@/components/auth-gate";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
 	Collapsible,
@@ -29,6 +30,7 @@ import {
 import {
 	DropdownMenu,
 	DropdownMenuContent,
+	DropdownMenuItem,
 	DropdownMenuRadioGroup,
 	DropdownMenuRadioItem,
 	DropdownMenuTrigger,
@@ -263,6 +265,48 @@ const DocumentsNavigation: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
 	);
 };
 
+export const AccountNavigation: FC<{ collapsed?: boolean }> = ({
+	collapsed,
+}) => {
+	const account = useAuthAccount();
+	if (!account) return null;
+	const initial = account.username.slice(0, 1).toUpperCase();
+	return (
+		<div className={cn("shrink-0 border-t p-2", collapsed && "px-1")}>
+			<DropdownMenu>
+				<DropdownMenuTrigger
+					render={
+						<Button
+							aria-label={`Account: ${account.username}`}
+							className={cn(
+								"h-10 w-full justify-start gap-2 overflow-hidden",
+								collapsed && "w-10 justify-center px-0",
+							)}
+							size="sm"
+							variant="ghost"
+						>
+							<span
+								aria-hidden="true"
+								className="flex size-7 shrink-0 items-center justify-center rounded-full border bg-muted text-xs"
+							>
+								{initial}
+							</span>
+							{!collapsed && (
+								<span className="truncate">{account.username}</span>
+							)}
+						</Button>
+					}
+				/>
+				<DropdownMenuContent align="start" className="min-w-40" side="top">
+					<DropdownMenuItem disabled={account.busy} onClick={account.signOut}>
+						Sign out
+					</DropdownMenuItem>
+				</DropdownMenuContent>
+			</DropdownMenu>
+		</div>
+	);
+};
+
 const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => (
 	<aside
 		className={cn(
@@ -331,6 +375,7 @@ const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => (
 				<ChatHistorySection />
 			)}
 		</ThreadListRoot>
+		<AccountNavigation collapsed={collapsed} />
 	</aside>
 );
 
@@ -352,10 +397,11 @@ const MobileSidebar: FC = () => (
 			<div className="flex h-12 shrink-0 items-center justify-center px-4">
 				<Logo />
 			</div>
-			<div className="relative flex-1 overflow-y-auto p-3">
+			<div className="relative min-h-0 flex-1 overflow-y-auto p-3">
 				<DocumentsNavigation />
 				<ThreadList />
 			</div>
+			<AccountNavigation />
 		</SheetContent>
 	</Sheet>
 );

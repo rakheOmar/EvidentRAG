@@ -23,6 +23,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 
 import "./index.css";
+import { AuthGate } from "@/components/auth-gate";
 import { ErrorFeedbackProvider } from "@/components/error-feedback";
 import { ThemeProvider } from "@/components/theme-provider.tsx";
 import { Toaster } from "@/components/ui/sonner";
@@ -44,7 +45,9 @@ createRoot(rootElement).render(
 				<ThemeProvider>
 					<ErrorFeedbackProvider>
 						<TooltipProvider>
-							<App />
+							<AuthGate>
+								<App />
+							</AuthGate>
 							<Toaster />
 						</TooltipProvider>
 					</ErrorFeedbackProvider>

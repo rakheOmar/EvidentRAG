@@ -5,6 +5,7 @@ import type {
 	DocumentListResponse,
 	DocumentRecord,
 	SentenceTraceFeedbackResponse,
+	StopMessageResponse,
 	ThreadDetail,
 	ThreadSummary,
 	ThreadTurnResponse,
@@ -20,6 +21,40 @@ const queryKeys = {
 	thread: (threadId: string) => ["thread", threadId] as const,
 	threads: ["threads"] as const,
 };
+
+export interface AuthenticatedUser {
+	username: string;
+}
+
+export function fetchCurrentUser(): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/me", { method: "GET" });
+}
+
+export function login(
+	username: string,
+	password: string,
+): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/login", {
+		body: JSON.stringify({ username, password }),
+		headers: { "Content-Type": "application/json" },
+		method: "POST",
+	});
+}
+
+export function register(
+	username: string,
+	password: string,
+): Promise<AuthenticatedUser> {
+	return requestJson<AuthenticatedUser>("/api/v1/auth/register", {
+		body: JSON.stringify({ username, password }),
+		headers: { "Content-Type": "application/json" },
+		method: "POST",
+	});
+}
+
+export function logout(): Promise<void> {
+	return requestEmpty("/api/v1/auth/logout", { method: "POST" });
+}
 
 export function uploadDocument(
 	file: File,
@@ -65,6 +100,16 @@ export function appendThreadMessage(
 			headers: { "Content-Type": "application/json" },
 			method: "POST",
 		},
+	);
+}
+
+export function stopMessage(
+	threadId: string,
+	messageId: string,
+): Promise<StopMessageResponse> {
+	return requestJson<StopMessageResponse>(
+		`/api/v1/threads/${threadId}/messages/${messageId}/stop`,
+		{ method: "POST" },
 	);
 }
 

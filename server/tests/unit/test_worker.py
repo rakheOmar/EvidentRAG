@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -13,14 +14,21 @@ from tests.support.runtime_fakes import ApplicationRuntimeHarness
 
 
 def _runtime_context(**pipeline_dependencies: object) -> dict[str, object]:
-    return {
+    runtime_fields: dict[str, object] = {
         "session_factory": object(),
         "redis": object(),
         "embedding_client": object(),
         "qdrant_store": object(),
         "llm_client": object(),
-        **pipeline_dependencies,
+        "rerank_client": object(),
     }
+    extra_ctx: dict[str, object] = {}
+    for key, value in pipeline_dependencies.items():
+        if key in runtime_fields:
+            runtime_fields[key] = value
+        else:
+            extra_ctx[key] = value
+    return {"runtime": SimpleNamespace(**runtime_fields), **extra_ctx}
 
 
 @pytest.mark.asyncio
@@ -60,11 +68,57 @@ async def test_run_message_pipeline_builds_pipeline_from_ctx_and_runs_message(
     monkeypatch.setattr(worker_module, "QueryPipeline", FakeQueryPipeline)
 
     ctx = _runtime_context(rerank_client=object(), arag_router=object())
+    runtime = cast(Any, ctx["runtime"])
 
     await worker_module.run_message_pipeline(ctx, message_id)
 
-    assert captured["init_kwargs"] == ctx
+    assert captured["init_kwargs"] == {
+        "session_factory": runtime.session_factory,
+        "redis": runtime.redis,
+        "embedding_client": runtime.embedding_client,
+        "qdrant_store": runtime.qdrant_store,
+        "rerank_client": runtime.rerank_client,
+        "llm_client": runtime.llm_client,
+        "arag_router": ctx["arag_router"],
+    }
     assert captured["message_id"] == message_id
+
+
+@pytest.mark.asyncio
+async def test_run_message_pipeline_reraises_terminal_error_for_durable_attempt(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from app.application.query_pipeline.query_pipeline import NonRetryablePipelineError
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    leases: list[object] = []
+
+    class FailingQueryPipeline:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def run(self, _message_id, *, lease=None) -> None:
+            leases.append(lease)
+            raise NonRetryablePipelineError("terminal")
+
+    monkeypatch.setattr(worker_module, "QueryPipeline", FailingQueryPipeline)
+    ctx = _runtime_context()
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await worker_module.run_message_pipeline(ctx, uuid.uuid4(), lease=lease)
+
+    await worker_module.run_message_pipeline(ctx, uuid.uuid4())
+
+    assert leases == [lease, None]
 
 
 @pytest.mark.asyncio
@@ -128,7 +182,51 @@ async def test_run_message_pipeline_skips_non_retryable_errors(monkeypatch) -> N
 
     ctx = _runtime_context(rerank_client=object(), arag_router=object())
 
+    log_records: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        worker_module.logger,
+        "info",
+        lambda message, **kwargs: log_records.append((message, kwargs)),
+    )
+
     await worker_module.run_message_pipeline(ctx, uuid.uuid4())
+
+    records = [record for record in log_records if record[0] == "run_message_pipeline"]
+    assert records[0][1]["extra"]["wide_event"]["outcome"] == "terminal"
+
+
+@pytest.mark.asyncio
+async def test_run_document_ingestion_marks_retryable_failure_and_reraises(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+
+    class FakeDocumentIngestionPipeline:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        async def run(self, document_id: str) -> None:
+            raise RuntimeError("temporary dependency failure")
+
+    monkeypatch.setattr(
+        worker_module, "DocumentIngestionPipeline", FakeDocumentIngestionPipeline
+    )
+    log_records: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        worker_module.logger,
+        "error",
+        lambda message, **kwargs: log_records.append((message, kwargs)),
+    )
+
+    with pytest.raises(RuntimeError, match="temporary dependency failure"):
+        await worker_module.run_document_ingestion(
+            _runtime_context(document_storage=object()), uuid.uuid4()
+        )
+
+    records = [
+        record for record in log_records if record[0] == "run_document_ingestion"
+    ]
+    assert records[0][1]["extra"]["wide_event"]["outcome"] == "retryable_error"
 
 
 @pytest.mark.asyncio
@@ -185,6 +283,21 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
 
     runtime = ApplicationRuntimeHarness(qdrant_degradation=True)
     runtime.patch_worker(monkeypatch, worker_module)
+
+    class _Broker:
+        started = False
+        stopped = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    broker = _Broker()
+    monkeypatch.setattr(
+        worker_module, "create_rabbitmq_consumers", lambda *_args, **_kwargs: broker
+    )
     log_records: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         worker_module.logger,
@@ -195,6 +308,7 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     ctx: dict[str, object] = {}
 
     await worker_module.startup(ctx)
+    assert broker.started is True
 
     assert runtime.created_db_settings is runtime.settings.db
     assert runtime.session_engine is runtime.engine
@@ -224,17 +338,16 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
     assert bootstrap_runtime.redis is runtime.redis
     assert bootstrap_runtime.qdrant_store is runtime.qdrant_store
     assert bootstrap_runtime.engine is runtime.engine
+    assert bootstrap_runtime.session_factory is runtime.session_factory
+    assert bootstrap_runtime.embedding_client is runtime.embedding_client
+    assert bootstrap_runtime.llm_client is runtime.llm_client
+    assert bootstrap_runtime.rerank_client is runtime.rerank_client
     assert ctx == {
         "runtime": bootstrap_runtime,
-        "engine": runtime.engine,
-        "session_factory": runtime.session_factory,
-        "qdrant_store": runtime.qdrant_store,
-        "embedding_client": runtime.embedding_client,
-        "llm_client": runtime.llm_client,
-        "rerank_client": runtime.rerank_client,
-        "redis": runtime.redis,
+        "settings": runtime.settings,
         "arag_router": runtime.arag_router,
         "telemetry": runtime.telemetry,
+        "rabbitmq_broker": broker,
     }
     startup_records = [
         record for record in log_records if record[0] == "worker_startup"
@@ -246,7 +359,114 @@ async def test_worker_startup_populates_runtime_dependencies(monkeypatch) -> Non
         {"stage": "qdrant_payload_index", "field": "source_id"}
     ]
     await worker_module.shutdown(ctx)
+    assert broker.stopped is True
     assert "embedding_closed" in runtime.lifecycle
+
+
+class _FakeConsumerBroker:
+    def __init__(self, *, start_error: Exception | None = None) -> None:
+        self.started = False
+        self.stopped = False
+        self._start_error = start_error
+
+    async def start(self) -> None:
+        self.started = True
+        if self._start_error is not None:
+            raise self._start_error
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+@pytest.mark.asyncio
+async def test_worker_reconciles_leases_unconditionally(monkeypatch) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    reconciled: list[object] = []
+
+    async def fake_reconcile_jobs(session_factory: object, *, redis: object) -> None:
+        reconciled.append((session_factory, redis))
+
+    monkeypatch.setattr(worker_module, "reconcile_jobs", fake_reconcile_jobs)
+    ctx = _runtime_context(settings=base)
+
+    await worker_module.reconcile_job_leases(ctx)
+
+    runtime = cast(Any, ctx["runtime"])
+    assert reconciled == [(runtime.session_factory, runtime.redis)]
+
+
+def test_standalone_schedule_preserves_maintenance_cadence() -> None:
+    from datetime import UTC, datetime
+
+    from app.infrastructure.messaging.scheduler import _due_actions
+    from tests.support.settings import build_runtime_settings
+
+    base = build_runtime_settings()
+    base_ctx = {"settings": base}
+
+    at_hourly_boundary = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)
+    assert [name for name, _ in _due_actions(base_ctx, at_hourly_boundary)] == [
+        "document_eligibility_reconciliation",
+        "job_lease_reconciliation",
+    ]
+    assert [
+        name
+        for name, _ in _due_actions(base_ctx, datetime(2026, 12, 8, 3, 0, tzinfo=UTC))
+    ] == [
+        "document_eligibility_reconciliation",
+        "deleted_document_cleanup",
+        "job_lease_reconciliation",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_starts_and_stops_consumers_in_durable_mode(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    runtime = ApplicationRuntimeHarness(settings=build_runtime_settings())
+    runtime.patch_worker(monkeypatch, worker_module)
+    broker = _FakeConsumerBroker()
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda _settings, _handlers: broker,
+    )
+
+    ctx: dict[str, object] = {}
+    await worker_module.startup(ctx)
+
+    assert broker.started is True
+    await worker_module.shutdown(ctx)
+    assert broker.stopped is True
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_stops_partially_started_consumers(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+    from tests.support.settings import build_runtime_settings
+
+    runtime = ApplicationRuntimeHarness(settings=build_runtime_settings())
+    runtime.patch_worker(monkeypatch, worker_module)
+    broker = _FakeConsumerBroker(start_error=ConnectionError("broker unavailable"))
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda _settings, _handlers: broker,
+    )
+
+    with pytest.raises(ConnectionError):
+        await worker_module.startup({})
+
+    assert broker.started is True
+    assert broker.stopped is True
 
 
 @pytest.mark.asyncio
@@ -269,6 +489,126 @@ async def test_worker_startup_cancellation_closes_embedding_client(monkeypatch) 
 
 
 @pytest.mark.asyncio
+async def test_worker_runtime_signal_fallback_triggers_orderly_shutdown(
+    monkeypatch,
+) -> None:
+    import signal
+
+    from app import worker as worker_module
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "add_signal_handler",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(NotImplementedError()),
+    )
+    previous_handlers = {
+        signal.SIGTERM: object(),
+        signal.SIGINT: object(),
+    }
+    installed_handlers = {}
+    signal_calls = []
+
+    def fake_signal(signum, handler):
+        signal_calls.append((signum, handler))
+        if signum in installed_handlers:
+            installed_handlers[signum] = handler
+            return previous_handlers[signum]
+        installed_handlers[signum] = handler
+        return previous_handlers[signum]
+
+    monkeypatch.setattr(worker_module.signal, "signal", fake_signal)
+
+    lifecycle = []
+    ready = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def fake_startup(_ctx):
+        lifecycle.append("startup")
+
+    async def fake_shutdown(_ctx):
+        lifecycle.append("shutdown")
+
+    async def fake_scheduler(_ctx):
+        lifecycle.append("scheduler_started")
+        ready.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            lifecycle.append("scheduler_stopped")
+            stopped.set()
+
+    monkeypatch.setattr(worker_module, "startup", fake_startup)
+    monkeypatch.setattr(worker_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(
+        "app.infrastructure.messaging.scheduler.run_scheduled_maintenance",
+        fake_scheduler,
+    )
+
+    runtime = asyncio.create_task(worker_module.run_worker_runtime())
+    await ready.wait()
+    installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+    await asyncio.wait_for(runtime, timeout=1)
+
+    assert lifecycle == [
+        "startup",
+        "scheduler_started",
+        "scheduler_stopped",
+        "shutdown",
+    ]
+    assert stopped.is_set()
+    assert [signum for signum, _ in signal_calls] == [
+        signal.SIGTERM,
+        signal.SIGINT,
+        signal.SIGINT,
+        signal.SIGTERM,
+    ]
+    assert signal_calls[-2][1] is previous_handlers[signal.SIGINT]
+    assert signal_calls[-1][1] is previous_handlers[signal.SIGTERM]
+
+
+@pytest.mark.asyncio
+async def test_worker_runtime_scheduler_failure_still_shuts_down_and_restores_signals(
+    monkeypatch,
+) -> None:
+    from app import worker as worker_module
+
+    lifecycle = []
+
+    async def fake_startup(_ctx):
+        lifecycle.append("startup")
+
+    async def fake_shutdown(_ctx):
+        lifecycle.append("shutdown")
+        raise RuntimeError("shutdown failure")
+
+    async def failing_scheduler(_ctx):
+        lifecycle.append("scheduler")
+        raise ValueError("scheduler failure")
+
+    def restore_handlers():
+        lifecycle.append("restore_signals")
+
+    monkeypatch.setattr(worker_module, "startup", fake_startup)
+    monkeypatch.setattr(worker_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(
+        worker_module,
+        "_install_shutdown_signal_handlers",
+        lambda _loop, _event: restore_handlers,
+    )
+    monkeypatch.setattr(
+        "app.infrastructure.messaging.scheduler.run_scheduled_maintenance",
+        failing_scheduler,
+    )
+
+    with pytest.raises(ValueError, match="scheduler failure") as raised:
+        await worker_module.run_worker_runtime()
+
+    assert lifecycle == ["startup", "scheduler", "shutdown", "restore_signals"]
+    assert any("shutdown failure" in note for note in raised.value.__notes__)
+
+
+@pytest.mark.asyncio
 async def test_worker_startup_records_model_catalog_degradation(monkeypatch) -> None:
     from app import worker as worker_module
 
@@ -276,6 +616,11 @@ async def test_worker_startup_records_model_catalog_degradation(monkeypatch) -> 
         model_catalog_error=RuntimeError("model service unavailable")
     )
     runtime.patch_worker(monkeypatch, worker_module)
+    monkeypatch.setattr(
+        worker_module,
+        "create_rabbitmq_consumers",
+        lambda *_args, **_kwargs: _FakeConsumerBroker(),
+    )
     log_records: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         worker_module.logger,
@@ -433,20 +778,6 @@ async def test_worker_startup_preserves_primary_and_both_cleanup_failures(
     assert "runtime failed" in notes and "telemetry failed" in notes
 
 
-def test_worker_settings_registers_message_pipeline() -> None:
-    from app import worker as worker_module
-
-    assert (
-        worker_module.WorkerSettings.functions[0] is worker_module.run_message_pipeline
-    )
-    document_function = worker_module.WorkerSettings.functions[1]
-    assert document_function.name == "run_document_ingestion"
-    assert document_function.max_tries == 3
-    assert worker_module.WorkerSettings.cron_jobs[0].name == (
-        "cron:cleanup_deleted_documents"
-    )
-
-
 @pytest.mark.asyncio
 async def test_cleanup_deleted_documents_removes_expired_source_documents(
     monkeypatch,
@@ -536,8 +867,10 @@ async def test_cleanup_deleted_documents_removes_expired_source_documents(
 
     await worker_module.cleanup_deleted_documents(
         {
-            "session_factory": FakeSessionFactory(),
-            "qdrant_store": FakeQdrantStore(),
+            **_runtime_context(
+                session_factory=FakeSessionFactory(),
+                qdrant_store=FakeQdrantStore(),
+            ),
             "document_storage": FakeStorage(),
         }
     )
@@ -554,3 +887,87 @@ async def test_cleanup_deleted_documents_removes_expired_source_documents(
         {"retention_days": 7},
         None,
     )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_document_eligibility_excludes_deleted_sources(
+    monkeypatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from app import worker as worker_module
+
+    live_source = SimpleNamespace(id=uuid.uuid4(), deleted_at=None)
+    deleted_source = SimpleNamespace(id=uuid.uuid4(), deleted_at=datetime.now(UTC))
+    current_doc = SimpleNamespace(id=uuid.uuid4(), status="ready", is_current=True)
+    stale_doc = SimpleNamespace(id=uuid.uuid4(), status="ready", is_current=False)
+    deleted_source_doc = SimpleNamespace(
+        id=uuid.uuid4(), status="ready", is_current=True
+    )
+    eligibility_calls: list[tuple[str, bool]] = []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return None
+
+        async def execute(self, statement):
+            return [
+                (current_doc, live_source),
+                (stale_doc, live_source),
+                (deleted_source_doc, deleted_source),
+            ]
+
+    class FakeQdrantStore:
+        async def set_document_eligibility(
+            self, document_id: str, eligible: bool
+        ) -> None:
+            eligibility_calls.append((document_id, eligible))
+
+    class FakeJobObservability:
+        def __init__(self, job_name, identity, trace_context) -> None:
+            self.wide_event = {"event": job_name, **identity}
+
+        def __enter__(self):
+            return self.wide_event
+
+        def __exit__(self, exc_type, exc, traceback):
+            return None
+
+    monkeypatch.setattr(worker_module, "_job_observability", FakeJobObservability)
+
+    await worker_module.reconcile_document_eligibility(
+        _runtime_context(
+            session_factory=lambda: FakeSession(),
+            qdrant_store=FakeQdrantStore(),
+        )
+    )
+
+    assert eligibility_calls == [
+        (str(current_doc.id), True),
+        (str(stale_doc.id), False),
+        (str(deleted_source_doc.id), False),
+    ]
+
+
+def test_importing_worker_has_no_settings_or_logging_side_effects(
+    monkeypatch,
+) -> None:
+    import importlib
+    import sys
+
+    import app.core.config as config_module
+    import app.core.logging as logging_module
+
+    def fail(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("import-time configuration must not run")
+
+    monkeypatch.setattr(config_module, "get_settings", fail)
+    monkeypatch.setattr(logging_module, "configure_logging", fail)
+    monkeypatch.delitem(sys.modules, "app.worker", raising=False)
+
+    worker_module = importlib.import_module("app.worker")
+    assert callable(worker_module.run_message_pipeline)
+    assert callable(worker_module.reconcile_job_leases)

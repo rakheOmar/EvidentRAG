@@ -19,10 +19,7 @@ def source_part(evidence_row: dict[str, object]) -> dict[str, object]:
         "type": "source",
         "sourceType": "document",
         "id": evidence_id,
-        "title": evidence_row.get(
-            "document_title",
-            f"Evidence {evidence_id[:8]}...",
-        ),
+        "title": evidence_row.get("document_title") or f"Evidence {evidence_id[:8]}...",
         "mediaType": (
             "image/png" if evidence_row.get("kind") == "visual" else "text/plain"
         ),
@@ -46,7 +43,7 @@ def answer_content_parts(
                 {
                     "type": "image",
                     "image": ev["asset_url"],
-                    "filename": ev.get("document_title", "Retrieved image"),
+                    "filename": ev.get("document_title") or "Retrieved image",
                 }
             )
         parts.append(source_part(ev))

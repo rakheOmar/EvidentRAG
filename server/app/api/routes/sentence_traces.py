@@ -1,17 +1,29 @@
 from __future__ import annotations
 
+from typing import cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from app.api.dependencies import (
+    EmbeddingClientDep,
+    SessionFactoryDep,
+    get_owner_id,
+)
 from app.api.schemas.threads import (
     SentenceTraceFeedbackRequest,
     SentenceTraceFeedbackResponse,
 )
-from app.application.query_pipeline.erm import apply_feedback_to_erm
-from app.infrastructure.db.models import Answer, Message, Segment
+from app.application.query_pipeline.erm import Rating, apply_feedback_to_erm
+from app.infrastructure.db.models import (
+    Answer,
+    Message,
+    Segment,
+    Thread,
+)
+from app.infrastructure.db.scopes import owned_evidence_ids
 
 router = APIRouter(prefix="/api/v1/sentence-traces", tags=["sentence-traces"])
 
@@ -20,16 +32,17 @@ router = APIRouter(prefix="/api/v1/sentence-traces", tags=["sentence-traces"])
 async def put_sentence_trace_rating(
     trace_id: UUID,
     payload: SentenceTraceFeedbackRequest,
-    request: Request,
+    session_factory: SessionFactoryDep,
+    embedding_client: EmbeddingClientDep,
+    owner_id: str = Depends(get_owner_id),
 ) -> SentenceTraceFeedbackResponse:
-    embedding_client = getattr(request.app.state, "embedding_client", None)
     if embedding_client is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Feedback processing is unavailable"},
         )
 
-    async with request.app.state.session_factory() as session:
+    async with session_factory() as session:
         trace = await session.scalar(
             select(Segment)
             .options(
@@ -37,7 +50,11 @@ async def put_sentence_trace_rating(
                 .selectinload(Answer.message)
                 .selectinload(Message.reply_to_message)
             )
+            .join(Segment.answer)
+            .join(Answer.message)
+            .join(Message.thread)
             .where(Segment.id == trace_id)
+            .where(Thread.owner_id == owner_id)
         )
         if trace is None:
             raise HTTPException(
@@ -45,7 +62,7 @@ async def put_sentence_trace_rating(
                 detail={"message": "Sentence trace not found"},
             )
 
-        previous_rating = trace.rating
+        previous_rating = cast(Rating | None, trace.rating)
         if previous_rating != payload.rating:
             trace.rating = payload.rating
             assistant_message = trace.answer.message
@@ -56,10 +73,19 @@ async def put_sentence_trace_rating(
                     detail={"message": "The trace is not attached to a user message"},
                 )
 
-            evidence_ids = [
-                UUID(evidence_id) if not isinstance(evidence_id, UUID) else evidence_id
-                for evidence_id in trace.evidence_ids
-            ]
+            candidate_evidence_ids: list[UUID] = []
+            for evidence_id in trace.evidence_ids:
+                try:
+                    candidate_evidence_ids.append(
+                        evidence_id
+                        if isinstance(evidence_id, UUID)
+                        else UUID(evidence_id)
+                    )
+                except (TypeError, ValueError):
+                    continue
+            evidence_ids = list(
+                await owned_evidence_ids(session, owner_id, candidate_evidence_ids)
+            )
             await apply_feedback_to_erm(
                 session,
                 query_text=user_message.content_text,

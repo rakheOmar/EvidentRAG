@@ -6,10 +6,10 @@ license = "MIT"
 requires-python = ">=3.13"
 dependencies = [
     "alembic>=1.18.5",
-    "arq>=0.28.0",
     "asyncpg>=0.31.0",
     "docling>=2.117.0",
     "fastapi[standard]>=0.141.1",
+    "faststream[rabbit]==0.7.9",
     "google-genai>=3.6.1",
     "httpx>=0.28.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.44.0",
@@ -19,6 +19,7 @@ dependencies = [
     "opentelemetry-instrumentation-redis>=0.65b0",
     "opentelemetry-instrumentation-sqlalchemy>=0.65b0",
     "opentelemetry-sdk>=1.44.0",
+    "pwdlib[argon2]>=0.3.0",
     "python-dotenv>=1.2.2",
     "python-multipart>=0.0.32",
     "qdrant-client>=1.18.0",
@@ -29,6 +30,7 @@ dependencies = [
 
 [project.scripts]
 seed-demo-data = "app.seed.seed_demo_data:main"
+backfill-qdrant-owners = "app.infrastructure.qdrant.owner_backfill:main"
 
 [dependency-groups]
 dev = [

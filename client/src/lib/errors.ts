@@ -102,7 +102,11 @@ async function request<T>(
 	try {
 		const headers = new Headers(init?.headers);
 		headers.set("x-request-id", requestId);
-		const response = await fetch(input, { ...init, headers });
+		const response = await fetch(input, {
+			...init,
+			credentials: init?.credentials ?? "same-origin",
+			headers,
+		});
 
 		wideEvent.http_status_code = response.status;
 		if (!response.ok) {

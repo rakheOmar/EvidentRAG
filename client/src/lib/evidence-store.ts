@@ -9,3 +9,7 @@ export function setMessageEvidence(messageId: string, evidence: Evidence[]) {
 export function getMessageEvidence(messageId: string): Evidence[] | null {
 	return store.get(messageId) ?? null;
 }
+
+export function clearMessageEvidence() {
+	store.clear();
+}

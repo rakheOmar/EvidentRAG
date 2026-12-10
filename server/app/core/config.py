@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -104,6 +106,61 @@ class RedisSettings:
     url: str
 
 
+_DEVELOPMENT_AUTH_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:13000",
+    "http://127.0.0.1:13000",
+)
+
+
+@dataclass(frozen=True)
+class AuthSettings:
+    session_secret: str
+    cookie_secure: bool
+    session_ttl_seconds: int = 60 * 60 * 24 * 7
+    signup_enabled: bool = False
+    allowed_origins: tuple[str, ...] = _DEVELOPMENT_AUTH_ORIGINS
+    login_attempt_limit: int = 8
+    login_window_seconds: int = 900
+
+
+@dataclass(frozen=True)
+class MessagingSettings:
+    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    exchange: str = "jobs"
+    dead_letter_exchange: str = "jobs.dead"
+    query_admission_enabled: bool = False
+    query_global_limit: int | None = None
+    query_per_owner_limit: int | None = None
+    ingestion_admission_enabled: bool = False
+    ingestion_global_limit: int | None = None
+    ingestion_per_owner_limit: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.query_admission_enabled and (
+            self.query_global_limit is None
+            or self.query_global_limit <= 0
+            or self.query_per_owner_limit is None
+            or self.query_per_owner_limit <= 0
+        ):
+            raise ValueError(
+                "enabled Query admission requires positive global and per-owner limits"
+            )
+        if self.ingestion_admission_enabled and (
+            self.ingestion_global_limit is None
+            or self.ingestion_global_limit <= 0
+            or self.ingestion_per_owner_limit is None
+            or self.ingestion_per_owner_limit <= 0
+        ):
+            raise ValueError(
+                "enabled ingestion admission requires positive global and per-owner limits"
+            )
+
+
+_MESSAGING_DEFAULTS = MessagingSettings()
+
+
 @dataclass(frozen=True)
 class IngestionSettings:
     storage_path: str
@@ -124,6 +181,38 @@ class RateLimitSettings:
     utility_concurrency: int
     embedding_concurrency: int
     rerank_concurrency: int
+    generation_reservation_limit: int = 0
+    utility_reservation_limit: int = 0
+    embedding_reservation_limit: int = 0
+    rerank_reservation_limit: int = 0
+    generation_query_reserved_limit: int = 0
+    utility_query_reserved_limit: int = 0
+    embedding_query_reserved_limit: int = 0
+    rerank_query_reserved_limit: int = 0
+    reservation_ttl_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        limits = (
+            self.generation_reservation_limit,
+            self.utility_reservation_limit,
+            self.embedding_reservation_limit,
+            self.rerank_reservation_limit,
+        )
+        query_reserves = (
+            (self.generation_query_reserved_limit, self.generation_reservation_limit),
+            (self.utility_query_reserved_limit, self.utility_reservation_limit),
+            (self.embedding_query_reserved_limit, self.embedding_reservation_limit),
+            (self.rerank_query_reserved_limit, self.rerank_reservation_limit),
+        )
+        if any(limit < 0 for limit in limits):
+            raise ValueError("AI reservation limits must be zero or positive")
+        if any(reserved < 0 or reserved > total for reserved, total in query_reserves):
+            raise ValueError(
+                "Query-reserved provider slots must be zero or no greater than "
+                "the corresponding total reservation limit"
+            )
+        if self.reservation_ttl_seconds <= 0:
+            raise ValueError("AI reservation TTL must be positive")
 
 
 @dataclass(frozen=True)
@@ -137,6 +226,13 @@ class Settings:
     db: DatabaseSettings
     qdrant: QdrantSettings
     redis: RedisSettings
+    auth: AuthSettings = field(
+        default_factory=lambda: AuthSettings(
+            session_secret=secrets.token_urlsafe(32),
+            cookie_secure=False,
+        )
+    )
+    messaging: MessagingSettings = field(default_factory=MessagingSettings)
     ingestion: IngestionSettings = field(
         default_factory=lambda: IngestionSettings(
             storage_path="./data/documents",
@@ -162,10 +258,55 @@ class Settings:
 
 def get_settings() -> Settings:
     load_env()
+    environment = os.getenv("APP_ENV", "development")
+    session_secret = os.getenv("AUTH_SESSION_SECRET")
+    if environment.lower() in {"production", "prod"} and (
+        session_secret is None or len(session_secret) < 32
+    ):
+        raise ValueError(
+            "AUTH_SESSION_SECRET must be set to at least 32 characters in production"
+        )
+    cookie_secure = _get_bool(
+        "AUTH_COOKIE_SECURE", environment.lower() in {"production", "prod"}
+    )
+    if environment.lower() in {"production", "prod"} and not cookie_secure:
+        raise ValueError("AUTH_COOKIE_SECURE must be true in production")
+    allowed_origins = tuple(
+        origin.strip().rstrip("/")
+        for origin in os.getenv("AUTH_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    )
+    if not allowed_origins and environment.lower() not in {"production", "prod"}:
+        allowed_origins = _DEVELOPMENT_AUTH_ORIGINS
+    if not allowed_origins:
+        raise ValueError("AUTH_ALLOWED_ORIGINS must be configured in production")
+    if any("*" in origin for origin in allowed_origins):
+        raise ValueError(
+            "AUTH_ALLOWED_ORIGINS must contain exact origins, not wildcards"
+        )
+    for origin in allowed_origins:
+        parsed_origin = urlsplit(origin)
+        if (
+            parsed_origin.scheme not in {"http", "https"}
+            or not parsed_origin.netloc
+            or parsed_origin.path
+            or parsed_origin.query
+            or parsed_origin.fragment
+        ):
+            raise ValueError(
+                "AUTH_ALLOWED_ORIGINS entries must be exact HTTP(S) origins"
+            )
+    login_attempt_limit = int(os.getenv("AUTH_LOGIN_ATTEMPT_LIMIT", "8"))
+    login_window_seconds = int(os.getenv("AUTH_LOGIN_WINDOW_SECONDS", "900"))
+    if login_attempt_limit <= 0 or login_window_seconds <= 0:
+        raise ValueError("Authentication rate-limit settings must be positive")
+    session_ttl_seconds = int(os.getenv("AUTH_SESSION_TTL_SECONDS", "604800"))
+    if session_ttl_seconds <= 0:
+        raise ValueError("AUTH_SESSION_TTL_SECONDS must be positive")
     return Settings(
         app=AppSettings(
             app_name=os.getenv("APP_NAME", "Server Scaffold"),
-            environment=os.getenv("APP_ENV", "development"),
+            environment=environment,
             client_dist_path=os.getenv("CLIENT_DIST_PATH", "../client/dist"),
         ),
         log=LogSettings(
@@ -221,6 +362,45 @@ def get_settings() -> Settings:
         redis=RedisSettings(
             url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         ),
+        auth=AuthSettings(
+            session_secret=session_secret or secrets.token_urlsafe(32),
+            cookie_secure=cookie_secure,
+            session_ttl_seconds=session_ttl_seconds,
+            signup_enabled=_get_bool("AUTH_SIGNUP_ENABLED", False),
+            allowed_origins=allowed_origins,
+            login_attempt_limit=login_attempt_limit,
+            login_window_seconds=login_window_seconds,
+        ),
+        messaging=MessagingSettings(
+            rabbitmq_url=os.getenv("RABBITMQ_URL", _MESSAGING_DEFAULTS.rabbitmq_url),
+            exchange=os.getenv("RABBITMQ_JOB_EXCHANGE", _MESSAGING_DEFAULTS.exchange),
+            dead_letter_exchange=os.getenv(
+                "RABBITMQ_DEAD_LETTER_EXCHANGE",
+                _MESSAGING_DEFAULTS.dead_letter_exchange,
+            ),
+            query_admission_enabled=_get_bool("QUERY_ADMISSION_ENABLED", False),
+            query_global_limit=(
+                int(os.environ["QUERY_GLOBAL_LIMIT"])
+                if os.getenv("QUERY_GLOBAL_LIMIT") is not None
+                else None
+            ),
+            query_per_owner_limit=(
+                int(os.environ["QUERY_PER_OWNER_LIMIT"])
+                if os.getenv("QUERY_PER_OWNER_LIMIT") is not None
+                else None
+            ),
+            ingestion_admission_enabled=_get_bool("INGESTION_ADMISSION_ENABLED", False),
+            ingestion_global_limit=(
+                int(os.environ["INGESTION_GLOBAL_LIMIT"])
+                if os.getenv("INGESTION_GLOBAL_LIMIT") is not None
+                else None
+            ),
+            ingestion_per_owner_limit=(
+                int(os.environ["INGESTION_PER_OWNER_LIMIT"])
+                if os.getenv("INGESTION_PER_OWNER_LIMIT") is not None
+                else None
+            ),
+        ),
         ingestion=IngestionSettings(
             storage_path=os.getenv("DOCUMENT_STORAGE_PATH", "./data/documents"),
             max_upload_bytes=int(
@@ -250,5 +430,30 @@ def get_settings() -> Settings:
             utility_concurrency=int(os.getenv("LLM_UTILITY_CONCURRENCY", "4")),
             embedding_concurrency=int(os.getenv("EMBEDDING_CONCURRENCY", "4")),
             rerank_concurrency=int(os.getenv("RERANK_CONCURRENCY", "2")),
+            generation_reservation_limit=int(
+                os.getenv("LLM_GENERATION_RESERVATION_LIMIT", "0")
+            ),
+            utility_reservation_limit=int(
+                os.getenv("LLM_UTILITY_RESERVATION_LIMIT", "0")
+            ),
+            embedding_reservation_limit=int(
+                os.getenv("EMBEDDING_RESERVATION_LIMIT", "0")
+            ),
+            rerank_reservation_limit=int(os.getenv("RERANK_RESERVATION_LIMIT", "0")),
+            generation_query_reserved_limit=int(
+                os.getenv("LLM_GENERATION_QUERY_RESERVED_LIMIT", "0")
+            ),
+            utility_query_reserved_limit=int(
+                os.getenv("LLM_UTILITY_QUERY_RESERVED_LIMIT", "0")
+            ),
+            embedding_query_reserved_limit=int(
+                os.getenv("EMBEDDING_QUERY_RESERVED_LIMIT", "0")
+            ),
+            rerank_query_reserved_limit=int(
+                os.getenv("RERANK_QUERY_RESERVED_LIMIT", "0")
+            ),
+            reservation_ttl_seconds=float(
+                os.getenv("AI_RESERVATION_TTL_SECONDS", "30")
+            ),
         ),
     )

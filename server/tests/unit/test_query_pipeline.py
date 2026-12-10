@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import ClassVar, Protocol, cast
+from typing import Any, ClassVar, Protocol, cast
 
 import httpx
 import pytest
@@ -59,16 +60,16 @@ class _FakeSession:
         self.fail_commit_at: int | None = None
         self.commit_attempts = 0
         self.rollback_calls = 0
+        self.renew_rowcount = 1
+        self.renew_calls = 0
         self._needs_rollback = False
         self.expire_identity_after_rollback = False
         self.operations: list[str] = []
 
     async def scalar(self, statement):
-        text = str(statement)
-        if "FROM messages" in text and "messages.id" in text:
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is Message:
             return self.assistant_message
-        if "FROM answers" in text:
-            return None
         return None
 
     async def get(self, model, object_id) -> object | None:
@@ -81,7 +82,21 @@ class _FakeSession:
         return None
 
     async def execute(self, statement):
+        if self._is_lease_renewal(statement):
+            self.renew_calls += 1
+            return _FakeExecuteResult([], rowcount=self.renew_rowcount)
         return _FakeExecuteResult(self.execute_values)
+
+    @staticmethod
+    def _is_lease_renewal(statement) -> bool:
+        if not getattr(statement, "is_update", False):
+            return False
+        if getattr(getattr(statement, "table", None), "name", None) != "job_records":
+            return False
+        value_keys = {
+            getattr(key, "key", key) for key in getattr(statement, "_values", {})
+        }
+        return "lease_until" in value_keys
 
     async def commit(self) -> None:
         if self._needs_rollback:
@@ -154,9 +169,36 @@ class _TokenSessionFactory:
 class _FakeRedis:
     def __init__(self) -> None:
         self.published: list[tuple[str, str]] = []
+        self.cancelled_messages: set[str] = set()
+
+    async def exists(self, key: str) -> int:
+        return int(key in self.cancelled_messages)
 
     async def publish(self, channel: str, message: str) -> None:
         self.published.append((channel, message))
+
+
+class _CancellingRedis(_FakeRedis):
+    """Report cancellation once a bounded number of events has been published."""
+
+    def __init__(self, *, cancel_after: int) -> None:
+        super().__init__()
+        self._cancel_after = cancel_after
+
+    async def exists(self, key: str) -> int:
+        return int(len(self.published) >= self._cancel_after)
+
+
+class _DelayedCancelRedis(_FakeRedis):
+    """Report cancellation on the check after the first one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._checks = 0
+
+    async def exists(self, key: str) -> int:
+        self._checks += 1
+        return int(self._checks > 1)
 
 
 class _FragileAssistantMessage:
@@ -237,7 +279,7 @@ class _FragileAssistantMessage:
 
 
 def _make_thread_messages() -> tuple[Thread, Message, Message]:
-    thread = Thread(title="What is BERT", summary="")
+    thread = Thread(owner_id="demo-owner", title="What is BERT", summary="")
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -399,14 +441,14 @@ async def test_parallel_routes_isolate_database_sessions(route: str) -> None:
     pipeline = RecordingPipeline(session_factory)
     main_session = object()
     message = cast(Message, type("MessageStub", (), {"id": uuid.uuid4()})())
-    route_method = getattr(pipeline, f"_run_{route}_route")
-
-    await route_method(
+    await pipeline._run_multi_query_route(
         main_session,
         message,
         "Compare BERT and transformers",
         None,
         ["BERT", "transformers"],
+        route=cast(Any, route),
+        owner_id="test-owner",
     )
 
     retriever = cast(RecordingRetriever, pipeline._retriever)
@@ -435,9 +477,50 @@ async def test_retrieval_rejects_qdrant_points_not_current_in_postgres() -> None
         SimpleNamespace(payload={"evidence_id": str(stale_id)}),
     ]
 
-    filtered = await pipeline._retriever.filter_retrievable_points(session, points)
+    filtered = await pipeline._retriever.filter_retrievable_points(
+        session, points, owner_id="demo-owner"
+    )
 
     assert filtered == [points[0]]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_scopes_qdrant_and_postgres_candidates_to_owner() -> None:
+    from app.application.query_pipeline.retrieval import EvidenceRetriever
+
+    owner_id = "owner-123"
+    owned_evidence, foreign_evidence = _make_rerank_evidence(2)
+
+    class Embedding:
+        async def embed_texts_async(self, _texts):
+            return [[0.1, 0.2]]
+
+    class Qdrant:
+        query_owner = None
+
+        async def hybrid_search(self, *, owner_id, **_kwargs):
+            self.query_owner = owner_id
+            return [
+                SimpleNamespace(payload={"evidence_id": str(owned_evidence.id)}),
+                SimpleNamespace(payload={"evidence_id": str(foreign_evidence.id)}),
+            ]
+
+    qdrant = Qdrant()
+    session = _RerankSession(
+        [owned_evidence, foreign_evidence],
+        evidence_owners={
+            owned_evidence.id: owner_id,
+            foreign_evidence.id: "other-owner",
+        },
+    )
+    retriever = EvidenceRetriever(embedding_client=Embedding(), qdrant_store=qdrant)
+
+    outcome = await retriever.retrieve(
+        session, "query", owner_id=owner_id, rerank=False
+    )
+
+    assert qdrant.query_owner == owner_id
+    assert outcome["evidence_ids"] == [owned_evidence.id]
 
 
 @pytest.mark.asyncio
@@ -488,10 +571,37 @@ async def test_query_pipeline_run_marks_running_then_completed_and_publishes_eve
 
 
 @pytest.mark.asyncio
+async def test_completed_message_replay_does_not_run_query_again() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    assistant_message.status = "completed"
+    assistant_message.completed_at = datetime.now(UTC)
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+    )
+
+    await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "completed"
+    assert session.committed_statuses == []
+    assert redis.published == []
+
+
+@pytest.mark.asyncio
 async def test_query_pipeline_answers_conversation_route_from_thread_memory() -> None:
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
-    thread = Thread(title="What is BERT", summary="Earlier the user asked about BERT.")
+    thread = Thread(
+        owner_id="demo-owner",
+        title="What is BERT",
+        summary="Earlier the user asked about BERT.",
+    )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
     thread.updated_at = thread.created_at
@@ -598,8 +708,9 @@ async def test_query_pipeline_rolls_back_before_marking_failed() -> None:
 
 
 class _FakeExecuteResult:
-    def __init__(self, values):
+    def __init__(self, values, rowcount: int = 1):
         self._values = values
+        self.rowcount = rowcount
 
     def scalars(self):
         return self
@@ -618,7 +729,9 @@ async def test_query_pipeline_routes_on_raw_query_despite_rewrite() -> None:
     )
 
     thread = Thread(
-        title="BERT", summary="User has been asking about BERT pre-training."
+        owner_id="demo-owner",
+        title="BERT",
+        summary="User has been asking about BERT pre-training.",
     )
     thread.id = uuid.uuid4()
     thread.created_at = datetime.now(UTC)
@@ -692,12 +805,19 @@ class _FakeQdrantStore:
         self.calls: list[dict[str, object]] = []
 
     async def hybrid_search(
-        self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+        self,
+        *,
+        query_text,
+        owner_id,
+        dense_vector,
+        dense_limit,
+        sparse_limit,
+        fused_limit,
     ):
         self.calls.append(
             {"query_text": query_text, "dense_vector": list(dense_vector)}
         )
-        return {"fused": list(self.points)}
+        return list(self.points)
 
 
 class _FakeRerankClient:
@@ -718,23 +838,70 @@ class _FakeRerankClient:
         ]
 
 
+def _extract_owner_and_ids(statement) -> tuple[str | None, set[uuid.UUID]]:
+    params = statement.compile().params
+    owner_id = next(
+        (str(value) for key, value in params.items() if key.startswith("owner_id")),
+        None,
+    )
+    ids: set[uuid.UUID] = set()
+    for value in params.values():
+        if isinstance(value, uuid.UUID):
+            ids.add(value)
+        elif isinstance(value, (list, tuple, set)):
+            ids.update(item for item in value if isinstance(item, uuid.UUID))
+    return owner_id, ids
+
+
 class _RerankSession:
-    def __init__(self, evidence, *, allowed_ids=None) -> None:
+    def __init__(
+        self,
+        evidence,
+        *,
+        allowed_ids=None,
+        evidence_owners: dict[uuid.UUID, str] | None = None,
+    ) -> None:
         self.rows = list(evidence)
         self.by_id = {row.id: row for row in evidence}
         self.allowed_ids = set(self.by_id) if allowed_ids is None else set(allowed_ids)
+        self.evidence_owners = evidence_owners
         self.added: list[object] = []
         self.get_calls: list[uuid.UUID] = []
 
+    def _matches_owner(self, evidence_id: uuid.UUID, owner_id: str | None) -> bool:
+        if self.evidence_owners is None:
+            return True
+        if owner_id is None:
+            return False
+        return self.evidence_owners.get(evidence_id) == owner_id
+
     async def scalars(self, statement):
-        if "FROM evidence" in str(statement):
-            return list(self.rows)
+        entity = statement.column_descriptions[0].get("entity")
+        if entity is Evidence:
+            owner_id, requested_ids = _extract_owner_and_ids(statement)
+            return [
+                row
+                for row in self.rows
+                if (not requested_ids or row.id in requested_ids)
+                and self._matches_owner(row.id, owner_id)
+            ]
         return []
 
     async def execute(self, statement):
-        text = str(statement)
-        if "FROM evidence" in text and "JOIN sources" in text:
-            return _FakeExecuteResult([eid for eid in self.allowed_ids])
+        owner_id, requested_ids = _extract_owner_and_ids(statement)
+        selected = getattr(statement, "selected_columns", ())
+        is_evidence_id_query = statement.column_descriptions[0].get(
+            "entity"
+        ) is Evidence or (len(selected) == 1 and next(iter(selected)).name == "id")
+        if is_evidence_id_query:
+            return _FakeExecuteResult(
+                [
+                    eid
+                    for eid in self.allowed_ids
+                    if (not requested_ids or eid in requested_ids)
+                    and self._matches_owner(eid, owner_id)
+                ]
+            )
         return _FakeExecuteResult([])
 
     async def get(self, model, object_id):
@@ -792,8 +959,9 @@ async def _boost_second_evidence(monkeypatch, evidence) -> None:
 
     boosted_id = evidence[2].id
 
-    async def fake_load(session, *, query_embedding, evidence_ids):
+    async def fake_load(session, *, query_embedding, evidence_ids, owner_id):
         assert query_embedding == [1.0, 0.0]
+        assert owner_id == "test-owner"
         return {boosted_id: ErmAdjustment(multiplier=1.5, state="boost")}
 
     monkeypatch.setattr(retrieval_module, "load_erm_adjustments", fake_load)
@@ -825,7 +993,9 @@ async def test_simple_route_rerank_metadata_and_staged_candidates(monkeypatch) -
     )
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
-    payload = await pipeline._run_simple_route(session, message, "query text")
+    payload = await pipeline._run_simple_route(
+        session, message, "query text", owner_id="test-owner"
+    )
 
     assert payload is not None
     evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
@@ -836,7 +1006,8 @@ async def test_simple_route_rerank_metadata_and_staged_candidates(monkeypatch) -
     ]
     assert evidence_payloads[0]["erm_multiplier"] == 1.5
     assert evidence_payloads[0]["erm_state"] == "boost"
-    assert "erm_state" not in evidence_payloads[1]
+    assert evidence_payloads[1]["erm_state"] is None
+    assert evidence_payloads[1]["erm_multiplier"] is None
 
     assert rerank.calls == [
         {
@@ -901,14 +1072,19 @@ async def test_simple_route_rerank_fallback_keeps_original_order_without_metadat
     )
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
-    payload = await pipeline._run_simple_route(session, message, "query text")
+    payload = await pipeline._run_simple_route(
+        session, message, "query text", owner_id="test-owner"
+    )
 
     assert payload is not None
     evidence_payloads = cast(list[dict[str, object]], payload["evidence"])
     assert [str(item["id"]) for item in evidence_payloads] == [
         str(row.id) for row in evidence
     ]
-    assert all("erm_state" not in item for item in evidence_payloads)
+    assert all(
+        item["erm_state"] is None and item["erm_multiplier"] is None
+        for item in evidence_payloads
+    )
     assert _staged_candidates(session, "reranked") == []
     assert _staged_candidates(session, "selected") == []
     assert any(
@@ -942,7 +1118,11 @@ async def test_retrieve_evidence_returns_explicit_metadata_after_erm(
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.retrieve(
-        session, "retrieval query", rerank_query="rerank query", top_n=2
+        session,
+        "retrieval query",
+        owner_id="test-owner",
+        rerank_query="rerank query",
+        top_n=2,
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -989,10 +1169,14 @@ async def test_retrieve_evidence_rerank_error_paths(error, expect_raise) -> None
 
     if expect_raise:
         with pytest.raises(httpx.HTTPStatusError):
-            await pipeline._retriever.retrieve(session, "query", top_n=2)
+            await pipeline._retriever.retrieve(
+                session, "query", owner_id="test-owner", top_n=2
+            )
         return
 
-    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    outcome = await pipeline._retriever.retrieve(
+        session, "query", owner_id="test-owner", top_n=2
+    )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
     metadata = outcome["metadata"]
@@ -1027,7 +1211,11 @@ async def test_rerank_evidence_ids_returns_explicit_metadata(monkeypatch) -> Non
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.rerank_evidence_ids(
-        session, "query text", [row.id for row in evidence], top_n=2
+        session,
+        "query text",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -1059,7 +1247,11 @@ async def test_rerank_evidence_ids_fallback_keeps_candidates_without_metadata() 
     session = _RerankSession(evidence)
 
     outcome = await pipeline._retriever.rerank_evidence_ids(
-        session, "query text", [row.id for row in evidence], top_n=2
+        session,
+        "query text",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     ids = outcome["evidence_ids"]
     candidates = outcome["candidates"]
@@ -1086,13 +1278,19 @@ async def test_retrieval_paths_without_rerank_client() -> None:
     )
     session = _RerankSession(evidence)
 
-    outcome = await pipeline._retriever.retrieve(session, "query", top_n=2)
+    outcome = await pipeline._retriever.retrieve(
+        session, "query", owner_id="test-owner", top_n=2
+    )
     assert outcome["evidence_ids"] == [evidence[0].id, evidence[1].id]
     assert len(outcome["candidates"]) == 2
     assert outcome["metadata"] == {}
 
     reranked = await pipeline._retriever.rerank_evidence_ids(
-        session, "query", [row.id for row in evidence], top_n=2
+        session,
+        "query",
+        [row.id for row in evidence],
+        top_n=2,
+        owner_id="test-owner",
     )
     assert reranked["evidence_ids"] == [evidence[0].id, evidence[1].id]
     assert reranked["candidates"] == []
@@ -1123,7 +1321,7 @@ async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None
     message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
 
     first_payload = await pipeline._run_simple_route(
-        first_session, message, "query text"
+        first_session, message, "query text", owner_id="test-owner"
     )
     assert first_payload is not None
     first_evidence = cast(list[dict[str, object]], first_payload["evidence"])
@@ -1132,13 +1330,15 @@ async def test_simple_route_never_reuses_stale_erm_metadata(monkeypatch) -> None
     pipeline._retriever._rerank_client = None
     second_session = _RerankSession(evidence)
     second_payload = await pipeline._run_simple_route(
-        second_session, message, "query text"
+        second_session, message, "query text", owner_id="test-owner"
     )
 
-    assert not hasattr(pipeline, "_last_erm_metadata")
     assert second_payload is not None
     second_evidence = cast(list[dict[str, object]], second_payload["evidence"])
-    assert all("erm_state" not in item for item in second_evidence)
+    assert all(
+        item["erm_state"] is None and item["erm_multiplier"] is None
+        for item in second_evidence
+    )
     assert _staged_candidates(second_session, "reranked") == []
 
 
@@ -1151,7 +1351,14 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
             self.limits: tuple[int, int, int] | None = None
 
         async def hybrid_search(
-            self, *, query_text, dense_vector, dense_limit, sparse_limit, fused_limit
+            self,
+            *,
+            query_text,
+            owner_id,
+            dense_vector,
+            dense_limit,
+            sparse_limit,
+            fused_limit,
         ):
             self.limits = (dense_limit, sparse_limit, fused_limit)
             return []
@@ -1162,7 +1369,7 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
         qdrant_store=store,
     )
 
-    results, vector = await retriever.search("query")
+    results, vector = await retriever.search("query", owner_id="test-owner")
 
     assert results == []
     assert vector == [1.0, 0.0]
@@ -1173,7 +1380,9 @@ async def test_retriever_search_uses_fixed_hybrid_search_limits() -> None:
 async def test_retriever_without_clients_returns_empty_outcome() -> None:
     from app.application.query_pipeline.retrieval import EvidenceRetriever
 
-    outcome = await EvidenceRetriever().retrieve(object(), "query")
+    outcome = await EvidenceRetriever().retrieve(
+        object(), "query", owner_id="test-owner"
+    )
 
     assert outcome == {"evidence_ids": [], "candidates": [], "metadata": {}}
 
@@ -1202,6 +1411,7 @@ async def test_retriever_rerank_fused_returns_ranked_results_without_staging(
         query_text="query text",
         query_embedding=[1.0, 0.0],
         fused_points=_make_rerank_points(evidence),
+        owner_id="test-owner",
     )
 
     assert [str(item) for item in outcome["evidence_ids"]] == [
@@ -1233,6 +1443,22 @@ class _FailingStreamLLM:
         self.stream_calls.append(messages)
         yield self.chunk
         raise self.error
+
+
+class _SlowStreamingLLM:
+    """Streams chunks slowly enough for the lease heartbeat to run."""
+
+    def __init__(self, chunks: list[str], delay: float = 0.03) -> None:
+        self.chunks = chunks
+        self.delay = delay
+
+    async def generate(self, messages, model=None) -> str:
+        return "standalone query"
+
+    async def generate_stream(self, messages):
+        for chunk in self.chunks:
+            await asyncio.sleep(self.delay)
+            yield chunk
 
 
 @pytest.mark.asyncio
@@ -1277,13 +1503,529 @@ async def test_stream_failure_marks_failed_and_publishes_error_done() -> None:
     assert done_data["content_parts"] == []
     assert done_data["message_id"] == str(assistant_message.id)
 
-    # The partial chunk was streamed to the client but must not be the final answer.
     assert any(
         event["event"] == "content_parts" and "Partial" in str(event["data"])
         for event in (
             _read_event(redis, index) for index in range(len(redis.published))
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_non_final_durable_attempt_keeps_message_running_and_resets_content() -> (
+    None
+):
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(httpx.ReadError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "failed"
+    assert "failed" not in session.committed_statuses
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    assert not [event for event in events if event["event"] == "done"]
+    content_events = [
+        cast(dict[str, object], event["data"])["parts"]
+        for event in events
+        if event["event"] == "content_parts"
+    ]
+    assert content_events[-2:] == [
+        [{"type": "reasoning", "text": "Previous attempt failed. Retrying (2 of 3)."}],
+        [],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_final_durable_attempt_marks_failed_and_publishes_error_done() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=3,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(httpx.ReadError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+    assert done_data["error_message"] == CLIENT_ERROR_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_superseded_attempt_cannot_publish_terminal_failure() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM('[{"text":"Partial', httpx.ReadError("dropped"))
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=3,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "failed"
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    assert not [event for event in events if event["event"] == "done"]
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_error_is_terminal_on_a_non_final_attempt() -> None:
+    from app.application.query_pipeline.errors import NonRetryablePipelineError
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    llm = _FailingStreamLLM(
+        '[{"text":"Partial', NonRetryablePipelineError("bad model output")
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "failed"
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["reply_to", "user_message"])
+async def test_early_validation_failure_marks_message_failed_and_publishes_error_done(
+    missing: str,
+) -> None:
+    """Validation before the answering phase must still reach a terminal state."""
+    from app.application.query_pipeline.errors import NonRetryablePipelineError
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    if missing == "reply_to":
+        assistant_message.reply_to_message_id = None
+    else:
+        assistant_message.reply_to_message_id = uuid.uuid4()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+    )
+
+    with pytest.raises(NonRetryablePipelineError):
+        await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "failed"
+    assert assistant_message.error_message == CLIENT_ERROR_MESSAGE
+    events = [_read_event(redis, index) for index in range(len(redis.published))]
+    done_events = [event for event in events if event["event"] == "done"]
+    assert len(done_events) == 1
+    done_data = cast(dict[str, object], done_events[0]["data"])
+    assert done_data["error"] is True
+    assert done_data["message_id"] == str(assistant_message.id)
+
+
+@pytest.mark.asyncio
+async def test_long_running_attempt_renews_its_lease(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status == "completed"
+    assert session.renew_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_lease_less_run_ignores_a_previous_attempts_lease_loss() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    pipeline._lease_lost.set()
+
+    await pipeline.run(assistant_message.id)
+
+    assert assistant_message.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_lease_renewal_uses_the_leases_own_duration(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    renewals: list[int] = []
+
+    async def fake_renew(_session, *, lease, lease_seconds):
+        renewals.append(lease_seconds)
+        return True
+
+    monkeypatch.setattr(query_pipeline_module, "renew_job_lease", fake_renew)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=45,
+    )
+
+    await pipeline.run(assistant_message.id, lease=lease)
+
+    assert renewals
+    assert set(renewals) == {45}
+
+
+@pytest.mark.asyncio
+async def test_lease_heartbeat_starts_before_conversation_context_rewrite(
+    monkeypatch,
+) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.conversation_context import ConversationContext
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    renewal_count = 0
+
+    async def fake_renew(_session, *, lease, lease_seconds):
+        nonlocal renewal_count
+        renewal_count += 1
+        return True
+
+    monkeypatch.setattr(query_pipeline_module, "renew_job_lease", fake_renew)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    rewrite_started = asyncio.Event()
+    rewrite_release = asyncio.Event()
+
+    async def blocked_context(
+        session: Any, thread: Thread, user_message: Message
+    ) -> ConversationContext:
+        rewrite_started.set()
+        await rewrite_release.wait()
+        return {
+            "effective_query_text": user_message.content_text,
+            "context_prefix": None,
+            "conversation_history": None,
+        }
+
+    pipeline._conversation.build_context = blocked_context
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.03),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    run_task = asyncio.create_task(pipeline.run(assistant_message.id, lease=lease))
+    try:
+        await rewrite_started.wait()
+        await asyncio.sleep(0.03)
+        assert renewal_count >= 2  # initial ownership check plus background heartbeat
+    finally:
+        rewrite_release.set()
+    await run_task
+
+
+@pytest.mark.asyncio
+async def test_superseded_attempt_stops_before_writing(monkeypatch) -> None:
+    from app.application.query_pipeline import query_pipeline as query_pipeline_module
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    monkeypatch.setattr(query_pipeline_module, "HEARTBEAT_MIN_INTERVAL_S", 0.01)
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    llm = _SlowStreamingLLM(['[{"text":"Hello "},', '{"text":"world."}]'], delay=0.04)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=llm,
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=0.12),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "completed"
+    assert "commit:completed" not in session.operations
+    assert not any(isinstance(obj, Answer) for obj in session.added_objects)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_cannot_commit_a_completed_answer() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert assistant_message.status != "completed"
+    assert "commit:completed" not in session.operations
+
+
+@pytest.mark.asyncio
+async def test_cancelled_attempt_does_not_commit_running_state() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    session.renew_rowcount = 0
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=_FakeRedis(),
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert "commit:running" not in session.operations
+
+
+@pytest.mark.asyncio
+async def test_cancelled_message_stops_publishing_after_marker_appears() -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _CancellingRedis(cancel_after=1)
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    events = [json.loads(message)["event"] for _, message in redis.published]
+    assert events == ["route_selected"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_publish_throttle_prevents_the_event() -> None:
+    from time import perf_counter
+
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
+
+    thread, user_message, assistant_message = _make_thread_messages()
+    session = _FakeSession(
+        thread, user_message, cast(_AssistantMessageLike, assistant_message)
+    )
+    redis = _DelayedCancelRedis()
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(session),
+        redis=redis,
+        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
+        arag_router=_FakeConversationRouter(),
+    )
+    pipeline._last_publish_at = perf_counter()
+    lease = JobLease(
+        job_id=uuid.uuid4(),
+        token=uuid.uuid4(),
+        attempt=1,
+        lease_until=datetime.now(UTC) + timedelta(seconds=60),
+        max_attempts=3,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleJobAttemptError):
+        await pipeline.run(assistant_message.id, lease=lease)
+
+    assert redis.published == []
 
 
 @pytest.mark.asyncio
@@ -1361,13 +2103,13 @@ class _MissingEvidenceSession(_FakeSession):
         return await super().get(model, object_id)
 
     async def scalars(self, statement):
-        if "FROM evidence" in str(statement):
-            return SimpleNamespace(all=lambda: list(self.evidence_by_id.values()))
+        if statement.column_descriptions[0].get("entity") is Evidence:
+            return list(self.evidence_by_id.values())
         raise AssertionError(f"unexpected scalars query: {statement}")
 
     async def execute(self, statement):
-        text = str(statement)
-        if "FROM evidence" in text and "JOIN sources" in text:
+        selected = getattr(statement, "selected_columns", ())
+        if len(selected) == 1 and next(iter(selected)).name == "id":
             return _FakeExecuteResult(list(self.eligible_ids))
         return await super().execute(statement)
 
@@ -1378,12 +2120,12 @@ async def test_stale_evidence_hit_is_skipped_without_failing_the_answer(
 ) -> None:
     """Feasible missing-evidence behavior: an eligible Qdrant point whose row
     disappeared is degraded, not cited, and does not abort a valid answer."""
-    from app.application.query_pipeline import answer_generation as answer_module
+    from app.application.query_pipeline import retrieval as retrieval_module
     from app.application.query_pipeline.query_pipeline import QueryPipeline
 
     degradations: list[dict[str, object]] = []
     monkeypatch.setattr(
-        answer_module,
+        retrieval_module,
         "record_degradation",
         lambda name, **fields: degradations.append({"name": name, **fields}),
     )
@@ -1434,3 +2176,142 @@ async def test_stale_evidence_hit_is_skipped_without_failing_the_answer(
     assert degradations == [
         {"name": "missing_evidence", "evidence_id": str(missing_id)}
     ]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_and_rerank_exclude_foreign_owned_evidence() -> None:
+    from app.application.query_pipeline.retrieval import (
+        EvidenceRetriever,
+        load_evidence,
+    )
+
+    evidence = _make_rerank_evidence(2)
+    owned_row, foreign_row = evidence[0], evidence[1]
+    session = _RerankSession(
+        [owned_row, foreign_row],
+        evidence_owners={owned_row.id: "owner-a", foreign_row.id: "owner-b"},
+    )
+    retriever = EvidenceRetriever()
+
+    loaded = await load_evidence(
+        session, [owned_row.id, foreign_row.id], owner_id="owner-a"
+    )
+    assert list(loaded.keys()) == [owned_row.id]
+
+    no_rerank_outcome = await retriever.rerank_evidence_ids(
+        session,
+        "q",
+        [owned_row.id, foreign_row.id],
+        top_n=5,
+        owner_id="owner-a",
+    )
+    assert no_rerank_outcome["evidence_ids"] == [owned_row.id]
+
+    rerank = _FakeRerankClient([{"index": 0, "score": 0.9}])
+    retriever_with_rerank = EvidenceRetriever(rerank_client=rerank)
+    rerank_outcome = await retriever_with_rerank.rerank_evidence_ids(
+        session,
+        "q",
+        [owned_row.id, foreign_row.id],
+        top_n=5,
+        owner_id="owner-a",
+    )
+    assert rerank_outcome["evidence_ids"] == [owned_row.id]
+    assert rerank.calls[0]["documents"] == [owned_row.content]
+
+    fused_outcome = await retriever_with_rerank.rerank_fused(
+        session,
+        query_text="q",
+        query_embedding=[],
+        fused_points=_make_rerank_points([owned_row, foreign_row]),
+        owner_id="owner-a",
+    )
+    assert fused_outcome["evidence_ids"] == [owned_row.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "expected_metric_key"),
+    [
+        ("comparison", "comparison_entities"),
+        ("aggregation", "aggregation_reformulations"),
+    ],
+)
+async def test_multi_query_route_deduplicates_reranks_and_delegates(
+    route: str, expected_metric_key: str
+) -> None:
+    from app.application.query_pipeline.query_pipeline import QueryPipeline
+    from app.application.query_pipeline.retrieval import (
+        EvidenceRetriever,
+        RerankOutcome,
+        RetrievalOutcome,
+    )
+
+    ev1, ev2, ev3 = _make_rerank_evidence(3)
+
+    class _FanOutRetriever(EvidenceRetriever):
+        def __init__(self) -> None:
+            super().__init__(rerank_client=object())
+            self.rerank_calls: list[dict[str, object]] = []
+
+        async def retrieve(self, session, query_text, **kwargs) -> RetrievalOutcome:
+            if query_text == "sq1":
+                ids = [ev1.id, ev2.id]
+            else:
+                ids = [ev2.id, ev3.id]
+            return {"evidence_ids": ids, "candidates": [], "metadata": {}}
+
+        async def rerank_evidence_ids(
+            self, session, query_text, evidence_ids, top_n, *, owner_id
+        ) -> RerankOutcome:
+            self.rerank_calls.append(
+                {
+                    "query_text": query_text,
+                    "evidence_ids": list(evidence_ids),
+                    "top_n": top_n,
+                    "owner_id": owner_id,
+                }
+            )
+            return {
+                "evidence_ids": [ev3.id, ev1.id],
+                "candidates": [],
+                "metadata": {},
+            }
+
+    session = _RerankSession([ev1, ev2, ev3])
+    llm = _FakeStreamingLLM('[{"text":"Synthesized.","evidence_ids":[]}]')
+    pipeline = QueryPipeline(
+        session_factory=_FakeSessionFactory(cast(Any, session)),
+        redis=_FakeRedis(),
+        llm_client=llm,
+    )
+    retriever = _FanOutRetriever()
+    pipeline._retriever = retriever
+    wide_event: dict[str, object] = {}
+    trace: list[dict[str, object]] = []
+    message = cast(Message, SimpleNamespace(id=uuid.uuid4()))
+
+    payload = await pipeline._run_multi_query_route(
+        session,
+        message,
+        "main question",
+        None,
+        ["sq1", "sq2"],
+        route=cast(Any, route),
+        owner_id="owner-z",
+        wide_event=wide_event,
+        reasoning_trace=trace,
+    )
+
+    assert payload is not None
+    assert payload["full_text"] == "Synthesized."
+    assert retriever.rerank_calls == [
+        {
+            "query_text": "main question",
+            "evidence_ids": [ev1.id, ev2.id, ev3.id],
+            "top_n": 10,
+            "owner_id": "owner-z",
+        }
+    ]
+    assert wide_event[expected_metric_key] == 2
+    assert wide_event["retrieved_evidence_count"] == 2

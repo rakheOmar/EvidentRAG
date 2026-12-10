@@ -8,6 +8,7 @@ function toMessageStatus(
 	switch (status) {
 		case "running":
 			return { type: "running" };
+		case "cancelled":
 		case "complete":
 			return { reason: "stop", type: "complete" };
 		case "error":
