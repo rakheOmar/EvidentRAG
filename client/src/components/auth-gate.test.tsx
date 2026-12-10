@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AuthGate } from "@/components/auth-gate";
+import { AuthGate, useAuthAccount } from "@/components/auth-gate";
 import { fetchCurrentUser, login, logout, register } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 
@@ -26,7 +26,12 @@ function renderGate(children = <p>Private workspace</p>) {
 	});
 	const result = render(
 		<QueryClientProvider client={client}>
-			<AuthGate>{children}</AuthGate>
+			<AuthGate>
+				<>
+					{children}
+					<AuthActions />
+				</>
+			</AuthGate>
 		</QueryClientProvider>,
 	);
 	return { ...result, client };
@@ -40,6 +45,18 @@ function DraftWorkspace() {
 			<input value={draft} onChange={(event) => setDraft(event.target.value)} />
 		</label>
 	);
+}
+
+function AuthActions() {
+	const account = useAuthAccount();
+	return account ? (
+		<>
+			<span>{account.username}</span>
+			<button disabled={account.busy} onClick={account.signOut} type="button">
+				Sign out
+			</button>
+		</>
+	) : null;
 }
 
 describe("AuthGate", () => {

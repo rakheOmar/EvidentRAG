@@ -1,7 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+	createContext,
 	type FormEvent,
 	type ReactNode,
+	useContext,
 	useEffect,
 	useRef,
 	useState,
@@ -239,50 +241,53 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	}
 
 	return (
-		<div className="flex h-full flex-col" key={user.username}>
-			{(restoring || focusValidationFailed) && (
-				<div role="status">
-					<p>
-						{focusValidationFailed
-							? "Could not verify session."
-							: "Restoring session…"}
-					</p>
-					{focusValidationFailed && (
-						<>
-							{error && <p role="alert">{error}</p>}
-							<button
-								onClick={() =>
-									document.dispatchEvent(new Event("visibilitychange"))
-								}
-								type="button"
-							>
-								Retry
-							</button>
-						</>
-					)}
+		<AuthAccountContext.Provider
+			value={{ username: user.username, signOut, busy }}
+		>
+			<div className="flex h-full flex-col" key={user.username}>
+				{(restoring || focusValidationFailed) && (
+					<div role="status">
+						<p>
+							{focusValidationFailed
+								? "Could not verify session."
+								: "Restoring session…"}
+						</p>
+						{focusValidationFailed && (
+							<>
+								{error && <p role="alert">{error}</p>}
+								<button
+									onClick={() =>
+										document.dispatchEvent(new Event("visibilitychange"))
+									}
+									type="button"
+								>
+									Retry
+								</button>
+							</>
+						)}
+					</div>
+				)}
+				<div
+					aria-hidden={restoring || focusValidationFailed}
+					className="flex h-full min-h-0 flex-col"
+					style={
+						restoring || focusValidationFailed ? { display: "none" } : undefined
+					}
+				>
+					{error && <p role="alert">{error}</p>}
+					<div className="min-h-0 flex-1">{children}</div>
 				</div>
-			)}
-			<div
-				aria-hidden={restoring || focusValidationFailed}
-				className="flex h-full min-h-0 flex-col"
-				style={
-					restoring || focusValidationFailed ? { display: "none" } : undefined
-				}
-			>
-				<div className="flex items-center justify-end gap-3 border-b p-2">
-					<span>{user.username}</span>
-					<button
-						className="rounded border px-3 py-1"
-						disabled={busy}
-						onClick={signOut}
-						type="button"
-					>
-						Sign out
-					</button>
-				</div>
-				{error && <p role="alert">{error}</p>}
-				<div className="min-h-0 flex-1">{children}</div>
 			</div>
-		</div>
+		</AuthAccountContext.Provider>
 	);
+}
+
+export const AuthAccountContext = createContext<{
+	username: string;
+	signOut: () => void;
+	busy: boolean;
+} | null>(null);
+
+export function useAuthAccount() {
+	return useContext(AuthAccountContext);
 }
