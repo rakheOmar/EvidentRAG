@@ -61,6 +61,8 @@ vi.mock("@/lib/api", () => ({
 
 class FakeEventSource {
 	static instances: FakeEventSource[] = [];
+	static readonly CLOSED = 2;
+	readyState = 1;
 
 	readonly close = vi.fn();
 	readonly listeners = new Map<
@@ -460,6 +462,11 @@ describe("useEvidentRuntime", () => {
 		);
 
 		act(() => {
+			eventSource.emit("hop_progress", {
+				hop: 1,
+				intermediate_answer: "First result",
+				sub_query: "First question",
+			});
 			eventSource.emit("route_selected", {
 				route: "simple",
 				sub_queries: [],
@@ -470,6 +477,15 @@ describe("useEvidentRuntime", () => {
 			eventSource.emit("content_parts", {
 				parts: [{ text: "Routing Query...", type: "reasoning" }],
 			});
+		});
+		await waitFor(() => {
+			expect(result.current.messages[1]?.hopProgress).toEqual([
+				{
+					hop: 1,
+					intermediate_answer: "First result",
+					sub_query: "First question",
+				},
+			]);
 		});
 
 		act(() => {
@@ -756,6 +772,278 @@ describe("useEvidentRuntime", () => {
 			});
 		});
 		expect(eventSource.close).not.toHaveBeenCalled();
+	});
+
+	it("keeps a persisted running job and partial answer after resumed stream closure", async () => {
+		const turn = makeTurnResponse();
+		const threadId = "thread-resumed";
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary({ id: threadId }),
+			messages: [
+				{ ...turn.user_message, thread_id: threadId },
+				{
+					...turn.assistant_message,
+					id: "assistant-resumed",
+					status: "running",
+					thread_id: threadId,
+				},
+			],
+		} satisfies ThreadDetail);
+		routeThreadId = threadId;
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Persisted partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+
+		await waitFor(() => {
+			expect(result.current.isRunning).toBe(true);
+			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: "Persisted partial answer", type: "text" }],
+				status: "running",
+			});
+		});
+		expect(fetchThreadMock).toHaveBeenCalledTimes(2);
+		expect(FakeEventSource.instances).toHaveLength(1);
+	});
+
+	it("hydrates a completed answer after a resumed stream permanently closes", async () => {
+		const turn = makeTurnResponse();
+		const threadId = "thread-resumed";
+		const runningThread = {
+			...makeThreadSummary({ id: threadId }),
+			messages: [
+				{ ...turn.user_message, thread_id: threadId },
+				{
+					...turn.assistant_message,
+					id: "assistant-resumed",
+					status: "running",
+					thread_id: threadId,
+				},
+			],
+		} satisfies ThreadDetail;
+		const finalText = "Persisted completed answer";
+		const completedThread = {
+			...makeThreadSummary({ id: threadId }),
+			messages: [
+				{ ...turn.user_message, thread_id: threadId },
+				{
+					...turn.assistant_message,
+					answer: {
+						content_parts: [{ text: finalText, type: "text" }],
+						evidence: [],
+						full_text: finalText,
+						id: "answer-resumed",
+						message_id: "assistant-resumed",
+						reasoning_trace: [],
+						segments: [],
+					},
+					id: "assistant-resumed",
+					status: "completed",
+					thread_id: threadId,
+				},
+			],
+		} satisfies ThreadDetail;
+		fetchThreadMock
+			.mockResolvedValueOnce(runningThread)
+			.mockResolvedValueOnce(completedThread);
+		routeThreadId = threadId;
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+
+		await waitFor(() => {
+			expect(result.current.isRunning).toBe(false);
+			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: finalText, type: "text" }],
+				status: "complete",
+			});
+		});
+		expect(FakeEventSource.instances).toHaveLength(1);
+	});
+
+	it("hydrates a completed answer after an active stream permanently closes", async () => {
+		const turn = makeTurnResponse();
+		const finalText = "Persisted completed answer";
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary(),
+			messages: [
+				turn.user_message,
+				{
+					...turn.assistant_message,
+					answer: {
+						content_parts: [{ text: finalText, type: "text" }],
+						evidence: [],
+						full_text: finalText,
+						id: "answer-1",
+						message_id: turn.assistant_message.id,
+						reasoning_trace: [],
+						segments: [],
+					},
+					content_text: finalText,
+					status: "completed",
+				},
+			],
+		} satisfies ThreadDetail);
+		createThreadMock.mockResolvedValue(turn);
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Question"));
+		});
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+
+		await waitFor(() => {
+			expect(result.current.isRunning).toBe(false);
+			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: finalText, type: "text" }],
+				status: "complete",
+			});
+		});
+		expect(FakeEventSource.instances).toHaveLength(1);
+	});
+
+	it("keeps a persisted running job and partial answer after active stream closure", async () => {
+		const turn = makeTurnResponse();
+		fetchThreadMock.mockResolvedValue({
+			...makeThreadSummary(),
+			messages: [
+				turn.user_message,
+				{ ...turn.assistant_message, status: "running" },
+			],
+		} satisfies ThreadDetail);
+		createThreadMock.mockResolvedValue(turn);
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Question"));
+		});
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+
+		await waitFor(() => {
+			expect(result.current.isRunning).toBe(true);
+			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: "Partial answer", type: "text" }],
+				status: "running",
+			});
+		});
+		expect(FakeEventSource.instances).toHaveLength(1);
+		expect(eventSource.close).toHaveBeenCalled();
+	});
+
+	it("retains an active partial answer when closed-stream reconciliation fails", async () => {
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		fetchThreadMock.mockRejectedValue(new Error("unavailable"));
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Question"));
+		});
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+
+		await waitFor(() => {
+			expect(result.current.messages[1]).toMatchObject({
+				contentParts: [{ text: "Partial answer", type: "text" }],
+				status: "running",
+			});
+		});
+		expect(result.current.isRunning).toBe(true);
+		expect(FakeEventSource.instances).toHaveLength(1);
+	});
+
+	it("stops a running job while closed-stream reconciliation is pending", async () => {
+		let resolveReconciliation: (detail: ThreadDetail) => void = () => {};
+		fetchThreadMock.mockReturnValue(
+			new Promise<ThreadDetail>((resolve) => {
+				resolveReconciliation = resolve;
+			}),
+		);
+		stopMessageMock.mockResolvedValue({
+			id: "assistant-1",
+			status: "cancelled",
+		});
+		createThreadMock.mockResolvedValue(makeTurnResponse());
+		const { result } = renderHook(() => useEvidentRuntime(), {
+			wrapper: createWrapper(),
+		});
+		await act(async () => {
+			await result.current.adapter.onNew(makeAppendMessage("Question"));
+		});
+		const eventSource = getFirstEventSource();
+		act(() => {
+			eventSource.emit("content_parts", {
+				parts: [{ text: "Partial answer", type: "text" }],
+			});
+			eventSource.readyState = FakeEventSource.CLOSED;
+			eventSource.emitTransportError();
+		});
+		await waitFor(() => expect(fetchThreadMock).toHaveBeenCalledTimes(1));
+
+		await act(async () => {
+			await result.current.adapter.onCancel?.();
+		});
+		expect(stopMessageMock).toHaveBeenCalledWith("thread-1", "assistant-1");
+		expect(result.current.isRunning).toBe(false);
+		expect(result.current.messages[1]).toMatchObject({ status: "cancelled" });
+
+		const turn = makeTurnResponse();
+		await act(async () => {
+			resolveReconciliation({
+				...makeThreadSummary(),
+				messages: [
+					turn.user_message,
+					{ ...turn.assistant_message, status: "running" },
+				],
+			});
+			await Promise.resolve();
+		});
+
+		expect(result.current.isRunning).toBe(false);
+		expect(result.current.messages[1]).toMatchObject({
+			contentParts: [{ text: "Partial answer", type: "text" }],
+			status: "cancelled",
+		});
+		expect(FakeEventSource.instances).toHaveLength(1);
 	});
 
 	it("paces a large received snapshot but commits the exact terminal answer", async () => {
