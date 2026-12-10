@@ -91,13 +91,30 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		const data = new FormData(event.currentTarget);
 		const username = String(data.get("username") ?? "");
 		const password = String(data.get("password") ?? "");
+		const submitter = (event.nativeEvent as SubmitEvent).submitter;
+		const action =
+			submitter instanceof HTMLButtonElement ? submitter.value : "login";
+		setError("");
+		if (action === "register") {
+			if (
+				username.length < 3 ||
+				username.length > 32 ||
+				!/^[A-Za-z0-9._-]+$/.test(username)
+			) {
+				setError(
+					"Username must be 3–32 characters and use only letters, numbers, periods, underscores, or hyphens.",
+				);
+				return;
+			}
+			const passwordLength = Array.from(password).length;
+			if (passwordLength < 12 || passwordLength > 1024) {
+				setError("Password must be between 12 and 1024 characters.");
+				return;
+			}
+		}
 		setBusy(true);
 		identityCheck.current += 1;
-		setError("");
 		try {
-			const submitter = (event.nativeEvent as SubmitEvent).submitter;
-			const action =
-				submitter instanceof HTMLButtonElement ? submitter.value : "login";
 			const authenticated =
 				action === "register"
 					? await register(username, password)
@@ -135,14 +152,17 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		return (
 			<main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center gap-4 p-6">
 				<h1 className="text-2xl font-semibold">Sign in to EvidentRAG</h1>
+				<p id="signup-requirements">
+					To create an account: username must be 3–32 characters using only
+					letters, numbers, periods, underscores, or hyphens; password must be
+					12–1024 characters.
+				</p>
 				<form className="flex flex-col gap-3" onSubmit={submit}>
 					<label>
 						Username
 						<input
 							autoComplete="username"
 							className="w-full rounded border p-2"
-							minLength={3}
-							maxLength={32}
 							name="username"
 							required
 						/>
@@ -152,7 +172,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
 						<input
 							autoComplete="current-password"
 							className="w-full rounded border p-2"
-							minLength={1}
 							name="password"
 							required
 							type="password"

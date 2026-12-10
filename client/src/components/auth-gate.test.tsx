@@ -10,7 +10,7 @@ import {
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthGate } from "@/components/auth-gate";
-import { fetchCurrentUser, login, logout } from "@/lib/api";
+import { fetchCurrentUser, login, logout, register } from "@/lib/api";
 import { ApiError } from "@/lib/errors";
 
 vi.mock("@/lib/api", () => ({
@@ -70,6 +70,85 @@ describe("AuthGate", () => {
 				screen.getByRole("heading", { name: "Sign in to EvidentRAG" }),
 			).toBeInTheDocument(),
 		);
+	});
+
+	it("validates registration username and password before calling the API", async () => {
+		renderGate();
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		expect(screen.getByText(/To create an account:/)).toHaveTextContent(
+			"username must be 3–32 characters using only letters, numbers, periods, underscores, or hyphens; password must be 12–1024 characters",
+		);
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "bad name" },
+		});
+		fireEvent.change(screen.getByLabelText("Password"), {
+			target: { value: "short" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			"Username must be 3–32 characters",
+		);
+		expect(register).not.toHaveBeenCalled();
+		expect(screen.getByRole("alert").textContent).not.toContain("short");
+
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "valid_user-1" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			"Password must be between 12 and 1024 characters",
+		);
+		expect(register).not.toHaveBeenCalled();
+	});
+
+	it("allows valid registration and login with an existing short password", async () => {
+		vi.mocked(register).mockResolvedValue({ username: "valid_user-1" });
+		renderGate();
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "valid_user-1" },
+		});
+		fireEvent.change(screen.getByLabelText("Password"), {
+			target: { value: "long-enough-password" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		expect(register).toHaveBeenCalledWith(
+			"valid_user-1",
+			"long-enough-password",
+		);
+	});
+
+	it("does not impose registration password length on login", async () => {
+		vi.mocked(login).mockResolvedValue({ username: "alice" });
+		renderGate();
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "alice" },
+		});
+		fireEvent.change(screen.getByLabelText("Password"), {
+			target: { value: "old" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		expect(login).toHaveBeenCalledWith("alice", "old");
+	});
+
+	it("counts Unicode characters consistently with registration validation", async () => {
+		vi.mocked(register).mockClear();
+		renderGate();
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "alice" },
+		});
+		fireEvent.change(screen.getByLabelText("Password"), {
+			target: { value: "😀".repeat(6) },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+		expect(await screen.findByRole("alert")).toHaveTextContent(
+			"Password must be between 12 and 1024 characters",
+		);
+		expect(register).not.toHaveBeenCalled();
 	});
 
 	it("clears private UI and caches when the shared session expires on focus", async () => {
