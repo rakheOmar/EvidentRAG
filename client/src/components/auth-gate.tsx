@@ -17,6 +17,18 @@ import { asAppError } from "@/lib/errors";
 import { clearMessageEvidence } from "@/lib/evidence-store";
 import { clearMessageSegments } from "@/lib/segments-store";
 
+const AUTH_CHANGE_STORAGE_KEY = "evidentrag-auth-change";
+
+function announceAuthChange() {
+	try {
+		// The value is only a change signal; never put identity or credentials here.
+		localStorage.setItem(AUTH_CHANGE_STORAGE_KEY, crypto.randomUUID());
+	} catch {
+		// Storage can be unavailable (for example, in restricted browser modes).
+		// Visibility revalidation remains the fallback for those environments.
+	}
+}
+
 export function AuthGate({ children }: { children: ReactNode }) {
 	const queryClient = useQueryClient();
 	const identityCheck = useRef(0);
@@ -82,8 +94,29 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			}
 		}
 
-		window.addEventListener("focus", validateSession);
-		return () => window.removeEventListener("focus", validateSession);
+		// DevTools and other browser chrome can focus the window without the
+		// document being backgrounded. Revalidate when the page becomes visible
+		// instead, which still catches account/session changes from other tabs.
+		function handleVisibilityChange() {
+			if (document.visibilityState === "visible") void validateSession();
+		}
+		function handleStorage(event: StorageEvent) {
+			if (event.key !== AUTH_CHANGE_STORAGE_KEY || event.newValue === null) {
+				return;
+			}
+			// Conceal and discard the old account before checking the shared cookie.
+			// Incrementing the epoch invalidates any older validation response.
+			identityCheck.current += 1;
+			clearPrivateState();
+			setRestoring(true);
+			void validateSession();
+		}
+		document.addEventListener("visibilitychange", handleVisibilityChange);
+		window.addEventListener("storage", handleStorage);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibilityChange);
+			window.removeEventListener("storage", handleStorage);
+		};
 	}, [queryClient, user]);
 
 	async function submit(event: FormEvent<HTMLFormElement>) {
@@ -123,6 +156,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			setRestoring(false);
 			clearPrivateState();
 			setUser(authenticated);
+			announceAuthChange();
 		} catch (cause) {
 			setError(asAppError(cause).message);
 		} finally {
@@ -140,6 +174,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			setRestoring(false);
 			setUser(null);
 			clearPrivateState();
+			announceAuthChange();
 		} catch (cause) {
 			setError(asAppError(cause).message);
 		} finally {
@@ -216,7 +251,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
 						<>
 							{error && <p role="alert">{error}</p>}
 							<button
-								onClick={() => window.dispatchEvent(new Event("focus"))}
+								onClick={() =>
+									document.dispatchEvent(new Event("visibilitychange"))
+								}
 								type="button"
 							>
 								Retry

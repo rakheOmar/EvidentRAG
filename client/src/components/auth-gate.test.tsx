@@ -43,14 +43,19 @@ function DraftWorkspace() {
 }
 
 describe("AuthGate", () => {
-	afterEach(() => cleanup());
+	afterEach(() => {
+		cleanup();
+		vi.restoreAllMocks();
+	});
 	beforeEach(() => {
+		vi.resetAllMocks();
 		vi.mocked(fetchCurrentUser).mockRejectedValue(
 			new ApiError("Unauthorized", 401),
 		);
 	});
 
 	it("keeps protected content hidden until login, then signs out", async () => {
+		const storageWrite = vi.spyOn(Storage.prototype, "setItem");
 		renderGate();
 		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
 		expect(screen.queryByText("Private workspace")).not.toBeInTheDocument();
@@ -63,12 +68,42 @@ describe("AuthGate", () => {
 		});
 		fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
 		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		expect(storageWrite).toHaveBeenCalledWith(
+			"evidentrag-auth-change",
+			expect.any(String),
+		);
 		vi.mocked(logout).mockResolvedValue();
 		fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
 		await waitFor(() =>
 			expect(
 				screen.getByRole("heading", { name: "Sign in to EvidentRAG" }),
 			).toBeInTheDocument(),
+		);
+		expect(storageWrite).toHaveBeenCalledTimes(2);
+		storageWrite.mockRestore();
+	});
+
+	it("announces successful registration without sending account details", async () => {
+		const storageWrite = vi.spyOn(Storage.prototype, "setItem");
+		vi.mocked(register).mockResolvedValue({ username: "alice" });
+		renderGate();
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "alice" },
+		});
+		fireEvent.change(screen.getByLabelText("Password"), {
+			target: { value: "long-enough-password" },
+		});
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		expect(storageWrite).toHaveBeenCalledWith(
+			"evidentrag-auth-change",
+			expect.any(String),
+		);
+		expect(storageWrite.mock.calls[0]?.[1]).not.toContain("alice");
+		expect(storageWrite.mock.calls[0]?.[1]).not.toContain(
+			"long-enough-password",
 		);
 	});
 
@@ -160,7 +195,7 @@ describe("AuthGate", () => {
 			new ApiError("Unauthorized", 401),
 		);
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 
 		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
 		expect(screen.queryByText("Private workspace")).not.toBeInTheDocument();
@@ -174,10 +209,78 @@ describe("AuthGate", () => {
 		client.setQueryData(["private"], "alice data");
 		vi.mocked(fetchCurrentUser).mockResolvedValue({ username: "bob" });
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 
 		expect(await screen.findByText("bob")).toBeInTheDocument();
 		expect(client.getQueryData(["private"])).toBeUndefined();
+	});
+
+	it("conceals the workspace immediately on a cross-window auth change", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "alice" });
+		const { client } = renderGate();
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		client.setQueryData(["private"], "alice data");
+		let finishCheck!: (user: { username: string }) => void;
+		vi.mocked(fetchCurrentUser).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishCheck = resolve;
+			}),
+		);
+
+		fireEvent(
+			window,
+			new StorageEvent("storage", {
+				key: "evidentrag-auth-change",
+				newValue: "change-signal",
+			}),
+		);
+
+		expect(screen.getByText("Private workspace")).not.toBeVisible();
+		expect(screen.getByRole("status")).toHaveTextContent("Restoring session");
+		expect(client.getQueryData(["private"])).toBeUndefined();
+		await act(async () => finishCheck({ username: "bob" }));
+		expect(screen.getByText("bob")).toBeInTheDocument();
+	});
+
+	it("ignores a stale visibility check after a cross-window auth change", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "alice" });
+		renderGate();
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		let finishStaleCheck!: (user: { username: string }) => void;
+		vi.mocked(fetchCurrentUser).mockReturnValueOnce(
+			new Promise((resolve) => {
+				finishStaleCheck = resolve;
+			}),
+		);
+		fireEvent(document, new Event("visibilitychange"));
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "bob" });
+
+		fireEvent(
+			window,
+			new StorageEvent("storage", {
+				key: "evidentrag-auth-change",
+				newValue: "change-signal",
+			}),
+		);
+		expect(await screen.findByText("bob")).toBeInTheDocument();
+		await act(async () => finishStaleCheck({ username: "alice" }));
+
+		expect(screen.queryByText("alice")).not.toBeInTheDocument();
+		expect(screen.getByText("bob")).toBeInTheDocument();
+	});
+
+	it("does not revalidate on browser-chrome focus but does on visibility return", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "alice" });
+		renderGate();
+		expect(await screen.findByText("Private workspace")).toBeInTheDocument();
+		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "bob" });
+
+		fireEvent.focus(window);
+		expect(fetchCurrentUser).toHaveBeenCalledTimes(1);
+		expect(screen.getByText("alice")).toBeInTheDocument();
+
+		fireEvent(document, new Event("visibilitychange"));
+		expect(await screen.findByText("bob")).toBeInTheDocument();
 	});
 
 	it("retains the mounted workspace and draft while same-account focus revalidates", async () => {
@@ -192,7 +295,7 @@ describe("AuthGate", () => {
 			}),
 		);
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		expect(screen.getByRole("status")).toHaveTextContent("Restoring session");
 		expect(draft).not.toBeVisible();
 		await act(async () => finishCheck({ username: "alice" }));
@@ -209,7 +312,7 @@ describe("AuthGate", () => {
 		fireEvent.change(draft, { target: { value: "alice draft" } });
 		vi.mocked(fetchCurrentUser).mockResolvedValueOnce({ username: "bob" });
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		await screen.findByText("bob");
 
 		const replacementDraft = screen.getByLabelText("Draft");
@@ -226,7 +329,7 @@ describe("AuthGate", () => {
 			new ApiError("Service unavailable", 503),
 		);
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		const retry = await screen.findByRole("button", { name: "Retry" });
 		expect(screen.getByRole("alert")).toHaveTextContent("Service unavailable");
 		expect(draft).not.toBeVisible();
@@ -248,7 +351,7 @@ describe("AuthGate", () => {
 			.mockResolvedValueOnce({ username: "bob" });
 		renderGate();
 
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		expect(await screen.findByText("bob")).toBeInTheDocument();
 		await act(async () => resolveInitial({ username: "alice" }));
 
@@ -278,7 +381,7 @@ describe("AuthGate", () => {
 				failFocus = reject;
 			}),
 		);
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		await act(async () => finishLogin({ username: "alice" }));
 		await act(async () => failFocus(new ApiError("Unauthorized", 401)));
 		expect(screen.getByText("Private workspace")).toBeInTheDocument();
@@ -301,7 +404,7 @@ describe("AuthGate", () => {
 				finishFocus = resolve;
 			}),
 		);
-		fireEvent.focus(window);
+		fireEvent(document, new Event("visibilitychange"));
 		await act(async () => finishLogout());
 		await act(async () => finishFocus({ username: "alice" }));
 		expect(screen.queryByText("Private workspace")).not.toBeInTheDocument();
