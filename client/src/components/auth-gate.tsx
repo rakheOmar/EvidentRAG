@@ -239,7 +239,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	}
 
 	return (
-		<div key={user.username}>
+		<div className="flex h-full flex-col" key={user.username}>
 			{(restoring || focusValidationFailed) && (
 				<div role="status">
 					<p>
@@ -264,6 +264,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 			)}
 			<div
 				aria-hidden={restoring || focusValidationFailed}
+				className="flex h-full min-h-0 flex-col"
 				style={
 					restoring || focusValidationFailed ? { display: "none" } : undefined
 				}
@@ -280,7 +281,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 					</button>
 				</div>
 				{error && <p role="alert">{error}</p>}
-				{children}
+				<div className="min-h-0 flex-1">{children}</div>
 			</div>
 		</div>
 	);

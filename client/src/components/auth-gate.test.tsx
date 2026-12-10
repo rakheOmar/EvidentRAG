@@ -54,6 +54,17 @@ describe("AuthGate", () => {
 		);
 	});
 
+	it("gives the authenticated workspace the remaining viewport height", async () => {
+		vi.mocked(fetchCurrentUser).mockResolvedValue({ username: "alice" });
+		renderGate();
+		const workspace = await screen.findByText("Private workspace");
+		expect(workspace.parentElement).toHaveClass("min-h-0", "flex-1");
+		expect(workspace.parentElement?.parentElement).toHaveClass(
+			"h-full",
+			"flex-col",
+		);
+	});
+
 	it("keeps protected content hidden until login, then signs out", async () => {
 		const storageWrite = vi.spyOn(Storage.prototype, "setItem");
 		renderGate();
