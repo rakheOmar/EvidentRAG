@@ -971,3 +971,81 @@ def test_importing_worker_has_no_settings_or_logging_side_effects(
     worker_module = importlib.import_module("app.worker")
     assert callable(worker_module.run_message_pipeline)
     assert callable(worker_module.reconcile_job_leases)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cleanup_batches_across_sources_and_preserves_failures(
+    monkeypatch, cancel
+):
+    from app import worker as worker_module
+
+    sources = [SimpleNamespace(id=uuid.uuid4()) for _ in range(40)]
+    documents = [SimpleNamespace(id=uuid.uuid4(), storage_key=None) for _ in sources]
+    deleted = []
+    active = 0
+    peak = 0
+    committed = False
+    degradations = []
+
+    class Session:
+        calls = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def scalars(self, statement):
+            self.calls += 1
+            return sources if self.calls == 1 else [documents[self.calls - 2]]
+
+        async def delete(self, item):
+            deleted.append(item)
+
+        async def commit(self):
+            nonlocal committed
+            committed = True
+
+    class Store:
+        async def delete_document_points(self, document_id):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                if document_id == str(documents[0].id):
+                    if cancel:
+                        raise asyncio.CancelledError()
+                    raise ConnectionError()
+            finally:
+                active -= 1
+
+    class Storage:
+        def delete_tree(self, key):
+            pass
+
+    monkeypatch.setattr(
+        worker_module,
+        "record_degradation",
+        lambda *args, **kwargs: degradations.append(kwargs),
+    )
+    context = {
+        **_runtime_context(session_factory=Session, qdrant_store=Store()),
+        "document_storage": Storage(),
+    }
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await worker_module.cleanup_deleted_documents(context)
+        assert not committed
+        assert not deleted
+    else:
+        await worker_module.cleanup_deleted_documents(context)
+        assert committed
+        assert documents[0] not in deleted and sources[0] not in deleted
+        assert all(document in deleted for document in documents[1:])
+        assert all(source in deleted for source in sources[1:])
+        assert len(degradations) == 1
+    assert peak == 32
+    assert active == 0

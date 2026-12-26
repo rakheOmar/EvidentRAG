@@ -369,32 +369,54 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
                     Source.deleted_at.is_not(None), Source.deleted_at <= cutoff
                 )
             )
+            source_documents = []
             for source in sources:
-                source_clean = True
                 documents = list(
                     await session.scalars(
                         select(Document).where(Document.source_id == source.id)
                     )
                 )
-                for document in documents:
+                source_documents.append((source, documents))
+
+            failed_sources = set()
+            pending = []
+
+            async def clean_batch() -> None:
+                nonlocal deleted_documents
+                results = await asyncio.gather(
+                    *(
+                        runtime.qdrant_store.delete_document_points(str(doc.id))
+                        for _, doc in pending
+                    ),
+                    return_exceptions=True,
+                )
+                for (source, document), result in zip(pending, results, strict=True):
                     deleted_documents += 1
-                    try:
-                        await runtime.qdrant_store.delete_document_points(
-                            str(document.id)
-                        )
-                    except Exception as exc:  # noqa: BLE001 - cleanup continues after source failure
-                        source_clean = False
+                    if isinstance(result, BaseException):
+                        if not isinstance(result, Exception):
+                            raise result
+                        failed_sources.add(source.id)
                         record_degradation(
                             "deleted_document_index_cleanup",
                             document_id=str(document.id),
-                            error_type=type(exc).__name__,
+                            error_type=type(result).__name__,
                         )
                         continue
                     if document.storage_key:
                         storage.delete(document.storage_key)
                     storage.delete_tree(f"assets/{document.id}")
                     await session.delete(document)
-                if source_clean:
+                pending.clear()
+
+            for source, documents in source_documents:
+                for document in documents:
+                    pending.append((source, document))
+                    if len(pending) == 32:
+                        await clean_batch()
+            if pending:
+                await clean_batch()
+            for source, _ in source_documents:
+                if source.id not in failed_sources:
                     deleted_sources += 1
                     await session.delete(source)
             await session.commit()
