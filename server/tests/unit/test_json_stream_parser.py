@@ -126,6 +126,21 @@ def test_get_accumulated_text_combines_completed_with_partial() -> None:
     )
 
 
+def test_partial_list_item_after_empty_segment_keeps_markdown_boundary() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+    assert parser.feed('[{"text":"Intro"},{"text":"- One"},{"text":""},{"te') == [
+        "Intro",
+        "- One",
+        "",
+    ]
+    assert parser.feed('xt":"- Tw') == []
+    assert parser.get_accumulated_text() == "Intro\n\n- One\n- Tw"
+    assert parser.feed('o"}]') == ["- Two"]
+    assert parser.get_accumulated_text() == "Intro\n\n- One\n- Two"
+
+
 def test_get_accumulated_text_handles_json_escaped_chars() -> None:
     from app.application.query_pipeline.json_stream_parser import JsonStreamParser
 
