@@ -417,9 +417,15 @@ async def _reconcile_eligibility_batch(
     store: QdrantStore, ids: list[str], eligible: bool
 ) -> int:
     """Return the number of documents still failing after individual retries."""
-    with suppress(Exception):  # The idempotent write can be retried per document.
+    try:
         await store.set_documents_eligibility(ids, eligible)
         return 0
+    except Exception as exc:  # noqa: BLE001 - retry the idempotent write per document
+        record_degradation(
+            "document_eligibility_batch",
+            batch_size=len(ids),
+            error_type=type(exc).__name__,
+        )
 
     failures = 0
     for document_id in ids:
