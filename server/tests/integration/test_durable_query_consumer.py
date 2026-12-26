@@ -585,7 +585,7 @@ async def test_live_api_query_completes_through_durable_pipeline(
     app.state.session_factory = job_database
     app.state.redis = redis
     app.state.llm_client = llm_client
-    app.state.outbox_dispatch = SimpleNamespace(available=True)
+    app.state.outbox_dispatch = SimpleNamespace(available=True, wake=lambda: None)
     owner_id = str(uuid4())
     app.dependency_overrides[get_owner_id] = lambda: owner_id
 

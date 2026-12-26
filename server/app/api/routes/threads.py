@@ -665,6 +665,7 @@ async def _submit_thread_turn(
             payload=payload,
         )
         await session.commit()
+        outbox_dispatch.wake()
         await session.refresh(thread)
         await session.refresh(user_message)
         await session.refresh(assistant_message)
