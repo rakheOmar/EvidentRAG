@@ -224,6 +224,7 @@ class OutboxDispatch:
         self._session_factory = session_factory
         self._redis = redis
         self._poll_seconds = poll_seconds
+        self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._available = False
 
@@ -237,17 +238,29 @@ class OutboxDispatch:
         self._available = True
         self._task = asyncio.create_task(self._run(), name="outbox-dispatch")
 
+    def wake(self) -> None:
+        """Coalesce local commits while keeping polling for retries and other replicas."""
+        self._wake.set()
+
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_poll = loop.time()
         while True:
+            self._wake.clear()
             try:
                 await self._dispatcher.dispatch_once()
-                await reconcile_jobs(self._session_factory, redis=self._redis)
+                if loop.time() >= next_poll:
+                    await reconcile_jobs(self._session_factory, redis=self._redis)
+                    next_poll = loop.time() + self._poll_seconds
             except Exception:
                 self._available = False
                 logger.exception("outbox_dispatch_failed")
-            else:
-                self._available = True
-            await asyncio.sleep(self._poll_seconds)
+                await asyncio.sleep(self._poll_seconds)
+                continue
+            self._available = True
+            with suppress(TimeoutError):
+                async with asyncio.timeout_at(next_poll):
+                    await self._wake.wait()
 
     async def stop(self) -> None:
         if self._task is not None:
