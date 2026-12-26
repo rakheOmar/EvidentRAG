@@ -29,6 +29,8 @@ from app.infrastructure.qdrant.client import EvidenceVectorRecord, QdrantStore
 if TYPE_CHECKING:
     from docling_core.types.doc.document import DoclingDocument
 
+_CAPTION_CONCURRENCY = 8
+
 
 @dataclass(frozen=True)
 class ExtractedVisual:
@@ -321,9 +323,7 @@ class DocumentIngestionPipeline:
             caption_results = await self._with_document_lease(
                 identifier,
                 lease_token,
-                asyncio.gather(
-                    *(self._caption_image(visual.content) for visual in visuals)
-                ),
+                self._caption_visuals(visuals),
             )
             if any(caption is None for caption in caption_results):
                 warnings.append(
@@ -952,6 +952,17 @@ class DocumentIngestionPipeline:
                 document.lease_until = self._lease_deadline()
             document.ingestion_progress = progress
             await session.commit()
+
+    async def _caption_visuals(
+        self, visuals: list[ExtractedVisual]
+    ) -> list[str | None]:
+        semaphore = asyncio.Semaphore(_CAPTION_CONCURRENCY)
+
+        async def caption(visual: ExtractedVisual) -> str | None:
+            async with semaphore:
+                return await self._caption_image(visual.content)
+
+        return await asyncio.gather(*(caption(visual) for visual in visuals))
 
     async def _caption_image(self, image: bytes) -> str | None:
         try:
