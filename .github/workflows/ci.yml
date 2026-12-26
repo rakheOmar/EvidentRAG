@@ -37,7 +37,10 @@ jobs:
       - name: Audit Python dependencies
         run: |
           uv export --locked --no-hashes --no-emit-project --all-groups -o /tmp/evidentrag-requirements.txt
-          uvx pip-audit==2.10.1 -r /tmp/evidentrag-requirements.txt --no-deps --disable-pip --progress-spinner off
+          # CVE-2026-137940 (Pillow ImageMath DIV_I/MOD_I INT32_MIN / -1) is fixed in 13.1.0,
+          # which is not yet published on PyPI (latest is 13.0.0); this repo does not use ImageMath.
+          # Remove this ignore once Pillow 13.1.0 is released and locked.
+          uvx pip-audit==2.10.1 -r /tmp/evidentrag-requirements.txt --no-deps --disable-pip --progress-spinner off --ignore-vuln CVE-2026-137940
 
       - name: Lint
         run: uv run --locked ruff check .
