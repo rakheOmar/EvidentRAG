@@ -7,7 +7,11 @@ from typing import Any
 import pytest
 from sqlalchemy import Select
 
-from app.api.routes.threads import _build_answer_response, _build_message_response
+from app.api.routes.threads import (
+    _build_answer_response,
+    _build_answer_responses,
+    _build_message_response,
+)
 from app.api.schemas.threads import AnswerResponse, EvidenceResponse
 from app.application.query_pipeline.content_parts import answer_content_parts
 from app.application.query_pipeline.presentation import (
@@ -52,6 +56,7 @@ class _AnswerGraphSession:
         reverse_evidence: bool = False,
     ) -> None:
         self._answer = answer
+        self.requested_ids: list[set[uuid.UUID]] = []
         self._evidence_by_id = evidence_by_id
         self._owner_id = owner_id
         self._reverse_evidence = reverse_evidence
@@ -76,6 +81,7 @@ class _AnswerGraphSession:
 
     async def scalars(self, statement: Select[Any]) -> object:
         requested_owner, ids = _extract_owner_and_ids(statement)
+        self.requested_ids.append(ids)
         if requested_owner is None or requested_owner != self._owner_id:
             return []
         matching_owned = ids & self._owned_evidence_ids
@@ -178,6 +184,47 @@ def _make_graph() -> tuple[
     )
     message = Message(id=answer.message_id, role="assistant")
     return message, answer, evidence, ev_one, ev_two, missing
+
+
+@pytest.mark.asyncio
+async def test_batch_answers_share_owned_rows_but_keep_individual_metadata() -> None:
+    _, first, evidence, one, two, missing = _make_graph()
+    candidate = uuid.uuid4()
+    second = Answer(
+        id=uuid.uuid4(),
+        message_id=uuid.uuid4(),
+        full_text="Second answer.",
+        extra={
+            "retrieved_evidence_ids": [str(one)],
+            "evidence_metadata": {str(one): {"erm_multiplier": 0.5}},
+        },
+        reasoning_trace=[
+            {
+                "type": "retrieval",
+                "candidates": [
+                    {"evidence_id": str(eid)} for eid in (two, candidate, missing)
+                ],
+            }
+        ],
+        segments=[],
+    )
+    session = _AnswerGraphSession(
+        first, evidence, owned_evidence_ids={one, two, candidate}
+    )
+    responses = await _build_answer_responses(
+        session, [first, second], owner_id="demo-owner"
+    )
+    assert session.requested_ids == [{one, two, missing}, {candidate}]
+    assert responses[first.message_id].evidence[0].erm_multiplier == 2.0
+    result = responses[second.message_id]
+    assert [item.id for item in result.evidence] == [one]
+    assert result.evidence[0].erm_multiplier == 0.5
+    assert result.reasoning_trace == [
+        {
+            "type": "retrieval",
+            "candidates": [{"evidence_id": str(eid)} for eid in (two, candidate)],
+        }
+    ]
 
 
 @pytest.mark.asyncio
