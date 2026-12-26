@@ -23,6 +23,10 @@ from app.infrastructure.messaging.outbox_dispatcher import reconcile_jobs
 class _FakeDispatch:
     def __init__(self, *, available: bool = True) -> None:
         self.available = available
+        self.wakes = 0
+
+    def wake(self) -> None:
+        self.wakes += 1
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +78,7 @@ def test_thread_submission_with_durable_dispatch_persists_job_and_outbox(
             "/api/v1/threads", json={"content": "What is durable dispatch?"}
         )
         assert created.status_code == 201, created.text
+        assert client.app.state.outbox_dispatch.wakes == 1
         created_body = created.json()
 
         appended = client.post(
@@ -81,6 +86,7 @@ def test_thread_submission_with_durable_dispatch_persists_job_and_outbox(
             json={"content": "And how does retry work?"},
         )
         assert appended.status_code == 201, appended.text
+        assert client.app.state.outbox_dispatch.wakes == 2
         appended_body = appended.json()
     finally:
         client.app.state.settings = settings

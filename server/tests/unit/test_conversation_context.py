@@ -14,38 +14,20 @@ from app.application.query_pipeline.conversation_context import (
 from app.infrastructure.db.models import Message, Thread
 
 
-class _ExecResult:
-    def __init__(self, values) -> None:
-        self._values = values
-
-    def scalars(self) -> _ExecResult:
-        return self
-
-    def __iter__(self):
-        return iter(self._values)
-
-
 class _Session:
     def __init__(self, messages) -> None:
         self._messages = messages
         self.commits = 0
 
     async def execute(self, _statement):
-        return _ExecResult(self._messages)
+        return self._messages
 
     async def commit(self) -> None:
         self.commits += 1
 
 
 def _turn(role: str, text: str, *, answer_text: str | None = None):
-    return SimpleNamespace(
-        id=uuid.uuid4(),
-        role=role,
-        content_text=text,
-        answer=(
-            None if answer_text is None else SimpleNamespace(full_text=answer_text)
-        ),
-    )
+    return role, text, answer_text
 
 
 def _thread(summary: str = "") -> Thread:
@@ -82,7 +64,7 @@ async def test_build_context_uses_summary_history_and_rewrite() -> None:
     prior_user = _turn("user", "What is BERT?")
     prior_assistant = _turn("assistant", "", answer_text="A transformer model.")
     user = _user(3, "And its limitations?")
-    session = _Session([prior_user, prior_assistant, user])
+    session = _Session([prior_user, prior_assistant])
 
     context = await memory.build_context(session, thread, user)
 
@@ -108,7 +90,7 @@ async def test_build_context_without_history_skips_rewrite() -> None:
     memory = ConversationMemory(llm)
     thread = _thread()
     user = _user(0, "What is BERT?")
-    session = _Session([user])
+    session = _Session([])
 
     context = await memory.build_context(session, thread, user)
 
@@ -123,7 +105,7 @@ async def test_build_context_rewrite_failure_falls_back_to_raw_query() -> None:
     memory = ConversationMemory(_FailingLLM())
     thread = _thread("Earlier the user asked about BERT.")
     user = _user(1, "And its limitations?")
-    session = _Session([_turn("user", "What is BERT?"), user])
+    session = _Session([_turn("user", "What is BERT?")])
 
     context = await memory.build_context(session, thread, user)
 
@@ -139,7 +121,7 @@ async def test_build_context_prefix_limits_recent_turns_but_keeps_full_history()
     thread = _thread()
     turns = [_turn("user", f"question {i}") for i in range(10)]
     user = _user(10, "latest question")
-    session = _Session([*turns, user])
+    session = _Session(turns)
 
     context = await memory.build_context(session, thread, user)
 

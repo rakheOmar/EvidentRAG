@@ -14,26 +14,27 @@ def join_segment_texts(parts: list[str]) -> str:
     joined = ""
     previous_part = ""
     for part in (part for part in parts if part):
-        if not joined:
-            joined = part
-            previous_part = part
-            continue
-        previous_content = previous_part.rstrip()
-        current_content = part.lstrip()
-        if _LIST_ITEM_PATTERN.match(previous_content) and _LIST_ITEM_PATTERN.match(
-            current_content
-        ):
-            joined = f"{joined.rstrip()}\n{current_content}"
-        elif _STRUCTURAL_MARKDOWN_PATTERN.match(
-            previous_content
-        ) or _STRUCTURAL_MARKDOWN_PATTERN.match(current_content):
-            joined = f"{joined.rstrip()}\n\n{current_content}"
-        elif previous_part != previous_content or part != current_content:
-            joined = f"{joined}{part}"
-        else:
-            joined = f"{joined} {part}"
+        joined = _append_segment(joined, previous_part, part)
         previous_part = part
     return joined
+
+
+def _append_segment(joined: str, previous_part: str, part: str) -> str:
+    if not joined or not part:
+        return joined or part
+    previous_content = previous_part.rstrip()
+    current_content = part.lstrip()
+    if _LIST_ITEM_PATTERN.match(previous_content) and _LIST_ITEM_PATTERN.match(
+        current_content
+    ):
+        return f"{joined.rstrip()}\n{current_content}"
+    if _STRUCTURAL_MARKDOWN_PATTERN.match(
+        previous_content
+    ) or _STRUCTURAL_MARKDOWN_PATTERN.match(current_content):
+        return f"{joined.rstrip()}\n\n{current_content}"
+    if previous_part != previous_content or part != current_content:
+        return f"{joined}{part}"
+    return f"{joined} {part}"
 
 
 class JsonStreamParser:
@@ -43,8 +44,9 @@ class JsonStreamParser:
 
     def __init__(self) -> None:
         self._buffer = ""
-        self._emitted_texts: list[str] = []
-        self._emitted_count = 0
+        self._completed_end = 0
+        self._completed_text = ""
+        self._last_part = ""
 
     @staticmethod
     def _decode_text(raw: str) -> str:
@@ -62,15 +64,17 @@ class JsonStreamParser:
 
     def feed(self, chunk: str) -> list[str]:
         self._buffer += chunk
-        matches = list(self._TEXT_PATTERN.finditer(self._buffer))
-
         emitted: list[str] = []
-        for match in matches[self._emitted_count :]:
+        for match in self._TEXT_PATTERN.finditer(self._buffer, self._completed_end):
             decoded = self._decode_text(match.group(1))
             emitted.append(decoded)
-            self._emitted_texts.append(decoded)
+            self._completed_end = match.end()
+            if decoded:
+                self._completed_text = _append_segment(
+                    self._completed_text, self._last_part, decoded
+                )
+                self._last_part = decoded
 
-        self._emitted_count = len(matches)
         return emitted
 
     def _extract_evidence_ids(self, text_match: re.Match[str]) -> list[object]:
@@ -90,12 +94,7 @@ class JsonStreamParser:
             return []
 
     def get_accumulated_text(self) -> str:
-        parts = list(self._emitted_texts)
-
-        remaining = self._buffer
-        if self._emitted_count > 0:
-            matches = list(self._TEXT_PATTERN.finditer(self._buffer))
-            remaining = self._buffer[matches[-1].end() :]
+        remaining = self._buffer[self._completed_end :]
 
         idx = remaining.rfind('"text":')
         if idx != -1:
@@ -123,9 +122,11 @@ class JsonStreamParser:
                         i += 1
                 raw = "".join(raw_chars)
                 if raw:
-                    parts.append(self._decode_text(raw))
+                    return _append_segment(
+                        self._completed_text, self._last_part, self._decode_text(raw)
+                    )
 
-        return join_segment_texts(parts)
+        return self._completed_text
 
     def get_segments(self) -> list[dict[str, object]]:
         matches = list(self._TEXT_PATTERN.finditer(self._buffer))

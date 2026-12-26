@@ -28,7 +28,6 @@ class EventPublisher(Protocol):
         message_id,
         event: str,
         data: Mapping[str, object],
-        throttle: bool = True,
     ) -> None: ...
 
 
@@ -126,7 +125,7 @@ class AnswerGenerator:
                 return
             if force and payload == last_stream_payload:
                 return
-            await self._publish(message.id, "content_parts", payload, throttle=False)
+            await self._publish(message.id, "content_parts", payload)
             last_stream_publish_at = now
             last_stream_payload = payload
 
@@ -156,7 +155,6 @@ class AnswerGenerator:
                 message.id,
                 "content_parts",
                 {"parts": [reasoning_part("Formatting the answer...")]},
-                throttle=False,
             )
             retry_messages = [
                 {"role": "system", "content": retry_prompt},
@@ -227,7 +225,6 @@ class AnswerGenerator:
                         text_part(accumulated),
                     ]
                 },
-                throttle=False,
             )
         if reasoning_trace is not None:
             reasoning_trace.append(

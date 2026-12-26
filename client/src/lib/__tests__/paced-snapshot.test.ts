@@ -110,6 +110,20 @@ describe("createPacedSnapshot", () => {
 		expect(updates.at(-1)).toBe("replaced");
 	});
 
+	it("drops the paced suffix on a shorter snapshot and resumes appending", () => {
+		const clock = createClock();
+		const updates: string[] = [];
+		const pacer = createPacedSnapshot((text) => updates.push(text), clock);
+		clock.advance(1000);
+		pacer.receive("a".repeat(600));
+		clock.advance(24);
+		pacer.receive("aaa");
+		pacer.receive("aaa revised");
+		clock.advance(100);
+
+		expect(updates).toEqual(["a".repeat(32), "aaa", "aaa revised"]);
+	});
+
 	it("keeps paced retries based on the newest full snapshot", () => {
 		const clock = createClock();
 		const updates: string[] = [];

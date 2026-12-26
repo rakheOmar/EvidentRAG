@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -25,7 +27,6 @@ from app.api.dependencies import (
 )
 from app.api.schemas.threads import (
     AnswerResponse,
-    EvidenceResponse,
     MessageCreate,
     MessageResponse,
     SegmentResponse,
@@ -55,6 +56,7 @@ from app.infrastructure.db.models import (
     Evidence,
     JobRecord,
     Message,
+    Segment,
     Thread,
 )
 from app.infrastructure.db.scopes import owned_evidence_ids, owned_evidence_stmt
@@ -199,13 +201,21 @@ async def _build_answer_response(
     if answer is None:
         return None
 
-    evidence_metadata = (
-        answer.extra.get("evidence_metadata", {})
-        if isinstance(answer.extra, dict)
-        else {}
-    )
-    evidence_by_id: dict[UUID, EvidenceResponse] = {}
+    responses = await _build_answer_responses(session, [answer], owner_id=owner_id)
+    return responses[answer.message_id]
 
+
+_THREAD_BATCH_SIZE = 500
+
+
+@dataclass
+class _AnswerReferences:
+    segments: list[Segment]
+    segment_evidence_ids: dict[UUID, list[UUID]]
+    evidence_ids: list[UUID]
+
+
+def _answer_references(answer: Answer) -> _AnswerReferences:
     ordered_segments = sorted(answer.segments, key=lambda item: item.segment_index)
     segment_evidence_ids: dict[UUID, list[UUID]] = {}
     for seg in ordered_segments:
@@ -246,25 +256,58 @@ async def _build_answer_response(
         for parsed_eid in segment_evidence_ids[seg.id]:
             _add_ordered_evidence_id(parsed_eid)
 
-    trace_candidate_ids = _extract_trace_candidate_ids(answer.reasoning_trace)
-    owned_trace_candidate_ids = await owned_evidence_ids(
-        session, owner_id, trace_candidate_ids
+    return _AnswerReferences(
+        ordered_segments, segment_evidence_ids, ordered_evidence_ids
     )
 
-    if ordered_evidence_ids:
+
+async def _build_answer_responses(
+    session, answers: list[Answer], *, owner_id: str
+) -> dict[UUID, AnswerResponse]:
+    references = {a.message_id: _answer_references(a) for a in answers}
+    evidence_ids = {eid for ref in references.values() for eid in ref.evidence_ids}
+    evidence_by_id: dict[UUID, Evidence] = {}
+    for batch in batched(evidence_ids, _THREAD_BATCH_SIZE):
         evidence_rows = await session.scalars(
             owned_evidence_stmt(owner_id)
             .options(selectinload(Evidence.document))
-            .where(Evidence.id.in_(ordered_evidence_ids))
+            .where(Evidence.id.in_(batch))
         )
-        for evidence in evidence_rows:
-            evidence_by_id[evidence.id] = build_evidence_response(
-                evidence,
-                metadata=evidence_metadata.get(str(evidence.id), {}) or {},
-            )
+        evidence_by_id.update((row.id, row) for row in evidence_rows)
 
+    # The evidence query already checked ownership for all requested IDs.
+    owned_ids = set(evidence_by_id)
+    trace_ids = {
+        eid for a in answers for eid in _extract_trace_candidate_ids(a.reasoning_trace)
+    }
+    for batch in batched(trace_ids - evidence_ids, _THREAD_BATCH_SIZE):
+        owned_ids.update(await owned_evidence_ids(session, owner_id, batch))
+
+    return {
+        answer.message_id: _render_answer(
+            answer, references[answer.message_id], evidence_by_id, owned_ids
+        )
+        for answer in answers
+    }
+
+
+def _render_answer(
+    answer: Answer,
+    references: _AnswerReferences,
+    evidence_by_id: dict[UUID, Evidence],
+    owned_trace_candidate_ids: set[UUID],
+) -> AnswerResponse:
+    evidence_metadata = (
+        answer.extra.get("evidence_metadata", {})
+        if isinstance(answer.extra, dict)
+        else {}
+    )
     hydrated_evidence = [
-        evidence_by_id[eid] for eid in ordered_evidence_ids if eid in evidence_by_id
+        build_evidence_response(
+            evidence_by_id[eid], metadata=evidence_metadata.get(str(eid), {}) or {}
+        )
+        for eid in references.evidence_ids
+        if eid in evidence_by_id
     ]
     segments = [
         SegmentResponse(
@@ -273,12 +316,12 @@ async def _build_answer_response(
             text=seg.text,
             evidence_ids=[
                 evidence_id
-                for evidence_id in segment_evidence_ids[seg.id]
+                for evidence_id in references.segment_evidence_ids[seg.id]
                 if evidence_id in evidence_by_id
             ],
             rating=cast(Literal["up", "down"] | None, seg.rating),
         )
-        for seg in ordered_segments
+        for seg in references.segments
     ]
 
     evidence_dicts = [evidence_response_to_content_dict(ev) for ev in hydrated_evidence]
@@ -324,6 +367,12 @@ async def _build_message_response(
         )
     else:
         answer_response = None
+    return _message_response(message, answer_response)
+
+
+def _message_response(
+    message: Message, answer_response: AnswerResponse | None
+) -> MessageResponse:
     return MessageResponse(
         id=message.id,
         thread_id=message.thread_id,
@@ -505,10 +554,7 @@ async def _submit_thread_turn(
     action: str,
 ) -> ThreadTurnResponse:
     outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
-    durable_available = outbox_dispatch is not None and getattr(
-        outbox_dispatch, "available", False
-    )
-    if not durable_available:
+    if outbox_dispatch is None or not getattr(outbox_dispatch, "available", False):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Message processing is unavailable"},
@@ -665,6 +711,7 @@ async def _submit_thread_turn(
             payload=payload,
         )
         await session.commit()
+        outbox_dispatch.wake()
         await session.refresh(thread)
         await session.refresh(user_message)
         await session.refresh(assistant_message)
@@ -773,24 +820,20 @@ async def get_thread(
         assistant_message_ids = [
             message.id for message in ordered_messages if message.role == "assistant"
         ]
-        answer_by_message_id: dict[UUID, Answer] = {}
-        if assistant_message_ids:
+        answers: list[Answer] = []
+        for batch in batched(assistant_message_ids, _THREAD_BATCH_SIZE):
             answer_rows = await session.scalars(
                 select(Answer)
                 .options(selectinload(Answer.segments))
-                .where(Answer.message_id.in_(assistant_message_ids))
+                .where(Answer.message_id.in_(batch))
             )
-            answer_by_message_id = {row.message_id: row for row in answer_rows}
+            answers.extend(answer_rows)
+        responses = await _build_answer_responses(session, answers, owner_id=owner_id)
 
         return ThreadDetailResponse(
             **_thread_summary_response(thread).model_dump(),
             messages=[
-                await _build_message_response(
-                    session,
-                    message,
-                    owner_id=owner_id,
-                    answer=answer_by_message_id.get(message.id),
-                )
+                _message_response(message, responses.get(message.id))
                 for message in ordered_messages
             ],
         )

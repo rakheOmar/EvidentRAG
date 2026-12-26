@@ -124,6 +124,62 @@ async def test_ingestion_starts_outbox_dispatch(monkeypatch) -> None:
     assert publisher.closed is True
 
 
+@pytest.mark.asyncio
+async def test_outbox_wakes_coalesce_without_extra_reconciliation(monkeypatch) -> None:
+    reconciliations = 0
+
+    async def reconcile_jobs(*args: Any, **kwargs: Any) -> None:
+        nonlocal reconciliations
+        reconciliations += 1
+
+    monkeypatch.setattr(outbox_module, "reconcile_jobs", reconcile_jobs)
+    dispatched = asyncio.Event()
+    dispatcher = _FakeDispatcher(dispatched)
+    dispatch = outbox_module.OutboxDispatch(
+        dispatcher=cast(Any, dispatcher),
+        publisher=cast(Any, _FakeDispatchPublisher()),
+        session_factory=cast(Any, object()),
+        redis=cast(Any, object()),
+        poll_seconds=60,
+    )
+    await dispatch.start()
+    try:
+        await asyncio.wait_for(dispatched.wait(), timeout=1)
+        dispatched.clear()
+        for _ in range(100):
+            dispatch.wake()
+        await asyncio.wait_for(dispatched.wait(), timeout=1)
+        assert dispatcher.calls == 2
+        assert reconciliations == 1
+    finally:
+        await dispatch.stop()
+
+
+@pytest.mark.asyncio
+async def test_outbox_keeps_polling_without_local_commits(monkeypatch) -> None:
+    polls = asyncio.Queue()
+
+    async def reconcile_jobs(*args: Any, **kwargs: Any) -> None:
+        polls.put_nowait(None)
+
+    monkeypatch.setattr(outbox_module, "reconcile_jobs", reconcile_jobs)
+    dispatcher = _FakeDispatcher(asyncio.Event())
+    dispatch = outbox_module.OutboxDispatch(
+        dispatcher=cast(Any, dispatcher),
+        publisher=cast(Any, _FakeDispatchPublisher()),
+        session_factory=cast(Any, object()),
+        redis=cast(Any, object()),
+        poll_seconds=0.01,
+    )
+    await dispatch.start()
+    try:
+        await asyncio.wait_for(polls.get(), timeout=1)
+        await asyncio.wait_for(polls.get(), timeout=1)
+        assert dispatcher.calls >= 2
+    finally:
+        await dispatch.stop()
+
+
 class _FlakyDispatcher:
     def __init__(self) -> None:
         self.calls = 0

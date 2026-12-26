@@ -104,8 +104,6 @@ COMPARISON_SYSTEM_PROMPT = (
 
 MAX_SUB_QUERIES = 4
 
-MIN_EVENT_INTERVAL_S = 2.0
-
 HEARTBEAT_MIN_INTERVAL_S = 1.0
 
 CLIENT_ERROR_MESSAGE = "The answer pipeline failed. Please try again."
@@ -163,7 +161,6 @@ class QueryPipeline:
         self._llm_client = llm_client
         self._conversation = ConversationMemory(llm_client)
         self._arag_router = arag_router
-        self._last_publish_at: float | None = None
         self._lease_active = False
         self._lease_lost = asyncio.Event()
         self._answer_generator = AnswerGenerator(
@@ -354,13 +351,11 @@ class QueryPipeline:
                                 )
                             ]
                         },
-                        throttle=False,
                     )
                     await self._publish(
                         assistant_message_id,
                         "content_parts",
                         {"parts": []},
-                        throttle=False,
                     )
                 else:
                     terminal = await self._mark_message_failed(
@@ -952,16 +947,7 @@ class QueryPipeline:
         message_id,
         event: str,
         data: Mapping[str, object],
-        throttle: bool = True,
     ) -> None:
-        await self._raise_if_attempt_stale(message_id)
-        if throttle:
-            now = perf_counter()
-            if self._last_publish_at is not None:
-                elapsed = now - self._last_publish_at
-                if elapsed < MIN_EVENT_INTERVAL_S:
-                    await asyncio.sleep(MIN_EVENT_INTERVAL_S - elapsed)
-            self._last_publish_at = perf_counter()
         await self._raise_if_attempt_stale(message_id)
 
         channel = message_events_channel(message_id)
