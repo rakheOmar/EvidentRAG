@@ -107,9 +107,7 @@ def _added(session: _AnswerSession, model: type) -> list[object]:
 
 
 def _content_events(publisher: _RecordingPublisher) -> list[dict[str, object]]:
-    return [
-        data for _, event, data in publisher.events if event == "content_parts"
-    ]
+    return [data for _, event, data in publisher.events if event == "content_parts"]
 
 
 def _parts(data: dict[str, object]) -> list[dict[str, object]]:
