@@ -187,6 +187,40 @@ def _make_graph() -> tuple[
 
 
 @pytest.mark.asyncio
+async def test_batch_answers_bound_queries_and_reject_foreign_rows_across_batches() -> None:
+    _, answer, evidence, one, two, missing = _make_graph()
+    retrieved = [one, *(uuid.uuid4() for _ in range(498)), two, missing]
+    candidates = [uuid.uuid4() for _ in range(501)]
+    answer.extra = {"retrieved_evidence_ids": [str(eid) for eid in retrieved]}
+    answer.reasoning_trace = [
+        {
+            "type": "retrieval",
+            "candidates": [
+                {"evidence_id": str(eid)} for eid in [two, *candidates, one]
+            ],
+        }
+    ]
+    session = _AnswerGraphSession(
+        answer, evidence, owned_evidence_ids={one, candidates[-1]}
+    )
+    responses = await _build_answer_responses(session, [answer], owner_id="demo-owner")
+
+    assert [len(ids) for ids in session.requested_ids] == [500, 1, 500, 1]
+    result = responses[answer.message_id]
+    assert [item.id for item in result.evidence] == [one]
+    assert [segment.evidence_ids for segment in result.segments] == [[one], []]
+    assert result.reasoning_trace == [
+        {
+            "type": "retrieval",
+            "candidates": [
+                {"evidence_id": str(candidates[-1])},
+                {"evidence_id": str(one)},
+            ],
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_batch_answers_share_owned_rows_but_keep_individual_metadata() -> None:
     _, first, evidence, one, two, missing = _make_graph()
     candidate = uuid.uuid4()
