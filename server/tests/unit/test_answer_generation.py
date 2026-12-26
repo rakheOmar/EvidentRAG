@@ -22,16 +22,15 @@ from app.infrastructure.llm.context_manager import ContextManager
 
 class _RecordingPublisher:
     def __init__(self) -> None:
-        self.events: list[tuple[object, str, dict[str, object], bool]] = []
+        self.events: list[tuple[object, str, dict[str, object]]] = []
 
     async def __call__(
         self,
         message_id,
         event: str,
         data,
-        throttle: bool = True,
     ) -> None:
-        self.events.append((message_id, event, dict(data), throttle))
+        self.events.append((message_id, event, dict(data)))
 
 
 class _AnswerSession:
@@ -107,11 +106,9 @@ def _added(session: _AnswerSession, model: type) -> list[object]:
     return [obj for obj in session.added if isinstance(obj, model)]
 
 
-def _content_events(publisher: _RecordingPublisher) -> list[tuple[dict, bool]]:
+def _content_events(publisher: _RecordingPublisher) -> list[dict[str, object]]:
     return [
-        (data, throttle)
-        for _message_id, event, data, throttle in publisher.events
-        if event == "content_parts"
+        data for _, event, data in publisher.events if event == "content_parts"
     ]
 
 
@@ -120,7 +117,7 @@ def _parts(data: dict[str, object]) -> list[dict[str, object]]:
 
 
 @pytest.mark.asyncio
-async def test_streams_unthrottled_events_and_persists_answer_and_segments() -> None:
+async def test_streams_events_and_persists_answer_and_segments() -> None:
     evidence = _evidence(extra={"kind": "visual", "asset_key": "img/page1.png"})
     eid = str(evidence.id)
     session = _AnswerSession([evidence])
@@ -155,8 +152,7 @@ async def test_streams_unthrottled_events_and_persists_answer_and_segments() -> 
 
     events = _content_events(publisher)
     assert events
-    assert all(throttle is False for _data, throttle in events)
-    first_parts = _parts(events[0][0])
+    first_parts = _parts(events[0])
     assert first_parts[0] == {"type": "reasoning", "text": "Generating Answer..."}
     assert first_parts[1]["type"] == "text"
     assert trace == [{"type": "step", "text": "Generating Answer..."}]
@@ -221,7 +217,7 @@ async def test_retries_unparseable_output_before_persisting() -> None:
             "type": "reasoning",
             "text": "Formatting the answer...",
         }
-        for data, _throttle in _content_events(publisher)
+        for data in _content_events(publisher)
     )
     assert len(_added(session, Answer)) == 1
 
@@ -242,7 +238,7 @@ async def test_coalesces_fast_chunks_but_publishes_final_snapshot(monkeypatch) -
 
     events = _content_events(publisher)
     assert len(events) == 2
-    assert _parts(events[-1][0])[-1]["text"] == "Answer"
+    assert _parts(events[-1])[-1]["text"] == "Answer"
 
 
 @pytest.mark.asyncio
@@ -322,7 +318,7 @@ async def test_context_answer_streams_and_persists_without_evidence() -> None:
     assert payload["full_text"] == "From memory."
     assert llm.calls[0][1]["content"] == "Question: What did I ask?\n\nThread summary"
     assert llm.calls[0][0]["content"] == "CONTEXT PROMPT"
-    assert _parts(_content_events(publisher)[0][0])[0] == {
+    assert _parts(_content_events(publisher)[0])[0] == {
         "type": "reasoning",
         "text": "Generating Answer from thread memory...",
     }
