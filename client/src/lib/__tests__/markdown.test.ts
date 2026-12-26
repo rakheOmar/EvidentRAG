@@ -54,3 +54,19 @@ describe("requiresFullWidthHighlight", () => {
 		expect(requiresFullWidthHighlight(markdown)).toBe(false);
 	});
 });
+
+describe("image syntax", () => {
+	it.each([
+		["![alt](url)", true],
+		["![](url)", true],
+		["![nested ![alt](url)", true],
+		["![alt]x ![other](url)", true],
+		["![alt](unfinished", false],
+		["![alt]x", false],
+		["![".repeat(16000), false],
+		[`${"![".repeat(16000)}]x`, false],
+		["![x](".repeat(8000), false],
+	])("recognizes image syntax", (text, expected) => {
+		expect(hasRichMarkdown(text)).toBe(expected);
+	});
+});
