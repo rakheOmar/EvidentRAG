@@ -1033,6 +1033,7 @@ async def test_cleanup_batches_across_sources_and_preserves_failures(
     )
     context = {
         **_runtime_context(session_factory=Session, qdrant_store=Store()),
+        "settings": SimpleNamespace(ingestion=SimpleNamespace(audit_retention_days=7)),
         "document_storage": Storage(),
     }
     if cancel:
