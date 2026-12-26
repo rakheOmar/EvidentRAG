@@ -505,10 +505,7 @@ async def _submit_thread_turn(
     action: str,
 ) -> ThreadTurnResponse:
     outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
-    durable_available = outbox_dispatch is not None and getattr(
-        outbox_dispatch, "available", False
-    )
-    if not durable_available:
+    if outbox_dispatch is None or not getattr(outbox_dispatch, "available", False):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"message": "Message processing is unavailable"},
