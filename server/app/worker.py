@@ -364,19 +364,13 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
         runtime = ctx["runtime"]
         storage = ctx["document_storage"]
         async with runtime.session_factory() as session:
-            sources = await session.scalars(
-                select(Source).where(
-                    Source.deleted_at.is_not(None), Source.deleted_at <= cutoff
-                )
-            )
-            source_documents = []
-            for source in sources:
-                documents = list(
-                    await session.scalars(
-                        select(Document).where(Document.source_id == source.id)
+            sources = list(
+                await session.scalars(
+                    select(Source).where(
+                        Source.deleted_at.is_not(None), Source.deleted_at <= cutoff
                     )
                 )
-                source_documents.append((source, documents))
+            )
 
             failed_sources = set()
             pending = []
@@ -408,14 +402,17 @@ async def cleanup_deleted_documents(ctx: dict) -> None:
                     await session.delete(document)
                 pending.clear()
 
-            for source, documents in source_documents:
+            for source in sources:
+                documents = await session.scalars(
+                    select(Document).where(Document.source_id == source.id)
+                )
                 for document in documents:
                     pending.append((source, document))
                     if len(pending) == 32:
                         await clean_batch()
             if pending:
                 await clean_batch()
-            for source, _ in source_documents:
+            for source in sources:
                 if source.id not in failed_sources:
                     deleted_sources += 1
                     await session.delete(source)
