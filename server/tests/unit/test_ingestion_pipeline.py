@@ -12,10 +12,98 @@ import pytest
 
 from app.application.ingestion.pipeline import (
     DocumentIngestionPipeline,
+    ExtractedVisual,
     _extract_docling_chunks,
     _nearest_text_chunk_index,
     _processing_lease_active,
 )
+
+
+@pytest.mark.asyncio
+async def test_caption_visuals_limits_concurrency_and_preserves_order(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("app.application.ingestion.pipeline._CAPTION_CONCURRENCY", 2)
+    pipeline = DocumentIngestionPipeline(
+        session_factory=None,
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=None,
+        storage=None,
+    )
+    active = 0
+    maximum = 0
+
+    async def caption(image: bytes) -> str | None:
+        nonlocal active, maximum
+        active += 1
+        maximum = max(maximum, active)
+        await asyncio.sleep(0.001 if image == b"0" else 0)
+        active -= 1
+        return None if image == b"1" else image.decode()
+
+    monkeypatch.setattr(pipeline, "_caption_image", caption)
+    visuals = [ExtractedVisual(str(i).encode(), i, None) for i in range(5)]
+    assert await pipeline._caption_visuals(visuals) == ["0", None, "2", "3", "4"]
+    assert maximum == 2
+    assert await pipeline._caption_visuals([]) == []
+
+
+@pytest.mark.asyncio
+async def test_caption_visuals_propagates_failure(monkeypatch) -> None:
+    pipeline = DocumentIngestionPipeline(
+        session_factory=None,
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=None,
+        storage=None,
+    )
+
+    async def fail(_image: bytes) -> str | None:
+        raise RuntimeError("model failed")
+
+    monkeypatch.setattr(pipeline, "_caption_image", fail)
+    with pytest.raises(RuntimeError, match="model failed"):
+        await pipeline._caption_visuals([ExtractedVisual(b"x", 1, None)])
+
+
+@pytest.mark.asyncio
+async def test_caption_visuals_cancellation_stops_active_and_waiting_calls(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("app.application.ingestion.pipeline._CAPTION_CONCURRENCY", 2)
+    pipeline = DocumentIngestionPipeline(
+        session_factory=None,
+        embedding_client=None,
+        llm_client=None,
+        qdrant_store=None,
+        storage=None,
+    )
+    started = 0
+    cancelled = 0
+    ready = asyncio.Event()
+
+    async def caption(_image: bytes) -> str | None:
+        nonlocal started, cancelled
+        started += 1
+        if started == 2:
+            ready.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled += 1
+            raise
+        return None
+
+    monkeypatch.setattr(pipeline, "_caption_image", caption)
+    task = asyncio.create_task(
+        pipeline._caption_visuals([ExtractedVisual(b"x", 1, None)] * 5)
+    )
+    await asyncio.wait_for(ready.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert started == cancelled == 2
 
 
 class _SessionContext:
