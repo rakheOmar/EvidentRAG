@@ -19,7 +19,9 @@ def auth_client(client, monkeypatch):
 
     monkeypatch.setattr(threads, "_generate_thread_title", title_without_provider)
     monkeypatch.setattr(
-        client.app.state, "outbox_dispatch", SimpleNamespace(available=True)
+        client.app.state,
+        "outbox_dispatch",
+        SimpleNamespace(available=True, wake=lambda: None),
     )
     settings = client.app.state.settings
     client.app.state.settings = replace(

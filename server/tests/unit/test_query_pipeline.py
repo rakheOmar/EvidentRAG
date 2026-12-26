@@ -23,13 +23,6 @@ from app.infrastructure.db.models import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _disable_event_throttling(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "app.application.query_pipeline.query_pipeline.MIN_EVENT_INTERVAL_S", 0.0
-    )
-
-
 class _AssistantMessageLike(Protocol):
     id: uuid.UUID
     role: str
@@ -56,7 +49,7 @@ class _FakeSession:
         self._assistant_message_id = assistant_message.id
         self.committed_statuses: list[str] = []
         self.added_objects: list[object] = []
-        self.execute_values: list[Message] = [self.user_message]
+        self.execute_values: list[tuple[str, str, str | None]] = []
         self.fail_commit_at: int | None = None
         self.commit_attempts = 0
         self.rollback_calls = 0
@@ -187,18 +180,6 @@ class _CancellingRedis(_FakeRedis):
 
     async def exists(self, key: str) -> int:
         return int(len(self.published) >= self._cancel_after)
-
-
-class _DelayedCancelRedis(_FakeRedis):
-    """Report cancellation on the check after the first one."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._checks = 0
-
-    async def exists(self, key: str) -> int:
-        self._checks += 1
-        return int(self._checks > 1)
 
 
 class _FragileAssistantMessage:
@@ -646,7 +627,7 @@ async def test_query_pipeline_answers_conversation_route_from_thread_memory() ->
     session = _FakeSession(
         thread, user_message, cast(_AssistantMessageLike, assistant_message)
     )
-    session.execute_values = [prior_user, user_message]
+    session.execute_values = [(prior_user.role, prior_user.content_text, None)]
     redis = _FakeRedis()
     llm = _FakeStreamingLLM(
         '[{"text":"Your last question was \\"What is BERT?\\".","evidence_ids":[]}]'
@@ -1995,37 +1976,23 @@ async def test_cancelled_message_stops_publishing_after_marker_appears() -> None
 
 
 @pytest.mark.asyncio
-async def test_cancellation_during_publish_throttle_prevents_the_event() -> None:
-    from time import perf_counter
+async def test_progress_and_done_publish_without_sleep(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
 
     from app.application.query_pipeline.query_pipeline import QueryPipeline
-    from app.infrastructure.db.job_lifecycle import JobLease, StaleJobAttemptError
 
-    thread, user_message, assistant_message = _make_thread_messages()
-    session = _FakeSession(
-        thread, user_message, cast(_AssistantMessageLike, assistant_message)
-    )
-    redis = _DelayedCancelRedis()
-    pipeline = QueryPipeline(
-        session_factory=_FakeSessionFactory(session),
-        redis=redis,
-        llm_client=_FakeStreamingLLM('[{"text":"Hello world."}]'),
-        arag_router=_FakeConversationRouter(),
-    )
-    pipeline._last_publish_at = perf_counter()
-    lease = JobLease(
-        job_id=uuid.uuid4(),
-        token=uuid.uuid4(),
-        attempt=1,
-        lease_until=datetime.now(UTC) + timedelta(seconds=60),
-        max_attempts=3,
-        lease_seconds=60,
-    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    redis = _FakeRedis()
+    pipeline = QueryPipeline(session_factory=None, redis=redis)
+    message_id = uuid.uuid4()
+    events = ["route_selected", "content_parts", "done"]
 
-    with pytest.raises(StaleJobAttemptError):
-        await pipeline.run(assistant_message.id, lease=lease)
+    for event in events:
+        await pipeline._publish(message_id, event, {})
 
-    assert redis.published == []
+    sleep.assert_not_awaited()
+    assert [json.loads(raw)["event"] for _, raw in redis.published] == events
 
 
 @pytest.mark.asyncio

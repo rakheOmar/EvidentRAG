@@ -3,9 +3,8 @@ from __future__ import annotations
 from typing import TypedDict
 
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 
-from app.infrastructure.db.models import Message, Thread
+from app.infrastructure.db.models import Answer, Message, Thread
 
 
 class ConversationContext(TypedDict):
@@ -50,34 +49,24 @@ class ConversationMemory:
         thread: Thread,
         user_message: Message,
     ) -> ConversationContext:
-        messages = (
-            await session.execute(
-                select(Message)
-                .options(selectinload(Message.answer))
-                .where(
-                    Message.thread_id == thread.id,
-                    Message.position <= user_message.position,
-                )
-                .order_by(Message.position)
+        # Conversation answers need the full transcript, but never retrieval traces.
+        messages = await session.execute(
+            select(Message.role, Message.content_text, Answer.full_text)
+            .outerjoin(Message.answer)
+            .where(
+                Message.thread_id == thread.id,
+                Message.position < user_message.position,
             )
-        ).scalars()
-        prior_messages = [
-            message for message in messages if message.id != user_message.id
-        ]
+            .order_by(Message.position)
+        )
 
         transcript_lines: list[str] = []
-        for message in prior_messages:
-            if message.role == "assistant":
-                content = (
-                    message.answer.full_text
-                    if message.answer is not None
-                    else message.content_text
-                )
-            else:
-                content = message.content_text
+        for role, content, answer_text in messages:
+            if role == "assistant" and answer_text is not None:
+                content = answer_text
             if not content.strip():
                 continue
-            transcript_lines.append(f"{message.role.title()}: {content.strip()}")
+            transcript_lines.append(f"{role.title()}: {content.strip()}")
 
         recent_lines = transcript_lines[-RECENT_TURN_LIMIT:]
         context_prefix = ""

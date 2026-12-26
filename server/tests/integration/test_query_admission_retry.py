@@ -12,6 +12,9 @@ from app.infrastructure.db.models import JobRecord
 class _AvailableDispatch:
     available = True
 
+    def wake(self) -> None:
+        pass
+
 
 @pytest.mark.integration
 def test_query_admission_retains_capacity_across_retry_until_terminal(client) -> None:

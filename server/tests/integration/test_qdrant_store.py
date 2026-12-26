@@ -48,6 +48,41 @@ async def test_document_point_verification_requires_named_dense_vector() -> None
 
 
 @pytest.mark.integration
+async def test_batch_eligibility_only_changes_requested_documents() -> None:
+    url = os.getenv("TEST_QDRANT_URL", ":memory:")
+    client = AsyncQdrantClient(url)
+    store = QdrantStore(QdrantSettings(url, f"test_{uuid4().hex}", 3), client)
+    first, second, unrelated = (str(uuid4()) for _ in range(3))
+    try:
+        await store.ensure_collection()
+        await store.upsert_evidence(
+            [
+                EvidenceVectorRecord(
+                    evidence_id=str(uuid4()),
+                    document_id=document_id,
+                    source_id=str(uuid4()),
+                    owner_id="test-owner",
+                    eligible=False,
+                    dense_vector=[1.0, 0.0, 0.0],
+                    sparse_text="test",
+                )
+                for document_id in (first, first, second, unrelated)
+            ]
+        )
+        await store.set_documents_eligibility([first, second], True)
+        await store.set_documents_eligibility([], True)
+        points, _ = await client.scroll(store.collection)
+        assert len(points) == 4
+        for point in points:
+            assert point.payload
+            expected = point.payload["document_id"] != unrelated
+            assert point.payload["eligible"] is expected
+    finally:
+        await client.delete_collection(store.collection)
+        await store.close()
+
+
+@pytest.mark.integration
 async def test_eligible_evidence_is_retrievable_from_qdrant() -> None:
     url = os.getenv("TEST_QDRANT_URL")
     if not url:
