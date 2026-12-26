@@ -56,7 +56,7 @@ class _FakeSession:
         self._assistant_message_id = assistant_message.id
         self.committed_statuses: list[str] = []
         self.added_objects: list[object] = []
-        self.execute_values: list[Message] = [self.user_message]
+        self.execute_values: list[tuple[str, str, str | None]] = []
         self.fail_commit_at: int | None = None
         self.commit_attempts = 0
         self.rollback_calls = 0
@@ -646,7 +646,7 @@ async def test_query_pipeline_answers_conversation_route_from_thread_memory() ->
     session = _FakeSession(
         thread, user_message, cast(_AssistantMessageLike, assistant_message)
     )
-    session.execute_values = [prior_user, user_message]
+    session.execute_values = [(prior_user.role, prior_user.content_text, None)]
     redis = _FakeRedis()
     llm = _FakeStreamingLLM(
         '[{"text":"Your last question was \\"What is BERT?\\".","evidence_ids":[]}]'
