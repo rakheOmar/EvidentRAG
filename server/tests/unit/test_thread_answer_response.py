@@ -187,7 +187,9 @@ def _make_graph() -> tuple[
 
 
 @pytest.mark.asyncio
-async def test_batch_answers_bound_queries_and_reject_foreign_rows_across_batches() -> None:
+async def test_batch_answers_bound_queries_and_reject_foreign_rows_across_batches() -> (
+    None
+):
     _, answer, evidence, one, two, missing = _make_graph()
     retrieved = [one, *(uuid.uuid4() for _ in range(498)), two, missing]
     candidates = [uuid.uuid4() for _ in range(501)]
