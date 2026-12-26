@@ -890,8 +890,10 @@ async def test_cleanup_deleted_documents_removes_expired_source_documents(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("drop_batch", [False, True])
 async def test_reconcile_document_eligibility_excludes_deleted_sources(
     monkeypatch,
+    drop_batch: bool,
 ) -> None:
     from datetime import UTC, datetime
 
@@ -904,7 +906,9 @@ async def test_reconcile_document_eligibility_excludes_deleted_sources(
     deleted_source_doc = SimpleNamespace(
         id=uuid.uuid4(), status="ready", is_current=True
     )
-    eligibility_calls: list[tuple[str, bool]] = []
+    batches: list[tuple[list[str], bool]] = []
+    retries: list[tuple[str, bool]] = []
+    event: dict[str, object] = {}
 
     class FakeSession:
         async def __aenter__(self):
@@ -921,14 +925,23 @@ async def test_reconcile_document_eligibility_excludes_deleted_sources(
             ]
 
     class FakeQdrantStore:
+        async def set_documents_eligibility(
+            self, document_ids: list[str], eligible: bool
+        ) -> None:
+            batches.append((document_ids, eligible))
+            if drop_batch and not eligible:
+                raise ConnectionError
+
         async def set_document_eligibility(
             self, document_id: str, eligible: bool
         ) -> None:
-            eligibility_calls.append((document_id, eligible))
+            retries.append((document_id, eligible))
+            if document_id == str(stale_doc.id):
+                raise ConnectionError
 
     class FakeJobObservability:
         def __init__(self, job_name, identity, trace_context) -> None:
-            self.wide_event = {"event": job_name, **identity}
+            self.wide_event = event
 
         def __enter__(self):
             return self.wide_event
@@ -945,11 +958,22 @@ async def test_reconcile_document_eligibility_excludes_deleted_sources(
         )
     )
 
-    assert eligibility_calls == [
-        (str(current_doc.id), True),
-        (str(stale_doc.id), False),
-        (str(deleted_source_doc.id), False),
+    assert batches == [
+        ([str(stale_doc.id), str(deleted_source_doc.id)], False),
+        ([str(current_doc.id)], True),
     ]
+    if drop_batch:
+        assert retries == [
+            (str(stale_doc.id), False),
+            (str(deleted_source_doc.id), False),
+        ]
+        assert event["reconciled_documents"] == 2
+        assert event["failed_documents"] == 1
+        assert event["outcome"] == "degraded"
+    else:
+        assert retries == []
+        assert event["reconciled_documents"] == 3
+        assert event["failed_documents"] == 0
 
 
 def test_importing_worker_has_no_settings_or_logging_side_effects(

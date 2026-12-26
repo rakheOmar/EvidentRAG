@@ -13,6 +13,7 @@ from qdrant_client.http.models import (
     Filter,
     Fusion,
     FusionQuery,
+    MatchAny,
     MatchValue,
     Modifier,
     PayloadSchemaType,
@@ -221,6 +222,24 @@ class QdrantStore:
                 must=[
                     FieldCondition(
                         key=PAYLOAD_DOCUMENT_ID, match=MatchValue(value=document_id)
+                    )
+                ]
+            ),
+            wait=True,
+        )
+
+    async def set_documents_eligibility(
+        self, document_ids: list[str], eligible: bool
+    ) -> None:
+        if not document_ids:
+            return
+        await self._client.set_payload(
+            self._collection,
+            payload={PAYLOAD_ELIGIBLE: eligible},
+            points=Filter(
+                must=[
+                    FieldCondition(
+                        key=PAYLOAD_DOCUMENT_ID, match=MatchAny(any=document_ids)
                     )
                 ]
             ),
