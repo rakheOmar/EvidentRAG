@@ -240,6 +240,14 @@ class Evidence(Base):
 
 class Thread(Base):
     __tablename__ = "threads"
+    __table_args__ = (
+        Index(
+            "ix_threads_owner_updated_created",
+            "owner_id",
+            text("updated_at DESC"),
+            text("created_at DESC"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
