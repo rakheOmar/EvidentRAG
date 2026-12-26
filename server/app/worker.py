@@ -7,8 +7,9 @@ import signal
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
@@ -55,6 +56,9 @@ from app.infrastructure.messaging.rabbitmq_consumer import (
     create_rabbitmq_consumers,
 )
 from app.infrastructure.storage.local import LocalDocumentStorage
+
+if TYPE_CHECKING:
+    from app.infrastructure.qdrant.client import QdrantStore
 
 settings: Settings | None = None
 
@@ -409,9 +413,36 @@ async def reconcile_job_leases(ctx: dict) -> None:
         event["outcome"] = "success"
 
 
+async def _reconcile_eligibility_batch(
+    store: QdrantStore, ids: list[str], eligible: bool
+) -> int:
+    """Return the number of documents still failing after individual retries."""
+    try:
+        await store.set_documents_eligibility(ids, eligible)
+        return 0
+    except Exception as exc:  # noqa: BLE001 - retry the idempotent write per document
+        record_degradation(
+            "document_eligibility_batch",
+            batch_size=len(ids),
+            error_type=type(exc).__name__,
+        )
+
+    failures = 0
+    for document_id in ids:
+        try:
+            await store.set_document_eligibility(document_id, eligible)
+        except Exception as exc:  # noqa: BLE001 - continue reconciliation
+            failures += 1
+            record_degradation(
+                "document_eligibility_reconciliation",
+                document_id=document_id,
+                error_type=type(exc).__name__,
+            )
+    return failures
+
+
 async def reconcile_document_eligibility(ctx: dict) -> None:
     with _job_observability("document_eligibility_reconciliation", {}, None) as event:
-        reconciled = 0
         failures = 0
         runtime = ctx["runtime"]
         async with runtime.session_factory() as session:
@@ -422,21 +453,17 @@ async def reconcile_document_eligibility(ctx: dict) -> None:
                     )
                 )
             )
-        for document, source in rows:
-            eligible = document_is_retrievable(document, source)
-            try:
-                await runtime.qdrant_store.set_document_eligibility(
-                    str(document.id), eligible
-                )
-                reconciled += 1
-            except Exception as exc:  # noqa: BLE001 - reconcile remaining documents after failure
-                failures += 1
-                record_degradation(
-                    "document_eligibility_reconciliation",
-                    document_id=str(document.id),
-                    error_type=type(exc).__name__,
-                )
-        event["reconciled_documents"] = reconciled
+        for batch in batched(rows, 128):
+            groups: dict[bool, list[str]] = {False: [], True: []}
+            for document, source in batch:
+                eligible = document_is_retrievable(document, source)
+                groups[eligible].append(str(document.id))
+            for eligible, ids in groups.items():
+                if ids:
+                    failures += await _reconcile_eligibility_batch(
+                        runtime.qdrant_store, ids, eligible
+                    )
+        event["reconciled_documents"] = len(rows) - failures
         event["failed_documents"] = failures
         event["outcome"] = "degraded" if failures else "success"
 

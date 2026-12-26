@@ -76,11 +76,12 @@ export function createPacedSnapshot(
 			incomingRate =
 				incomingRate === 0 ? sample : incomingRate * 0.7 + sample * 0.3;
 			lastReceivedAt = now;
-			const common = Math.min(displayed.length, snapshot.length);
-			let prefix = 0;
-			while (prefix < common && displayed[prefix] === snapshot[prefix])
-				prefix += 1;
-			if (prefix !== displayed.length) {
+			// Most snapshots append text. Only scan for a divergence on revisions.
+			if (snapshot.slice(0, displayed.length) !== displayed) {
+				const common = Math.min(displayed.length, snapshot.length);
+				let prefix = 0;
+				while (prefix < common && displayed[prefix] === snapshot[prefix])
+					prefix += 1;
 				displayed = snapshot.slice(0, prefix);
 				cancelTimer();
 			}
