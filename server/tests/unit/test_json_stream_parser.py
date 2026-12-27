@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 
@@ -165,6 +167,74 @@ def test_get_accumulated_text_preserves_markdown_block_boundaries() -> None:
     )
 
 
+def test_get_accumulated_text_joins_consecutive_table_row_segments() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+    parser.feed(
+        '[{"text":"## Comparison","evidence_ids":[]},'
+        '{"text":"| Feature | A | B |","evidence_ids":[]},'
+        '{"text":"| --- | --- | --- |","evidence_ids":[]},'
+        '{"text":"| Masking | Causal | Bidirectional |","evidence_ids":["e1"]},'
+        '{"text":"| Tasks | Translation | QA |","evidence_ids":["e2"]},'
+        '{"text":"Summary follows.","evidence_ids":[]}]'
+    )
+
+    assert parser.get_accumulated_text() == (
+        "## Comparison\n\n"
+        "| Feature | A | B |\n"
+        "| --- | --- | --- |\n"
+        "| Masking | Causal | Bidirectional |\n"
+        "| Tasks | Translation | QA |\n\n"
+        "Summary follows."
+    )
+
+
+def test_get_accumulated_text_preserves_boundaries_between_complete_tables() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+    parser.feed(
+        '[{"text":"| A | B |\\n| --- | --- |\\n| 1 | 2 |","evidence_ids":["e1"]},'
+        '{"text":"\\n| C | D | E |\\n| --- | --- | --- |\\n| 3 | 4 | 5 |\\n","evidence_ids":["e2"]}]'
+    )
+
+    assert parser.get_accumulated_text() == (
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"
+        "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |\n"
+    )
+
+
+def test_get_accumulated_text_separates_split_table_after_complete_table() -> None:
+    from app.application.query_pipeline.json_stream_parser import join_segment_texts
+
+    assert join_segment_texts(
+        [
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "| C | D | E |",
+            "| --- | --- | --- |",
+            "| 3 | 4 | 5 |",
+        ]
+    ) == (
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"
+        "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |"
+    )
+
+
+def test_join_segment_texts_does_not_merge_table_row_after_prose() -> None:
+    from app.application.query_pipeline.json_stream_parser import join_segment_texts
+
+    assert (
+        join_segment_texts(
+            [
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nNote.",
+                "| 3 | 4 |",
+            ]
+        )
+        == "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nNote.\n\n| 3 | 4 |"
+    )
+
+
 def test_get_accumulated_text_preserves_unescaped_latex_backslashes() -> None:
     from app.application.query_pipeline.json_stream_parser import JsonStreamParser
 
@@ -266,3 +336,103 @@ def test_get_segments_handles_space_after_colon() -> None:
         {"text": "BERT stands for ", "evidence_ids": []},
         {"text": "Bidirectional Encoder", "evidence_ids": ["id1"]},
     ]
+
+
+# --- incremental streaming fast path ---
+
+
+def test_streams_long_unfinished_escaped_text_in_chunks() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    decoded = (
+        'Quote " here, slash \\ here, newline \nunicode \u2713 and emoji \U0001f600. '
+    ) * 40
+    encoded = json.dumps(decoded, ensure_ascii=True)[1:-1]
+    payload = f'[{{"text":"{encoded}","evidence_ids":["e1"]}}]'
+    parser = JsonStreamParser()
+    emitted: list[str] = []
+
+    for start in range(0, len(payload), 7):
+        emitted.extend(parser.feed(payload[start : start + 7]))
+        parser.get_accumulated_text()
+
+    assert emitted == [decoded]
+    assert parser.get_accumulated_text() == decoded
+    assert parser.get_segments() == [{"text": decoded, "evidence_ids": ["e1"]}]
+    assert parser.parse_final() == [{"text": decoded, "evidence_ids": ["e1"]}]
+
+
+def test_streams_escapes_split_at_every_character() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    decoded = 'A"B\\C\nD\u2713E\U0001f600F'
+    payload = json.dumps([{"text": decoded, "evidence_ids": ["e1"]}])
+    parser = JsonStreamParser()
+
+    for char in payload:
+        parser.feed(char)
+        parser.get_accumulated_text()
+
+    assert parser.get_accumulated_text() == decoded
+    assert parser.get_segments() == [{"text": decoded, "evidence_ids": ["e1"]}]
+
+
+def test_preserves_malformed_escapes_while_streaming_partial_text() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    latex = r"The formula is \mathbf{x}"
+    invalid_unicode = r"Bad \uZZZZ escape."
+    for text in (latex, invalid_unicode):
+        payload = f'[{{"text":"{text}","evidence_ids":[]}}]'
+        parser = JsonStreamParser()
+        emitted: list[str] = []
+
+        for char in payload:
+            emitted.extend(parser.feed(char))
+            parser.get_accumulated_text()
+
+        assert emitted == [text]
+        assert parser.get_accumulated_text() == text
+
+
+def test_malformed_backslash_newline_does_not_hide_later_segment() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+
+    assert parser.feed('[{"text":"broken\\\n') == []
+    assert parser.get_accumulated_text() == "broken\\\n"
+
+    assert parser.feed('{"text":"Recovered.","evidence_ids":["e1"]}') == ["Recovered."]
+    assert parser.get_accumulated_text() == "Recovered."
+    assert parser.get_segments() == [{"text": "Recovered.", "evidence_ids": ["e1"]}]
+
+
+def test_even_backslash_run_before_newline_is_not_fatal() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+
+    parser.feed('{"text":"line1\\\\\n')
+    assert parser.get_accumulated_text() == "line1\\\\\n"
+
+    assert parser.feed('line2"}') == ["line1\\\\\nline2"]
+    assert parser.get_accumulated_text() == "line1\\\\\nline2"
+
+
+def test_splits_key_whitespace_and_skips_invalid_key_candidate() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+
+    assert parser.feed('{"te') == []
+    assert parser.feed('xt":') == []
+    assert parser.feed('   "Hel') == []
+    assert parser.get_accumulated_text() == "Hel"
+    assert parser.feed('lo."}') == ["Hello."]
+    assert parser.get_accumulated_text() == "Hello."
+
+    invalid_then_valid = JsonStreamParser()
+    assert invalid_then_valid.feed('{"text": 123, "text":"Ok."}') == ["Ok."]
+    assert invalid_then_valid.get_accumulated_text() == "Ok."
+    assert invalid_then_valid.get_segments() == [{"text": "Ok.", "evidence_ids": []}]

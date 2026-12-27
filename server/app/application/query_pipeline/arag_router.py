@@ -56,6 +56,9 @@ Return a JSON object with:
 """
 
 
+MAX_SUB_QUERIES = 4
+
+
 @dataclass
 class RoutingResult:
     route: str = "simple"
@@ -96,11 +99,20 @@ class AragRouter:
                 ):
                     routing_context["invalid_route"] = route
                     route = "simple"
-                sub_queries = [
-                    str(sq)
-                    for sq in parsed.get("sub_queries", [])
-                    if isinstance(sq, str)
-                ]
+                raw_sub_queries = parsed.get("sub_queries", [])
+                if isinstance(raw_sub_queries, list):
+                    sub_queries = []
+                    for sq in raw_sub_queries:
+                        if not isinstance(sq, str):
+                            continue
+                        stripped = sq.strip()
+                        if not stripped:
+                            continue
+                        sub_queries.append(stripped)
+                        if len(sub_queries) >= MAX_SUB_QUERIES:
+                            break
+                else:
+                    sub_queries = []
                 routing_context["route"] = route
                 routing_context["sub_query_count"] = len(sub_queries)
                 routing_context["outcome"] = "success"

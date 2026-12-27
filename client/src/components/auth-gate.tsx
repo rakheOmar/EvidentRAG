@@ -20,6 +20,40 @@ import { clearMessageEvidence } from "@/lib/evidence-store";
 import { clearMessageSegments } from "@/lib/segments-store";
 
 const AUTH_CHANGE_STORAGE_KEY = "evidentrag-auth-change";
+const inputClassName =
+	"h-8 w-full rounded-[6px] bg-[#161616] px-2 font-[440] shadow-[0_-0.5px_0_rgb(255_255_255/0.06),0_0_0_0.5px_rgb(255_255_255/0.16)] outline-none placeholder:text-[#808080] focus:ring-1 focus:ring-[#6688dd]";
+
+function PasswordField({ signup }: { signup: boolean }) {
+	const [visible, setVisible] = useState(false);
+
+	return (
+		<div>
+			<label className="mb-2 block font-[530]" htmlFor="auth-password">
+				Password
+			</label>
+			<div className="relative">
+				<input
+					aria-describedby={signup ? "password-requirements" : undefined}
+					autoComplete={signup ? "new-password" : "current-password"}
+					className={`${inputClassName} pr-14`}
+					id="auth-password"
+					name="password"
+					placeholder="••••••••••••"
+					required
+					type={visible ? "text" : "password"}
+				/>
+				<button
+					aria-label={visible ? "Hide password" : "Show password"}
+					className="absolute inset-y-0 right-0 px-3 text-xs font-[530] text-[#aeaeae] hover:text-white"
+					onClick={() => setVisible(!visible)}
+					type="button"
+				>
+					{visible ? "Hide" : "Show"}
+				</button>
+			</div>
+		</div>
+	);
+}
 
 function announceAuthChange() {
 	try {
@@ -37,6 +71,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	const [user, setUser] = useState<AuthenticatedUser | null>(null);
 	const [restoring, setRestoring] = useState(true);
 	const [busy, setBusy] = useState(false);
+	const [signup, setSignup] = useState(false);
 	const [error, setError] = useState("");
 	const [focusValidationFailed, setFocusValidationFailed] = useState(false);
 
@@ -126,11 +161,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		const data = new FormData(event.currentTarget);
 		const username = String(data.get("username") ?? "");
 		const password = String(data.get("password") ?? "");
-		const submitter = (event.nativeEvent as SubmitEvent).submitter;
-		const action =
-			submitter instanceof HTMLButtonElement ? submitter.value : "login";
 		setError("");
-		if (action === "register") {
+		if (signup) {
 			if (
 				username.length < 3 ||
 				username.length > 32 ||
@@ -150,11 +182,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
 		setBusy(true);
 		identityCheck.current += 1;
 		try {
-			const authenticated =
-				action === "register"
-					? await register(username, password)
-					: await login(username, password);
+			const authenticated = signup
+				? await register(username, password)
+				: await login(username, password);
 			identityCheck.current += 1;
+			setSignup(false);
 			setRestoring(false);
 			clearPrivateState();
 			setUser(authenticated);
@@ -187,89 +219,69 @@ export function AuthGate({ children }: { children: ReactNode }) {
 	if (restoring && !user) return <p role="status">Restoring session…</p>;
 	if (!user) {
 		return (
-			<main className="relative flex min-h-screen items-center justify-center overflow-hidden bg-[#101112] px-5 py-12 text-[#f5f5f3]">
-				<div
-					aria-hidden="true"
-					className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_0%,rgba(255,255,255,0.08),transparent_55%)]"
+			<main className="flex min-h-dvh flex-col items-center justify-center gap-8 bg-[#080808] p-6 text-[13px] leading-4 font-[440] tracking-[-0.04px] text-[#fafafa] scheme-dark">
+				<img
+					alt=""
+					className="h-[50px] w-auto"
+					height={639}
+					src="/brand/icon_dark.png"
+					width={500}
 				/>
-				<section className="relative w-full max-w-[420px] rounded-xl border border-white/10 bg-[#171819] p-7 shadow-2xl shadow-black/30 sm:p-9">
-					<a
-						className="mb-9 inline-flex items-center gap-2 text-sm font-semibold tracking-tight text-white"
-						href="/"
+				<form className="flex w-full max-w-80 flex-col gap-6" onSubmit={submit}>
+					<h1
+						className="text-center text-[15px] leading-5 font-[530] motion-safe:animate-in motion-safe:fade-in"
+						key={signup ? "signup" : "login"}
 					>
-						<span
-							aria-hidden="true"
-							className="grid size-7 place-items-center rounded-md bg-white text-sm font-bold text-[#171819]"
-						>
-							E
-						</span>
-						EvidentRAG
-					</a>
-					<h1 className="mb-2 text-2xl font-semibold tracking-tight">
-						Sign in to EvidentRAG
+						{signup ? "Sign up" : "Sign in"} to EvidentRAG
 					</h1>
-					<p className="mb-7 text-sm leading-6 text-white/55">
-						Access your workspace or create an account to get started.
-					</p>
-					<p className="sr-only" id="signup-requirements">
-						To create an account: username must be 3–32 characters using only
-						letters, numbers, periods, underscores, or hyphens; password must be
-						12–1024 characters.
-					</p>
-					<form className="flex flex-col gap-5" onSubmit={submit}>
-						<label className="flex flex-col gap-2 text-sm font-medium text-white/80">
-							Username
-							<input
-								autoComplete="username"
-								className="h-11 w-full rounded-md border border-white/15 bg-[#101112] px-3 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white/45 focus:ring-2 focus:ring-white/10"
-								name="username"
-								required
-							/>
-						</label>
-						<label className="flex flex-col gap-2 text-sm font-medium text-white/80">
-							Password
-							<input
-								autoComplete="current-password"
-								className="h-11 w-full rounded-md border border-white/15 bg-[#101112] px-3 text-sm text-white outline-none transition placeholder:text-white/35 focus:border-white/45 focus:ring-2 focus:ring-white/10"
-								name="password"
-								required
-								type="password"
-							/>
-						</label>
-						<div className="mt-1 flex flex-col gap-3">
-							<button
-								className="h-11 rounded-md bg-white px-4 text-sm font-semibold text-[#111] transition hover:bg-white/90 disabled:cursor-wait disabled:opacity-60"
-								disabled={busy}
-								name="action"
-								type="submit"
-								value="login"
-							>
-								Sign in
-							</button>
-							<button
-								className="h-11 rounded-md border border-white/15 bg-white/[0.03] px-4 text-sm font-medium text-white transition hover:bg-white/[0.08] disabled:cursor-wait disabled:opacity-60"
-								disabled={busy}
-								name="action"
-								type="submit"
-								value="register"
-							>
-								Create account
-							</button>
-						</div>
-					</form>
+					<label className="flex flex-col gap-2 font-[530]">
+						Username
+						<input
+							aria-describedby={signup ? "username-requirements" : undefined}
+							autoComplete="username"
+							className={inputClassName}
+							name="username"
+							placeholder="example"
+							required
+						/>
+					</label>
+					<PasswordField key={signup ? "new" : "current"} signup={signup} />
+					{signup && (
+						<ul className="-mt-2 list-disc space-y-1 pl-5 text-[11px] leading-4 text-[#999] motion-safe:animate-in motion-safe:fade-in">
+							<li id="username-requirements">
+								Username: 3–32 letters, numbers, periods, underscores, or
+								hyphens.
+							</li>
+							<li id="password-requirements">Password: 12–1024 characters.</li>
+						</ul>
+					)}
 					{error && (
-						<p
-							className="mt-5 rounded-md border border-red-400/25 bg-red-400/10 px-3 py-2 text-sm text-red-200"
-							role="alert"
-						>
+						<p className="wrap-anywhere text-red-300" role="alert">
 							{error}
 						</p>
 					)}
-					<p className="mt-7 border-t border-white/10 pt-5 text-xs leading-5 text-white/45">
-						Username: 3–32 letters, numbers, periods, underscores, or hyphens.
-						Password: 12–1024 characters.
-					</p>
-				</section>
+					<button
+						className="h-8 rounded-[6px] bg-[#5c5c5c] bg-linear-to-b from-white/20 to-transparent font-[530] text-white shadow-[0_-0.5px_0_rgb(255_255_255/0.3),0_0_0_0.5px_rgb(255_255_255/0.4),0_1px_2px_rgb(0_0_0/0.4)] transition-colors hover:bg-[#696969] disabled:cursor-wait disabled:opacity-60"
+						disabled={busy}
+						type="submit"
+					>
+						{signup ? "Create account" : "Sign in"}
+					</button>
+				</form>
+				<p className="text-center leading-none text-[#aeaeae]">
+					{signup ? "Already have an account?" : "Don’t have an account yet?"}{" "}
+					<button
+						className="ml-0.5 font-[530] text-[#fafafa] underline decoration-white/20 underline-offset-2 hover:decoration-current disabled:cursor-wait"
+						disabled={busy}
+						onClick={() => {
+							setError("");
+							setSignup(!signup);
+						}}
+						type="button"
+					>
+						{signup ? "Sign in" : "Create account"}
+					</button>
+				</p>
 			</main>
 		);
 	}

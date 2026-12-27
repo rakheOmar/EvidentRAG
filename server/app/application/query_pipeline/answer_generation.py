@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping
 from time import perf_counter
@@ -210,26 +211,36 @@ class AnswerGenerator:
                 "content": f"Question: {question_text}\n\n{context_text}",
             },
         ]
+        reasoning_step = "Generating Answer from thread memory..."
+        last_stream_publish_at: float | None = None
+        last_stream_payload: dict[str, object] | None = None
+
+        async def publish_stream_snapshot(text: str, *, force: bool = False) -> None:
+            nonlocal last_stream_publish_at, last_stream_payload
+            now = perf_counter()
+            payload: dict[str, object] = {
+                "parts": [reasoning_part(reasoning_step), text_part(text)]
+            }
+            if (
+                not force
+                and last_stream_publish_at is not None
+                and now - last_stream_publish_at < STREAM_EVENT_INTERVAL_S
+            ):
+                return
+            if force and payload == last_stream_payload:
+                return
+            await self._publish(message.id, "content_parts", payload)
+            last_stream_publish_at = now
+            last_stream_payload = payload
 
         usage_completion = ""
         async for chunk in self._llm_client.generate_stream(messages):
             usage_completion += chunk
             parser.feed(chunk)
-            accumulated = parser.get_accumulated_text()
-            await self._publish(
-                message.id,
-                "content_parts",
-                {
-                    "parts": [
-                        reasoning_part("Generating Answer from thread memory..."),
-                        text_part(accumulated),
-                    ]
-                },
-            )
+            await publish_stream_snapshot(parser.get_accumulated_text())
+        await publish_stream_snapshot(parser.get_accumulated_text(), force=True)
         if reasoning_trace is not None:
-            reasoning_trace.append(
-                {"type": "step", "text": "Generating Answer from thread memory..."}
-            )
+            reasoning_trace.append({"type": "step", "text": reasoning_step})
 
         parsed = parser.parse_final()
         if not parsed:
@@ -255,7 +266,19 @@ class AnswerGenerator:
         reasoning_trace: list[dict[str, object]] | None = None,
         context_usage: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        valid_ids = {ev["id"] for ev in evidence_payloads}
+        valid_ids = {str(ev["id"]) for ev in evidence_payloads}
+
+        def _strip_inline_evidence_ids(text: str) -> str:
+            if not valid_ids:
+                return text
+            id_pattern = "|".join(
+                re.escape(eid) for eid in sorted(valid_ids, key=len, reverse=True)
+            )
+            token = rf"(?:ID:\s*)?(?:{id_pattern})"
+            pattern = re.compile(
+                rf"[ \t]*\[{token}(?:\s*,\s*{token})*\]", re.IGNORECASE
+            )
+            return pattern.sub("", text)
 
         def _resolve_citation(raw: object) -> str | None:
             raw_str = str(raw).strip()
@@ -271,7 +294,14 @@ class AnswerGenerator:
                 pass
             return None
 
-        full_text_parts = [str(item["text"]) for item in parsed_segments]
+        cleaned_segments = [
+            {
+                **item,
+                "text": _strip_inline_evidence_ids(str(item["text"])),
+            }
+            for item in parsed_segments
+        ]
+        full_text_parts = [str(item["text"]) for item in cleaned_segments]
         answer = Answer(
             id=uuid.uuid4(),
             message_id=message.id,
@@ -282,7 +312,7 @@ class AnswerGenerator:
 
         segment_payloads: list[dict[str, object]] = []
 
-        for segment_index, item in enumerate(parsed_segments):
+        for segment_index, item in enumerate(cleaned_segments):
             text = str(item["text"])
             raw_evidence_ids = item.get("evidence_ids", [])
             if not isinstance(raw_evidence_ids, list):

@@ -30,9 +30,9 @@ RUNTIME_KEYS = (
 
 
 def check_application_endpoints(services: dict) -> None:
-    if not {"postgres", "backend", "worker"} <= services.keys():
+    if not {"postgres", "api", "worker-query"} <= services.keys():
         raise ValueError(
-            "postgres, backend and worker containers are required to validate endpoints"
+            "postgres, api and worker-query containers are required to validate endpoints"
         )
 
     def environment(name: str) -> dict[str, str]:
@@ -51,14 +51,14 @@ def check_application_endpoints(services: dict) -> None:
         "REDIS_URL": "redis://redis:6379/0",
         "DOCUMENT_STORAGE_PATH": "/app/data/documents",
     }
-    for name in ("backend", "worker"):
+    for name in ("api", "worker-query"):
         if any(environment(name).get(key) != value for key, value in expected.items()):
             raise ValueError(f"{name} has unsupported storage endpoint configuration")
 
 
 def runtime_fingerprint(services: dict) -> str:
     configs = {}
-    for name in ("backend", "worker"):
+    for name in ("api", "worker-query"):
         if name not in services:
             raise ValueError(
                 f"missing {name} container; effective runtime settings unavailable"
@@ -69,8 +69,8 @@ def runtime_fingerprint(services: dict) -> str:
             if "=" in entry
         )
         configs[name] = {key: env.get(key) for key in RUNTIME_KEYS}
-    if configs["backend"] != configs["worker"]:
-        raise ValueError("backend and worker runtime settings differ")
+    if configs["api"] != configs["worker-query"]:
+        raise ValueError("api and worker-query runtime settings differ")
     return hashlib.sha256(json.dumps(configs, sort_keys=True).encode()).hexdigest()
 
 
@@ -162,8 +162,8 @@ def validate_manifest(baseline: Path) -> dict:
             "postgres",
             "qdrant",
             "redis",
-            "backend",
-            "worker",
+            "api",
+            "worker-query",
         } or not isinstance(manifest["code_sha256"], str):
             raise ValueError("missing compatibility information")
         for name, expected in manifest["archives"].items():
@@ -234,8 +234,8 @@ class Target:
         for service, name, destination in (
             ("postgres", "pgdata", "/var/lib/postgresql/data"),
             ("qdrant", "qdrant_storage", "/qdrant/storage"),
-            ("backend", "document_storage", "/app/data/documents"),
-            ("worker", "document_storage", "/app/data/documents"),
+            ("api", "document_storage", "/app/data/documents"),
+            ("worker-query", "document_storage", "/app/data/documents"),
         ):
             if service not in services:
                 if service in ("postgres", "qdrant"):
@@ -308,7 +308,7 @@ class Target:
 
     def stop(self, containers):
         for group in (
-            {"frontend", "backend", "worker"},
+            {"web", "api", "worker-query"},
             {"ready", "postgres", "qdrant", "redis"},
         ):
             if "postgres" in group:
@@ -508,7 +508,7 @@ def main() -> None:
         containers, services = target.validate()
         images = {
             name: services[name]["Image"]
-            for name in ("postgres", "qdrant", "redis", "backend", "worker")
+            for name in ("postgres", "qdrant", "redis", "api", "worker-query")
         }
         code = code_checksum()
         schema = schema_checksum()

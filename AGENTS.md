@@ -28,7 +28,6 @@ Confirm a path with `glob`/`grep` instead of assuming it.
 - **AFT is the tool layer.** Search with `aft_search` instead of shell grep chains; run `aft_outline` before reading whole files; use `aft_zoom` for named symbols and doc sections; use `aft_callgraph` for callers, impact and traces; run `aft_inspect` after edits for diagnostics. `read`, `grep`, `glob`, `edit` and the shell are AFT-backed - prefer them over ad-hoc scripts. The shell may run PowerShell on Windows, so Unix-only utilities (`tail`, `head`) fail; use `Select-Object` or avoid pipes.
 - **Backups are automatic but bounded.** Take an `aft_safety` checkpoint before risky or bulk edits; `aft_safety` undo rolls back the last change.
 - **Subagent control** (`subagent-tools`): `subagent_list` and `subagent_usage` inspect children, `subagent_steer` corrects a drifting child, `subagent_context` injects what is already known, `subagent_cancel` / `subagent_cancel_descendants` stop work. Load the `subagent-tools` skill for contracts and caveats.
-- **Missions** (`opencode-orchestrator`): `/task` and `/plan` start a mission, `/stop` halts it, `update_todo` tracks state, and mission state persists under `.opencode/`.
 
 ## Workflow
 

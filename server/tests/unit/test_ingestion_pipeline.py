@@ -14,6 +14,7 @@ from app.application.ingestion.pipeline import (
     DocumentIngestionPipeline,
     ExtractedVisual,
     _extract_docling_chunks,
+    _extract_pdf,
     _nearest_text_chunk_index,
     _processing_lease_active,
 )
@@ -218,6 +219,109 @@ def test_docling_chunks_preserve_page_and_section_provenance(monkeypatch) -> Non
     assert chunks[0].context_header == (
         "Passage from Security Guide, section Handbook > Access, page 7."
     )
+
+
+def _install_fake_docling(monkeypatch, document) -> list[dict[str, Any]]:
+    import sys
+    import types
+
+    captured_options: list[dict[str, Any]] = []
+
+    class PdfPipelineOptions:
+        def __init__(self, **kwargs) -> None:
+            captured_options.append(kwargs)
+
+    class PdfFormatOption:
+        def __init__(self, *, pipeline_options) -> None:
+            self.pipeline_options = pipeline_options
+
+    class DocumentConverter:
+        def __init__(self, *, format_options) -> None:
+            self.format_options = format_options
+
+        def convert(self, _path):
+            return SimpleNamespace(document=document)
+
+    base_models = types.ModuleType("docling.datamodel.base_models")
+    monkeypatch.setattr(
+        base_models, "InputFormat", SimpleNamespace(PDF="pdf"), raising=False
+    )
+    pipeline_options = types.ModuleType("docling.datamodel.pipeline_options")
+    monkeypatch.setattr(
+        pipeline_options, "PdfPipelineOptions", PdfPipelineOptions, raising=False
+    )
+    converter = types.ModuleType("docling.document_converter")
+    monkeypatch.setattr(
+        converter, "DocumentConverter", DocumentConverter, raising=False
+    )
+    monkeypatch.setattr(converter, "PdfFormatOption", PdfFormatOption, raising=False)
+
+    monkeypatch.setitem(sys.modules, "docling.datamodel.base_models", base_models)
+    monkeypatch.setitem(
+        sys.modules, "docling.datamodel.pipeline_options", pipeline_options
+    )
+    monkeypatch.setitem(sys.modules, "docling.document_converter", converter)
+    monkeypatch.setattr(
+        "app.application.ingestion.pipeline._create_chunker",
+        lambda: SimpleNamespace(chunk=lambda _document: []),
+    )
+    return captured_options
+
+
+def test_extract_pdf_disables_page_images_and_keeps_picture_images(monkeypatch) -> None:
+    document = SimpleNamespace(pages={}, pictures=[])
+    captured_options = _install_fake_docling(monkeypatch, document)
+
+    _extract_pdf("document.pdf")
+
+    assert captured_options == [
+        {"generate_page_images": False, "generate_picture_images": True}
+    ]
+
+
+def test_extract_pdf_extracts_picture_bytes_page_and_bbox(monkeypatch) -> None:
+    payload = b"\x89PNG\r\n\x1a\npicture-bytes"
+
+    class FakeImage:
+        def save(self, stream, format: str) -> None:
+            assert format == "PNG"
+            stream.write(payload)
+
+    class FakePicture:
+        def __init__(self, page_no: int, bbox: SimpleNamespace) -> None:
+            self.prov = [SimpleNamespace(page_no=page_no, bbox=bbox)]
+
+        def get_image(self, _document):
+            return FakeImage()
+
+    bbox = SimpleNamespace(l=10, t=20, r=30, b=40)
+    pictures = [
+        FakePicture(page_no=3, bbox=bbox),
+        FakePicture(
+            page_no=5,
+            bbox=SimpleNamespace(l=1.5, t=2.5, r=3.5, b=4.5),
+        ),
+    ]
+    document = SimpleNamespace(pages={"1": object(), "2": object()}, pictures=pictures)
+    _install_fake_docling(monkeypatch, document)
+
+    chunks, visuals, page_count, warnings = _extract_pdf("document.pdf")
+
+    assert chunks == []
+    assert page_count == 2
+    assert warnings == ["No retrievable text was extracted from this PDF."]
+    assert visuals == [
+        ExtractedVisual(
+            content=payload,
+            page=3,
+            bounding_box={"l": 10.0, "t": 20.0, "r": 30.0, "b": 40.0},
+        ),
+        ExtractedVisual(
+            content=payload,
+            page=5,
+            bounding_box={"l": 1.5, "t": 2.5, "r": 3.5, "b": 4.5},
+        ),
+    ]
 
 
 def test_processing_lease_distinguishes_active_and_abandoned_jobs() -> None:

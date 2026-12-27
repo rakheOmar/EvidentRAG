@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator
@@ -9,7 +10,7 @@ from itertools import batched
 from typing import Any, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from sqlalchemy import String, func, or_, select, update
@@ -130,6 +131,63 @@ async def _generate_thread_title(request: Request, content: str) -> str:
         return fallback
 
     return title or fallback
+
+
+async def _persist_generated_thread_title(
+    request: Request,
+    *,
+    thread_id: UUID,
+    owner_id: str,
+    content: str,
+    fallback_title: str,
+) -> None:
+    try:
+        generated_title = await _generate_thread_title(request, content)
+        if generated_title == fallback_title:
+            return
+        session_factory = get_session_factory(request)
+        async with session_factory() as session:
+            await session.execute(
+                update(Thread)
+                .where(
+                    Thread.id == thread_id,
+                    Thread.owner_id == owner_id,
+                    Thread.title == fallback_title,
+                )
+                .values(
+                    title=generated_title,
+                    updated_at=Thread.updated_at,
+                )
+            )
+            await session.commit()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "Could not persist title for accepted Query",
+            extra={"thread_id": str(thread_id)},
+        )
+
+
+def _schedule_thread_title_generation(
+    background_tasks: BackgroundTasks | None,
+    request: Request,
+    *,
+    thread_id: UUID,
+    owner_id: str,
+    content: str,
+    fallback_title: str,
+) -> None:
+    if background_tasks is None:
+        return
+    background_tasks.add_task(
+        _persist_generated_thread_title,
+        request,
+        thread_id=thread_id,
+        owner_id=owner_id,
+        content=content,
+        fallback_title=fallback_title,
+    )
 
 
 _UNSET = object()
@@ -498,6 +556,9 @@ async def _message_events_stream(
         )
 
     channel = message_events_channel(message_id)
+    # Flush SSE headers immediately so EventSource.onopen does not block
+    # waiting for the worker's first published event (route_selected).
+    yield ": connected\n\n"
     async for event in redis_pubsub_stream(
         redis,
         channel,
@@ -552,6 +613,7 @@ async def _submit_thread_turn(
     content: str,
     thread_id: UUID | None = None,
     action: str,
+    background_tasks: BackgroundTasks | None = None,
 ) -> ThreadTurnResponse:
     outbox_dispatch = getattr(request.app.state, "outbox_dispatch", None)
     if outbox_dispatch is None or not getattr(outbox_dispatch, "available", False):
@@ -563,13 +625,7 @@ async def _submit_thread_turn(
     session_factory = get_session_factory(request)
     messaging = get_settings(request).messaging
     admission_enabled = messaging.query_admission_enabled
-    # Admission-enabled title generation happens after the accepted turn is
-    # committed. Other paths may generate before opening a database transaction.
-    title = (
-        None
-        if thread_id is not None or admission_enabled
-        else await _generate_thread_title(request, content)
-    )
+    fallback_title: str | None = None
     async with session_factory() as session:
         if admission_enabled:
             # Serialize admission transactions across API replicas. Job lifecycle
@@ -578,9 +634,10 @@ async def _submit_thread_turn(
             await session.execute(select(func.pg_advisory_xact_lock(734921046)))
 
         if thread_id is None:
+            fallback_title = _plain_thread_title(content) or "New Chat"
             thread = Thread(
                 owner_id=owner_id,
-                title=title or _plain_thread_title(content) or "New Chat",
+                title=fallback_title,
                 summary="",
             )
             session.add(thread)
@@ -711,7 +768,9 @@ async def _submit_thread_turn(
             payload=payload,
         )
         await session.commit()
-        outbox_dispatch.wake()
+        wake_outbox = getattr(outbox_dispatch, "wake", None)
+        if callable(wake_outbox):
+            wake_outbox()
         await session.refresh(thread)
         await session.refresh(user_message)
         await session.refresh(assistant_message)
@@ -723,23 +782,15 @@ async def _submit_thread_turn(
             owner_id=owner_id,
         )
 
-    if admission_enabled and thread_id is None:
-        generated_title = await _generate_thread_title(request, content)
-        try:
-            async with session_factory() as session:
-                await session.execute(
-                    update(Thread)
-                    .where(Thread.id == turn_response.thread.id)
-                    .values(title=generated_title)
-                )
-                await session.commit()
-        except Exception:
-            logger.exception(
-                "Could not persist title for accepted Query",
-                extra={"thread_id": str(turn_response.thread.id)},
-            )
-        else:
-            turn_response.thread.title = generated_title
+    if fallback_title is not None:
+        _schedule_thread_title_generation(
+            background_tasks,
+            request,
+            thread_id=turn_response.thread.id,
+            owner_id=owner_id,
+            content=content,
+            fallback_title=fallback_title,
+        )
 
     enrich_wide_event(
         action=action,
@@ -755,13 +806,17 @@ async def _submit_thread_turn(
 
 @router.post("", response_model=ThreadTurnResponse, status_code=status.HTTP_201_CREATED)
 async def create_thread(
-    payload: ThreadCreate, request: Request, owner_id: str = Depends(get_owner_id)
+    payload: ThreadCreate,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    owner_id: str = Depends(get_owner_id),
 ) -> ThreadTurnResponse:
     return await _submit_thread_turn(
         request,
         owner_id=owner_id,
         content=payload.content,
         action="thread.create",
+        background_tasks=background_tasks,
     )
 
 
@@ -980,4 +1035,5 @@ async def get_message_events(
             request, thread_id, message_id, owner_id=owner_id, redis=redis
         ),
         media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

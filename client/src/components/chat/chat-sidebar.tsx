@@ -340,8 +340,10 @@ const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => (
 		</div>
 		<ThreadListRoot
 			className={cn(
-				"relative flex-1 overflow-y-auto transition-[padding,width] duration-200",
-				collapsed ? "w-12 px-2 py-2" : "w-65 p-3",
+				"relative flex-1 transition-[padding,width] duration-200",
+				collapsed
+					? "w-12 overflow-hidden px-2 py-2"
+					: "w-65 overflow-x-hidden overflow-y-auto p-3",
 			)}
 		>
 			{collapsed ? (

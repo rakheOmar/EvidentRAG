@@ -144,8 +144,14 @@ async def load_erm_adjustments(
     result = await session.execute(stmt)
 
     totals: dict[uuid.UUID, tuple[float, float]] = {}
+    similarity_by_hash: dict[str, float] = {}
     for score in result.scalars():
-        similarity = cosine_similarity(query_embedding, score.query_embedding.embedding)
+        similarity = similarity_by_hash.get(score.query_embedding_hash)
+        if similarity is None:
+            similarity = cosine_similarity(
+                query_embedding, score.query_embedding.embedding
+            )
+            similarity_by_hash[score.query_embedding_hash] = similarity
         if similarity < SIMILARITY_THRESHOLD:
             continue
 

@@ -50,6 +50,8 @@ MARKDOWN_SEGMENT_INSTRUCTION = (
     "Never split a Markdown construct across objects: headings, tables, lists, fenced code blocks, and display math must each remain structurally valid when objects are concatenated in order. "
     "Use blank lines around Markdown blocks, keep a table heading on its own line before its separator row, and keep every fenced code block complete in one object. "
     "Plain-language segments must use proper capitalization and punctuation. "
+    "Never put evidence IDs, UUIDs, or bracketed citation strings inside text; "
+    "put them only in the evidence_ids array. "
 )
 
 
@@ -235,22 +237,25 @@ class QueryPipeline:
                     if lease is not None
                     else None
                 )
-                context = await self._conversation.build_context(
-                    session, thread, user_message
-                )
-                effective_query_text = context["effective_query_text"]
-                context_prefix = context["context_prefix"]
-                conversation_history = context["conversation_history"]
-
                 assistant_message.status = "running"
                 await session.commit()
 
-                route = "simple"
-                sub_queries: list[str] = []
                 if self._arag_router is not None:
-                    result = await self._arag_router.classify(user_message.content_text)
+                    context, result = await asyncio.gather(
+                        self._conversation.build_context(session, thread, user_message),
+                        self._arag_router.classify(user_message.content_text),
+                    )
                     route = result.route
                     sub_queries = result.sub_queries
+                else:
+                    context = await self._conversation.build_context(
+                        session, thread, user_message
+                    )
+                    route = "simple"
+                    sub_queries = []
+                effective_query_text = context["effective_query_text"]
+                context_prefix = context["context_prefix"]
+                conversation_history = context["conversation_history"]
 
                 assistant_message.selected_route = route
                 assistant_message.sub_queries = sub_queries

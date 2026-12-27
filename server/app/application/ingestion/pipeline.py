@@ -135,7 +135,7 @@ def _extract_pdf(
     )
 
     pipeline_options = PdfPipelineOptions(
-        generate_page_images=True,
+        generate_page_images=False,
         generate_picture_images=True,
     )
     document = (

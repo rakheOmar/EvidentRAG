@@ -79,6 +79,58 @@ async def test_arag_router_classify_falls_back_to_simple_on_malformed_json() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        '{"route": "multi_hop", "sub_queries": "What causes X?"}',
+        '{"route": "multi_hop", "sub_queries": {"query": "What causes X?"}}',
+        '{"route": "multi_hop", "sub_queries": null}',
+    ],
+    ids=["string", "object", "null"],
+)
+async def test_arag_router_classify_ignores_non_list_sub_queries(
+    response: str,
+) -> None:
+    llm_client = _FakeLLMClient([response])
+    router = AragRouter(llm_client=llm_client)
+
+    assert await router.classify("What causes X?") == RoutingResult(
+        route="multi_hop",
+        sub_queries=[],
+    )
+
+
+@pytest.mark.asyncio
+async def test_arag_router_classify_strips_and_drops_blank_sub_queries() -> None:
+    response = (
+        '{"route": "multi_hop", "sub_queries": ['
+        '"  What causes X?  ", "", "   ", 42, "How does X lead to Y?\\n"]}'
+    )
+    llm_client = _FakeLLMClient([response])
+    router = AragRouter(llm_client=llm_client)
+
+    assert await router.classify("What causes X?") == RoutingResult(
+        route="multi_hop",
+        sub_queries=["What causes X?", "How does X lead to Y?"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_arag_router_classify_caps_sub_queries_and_preserves_duplicates() -> None:
+    response = (
+        '{"route": "multi_hop", "sub_queries": ['
+        '"Repeat step", "   ", " Repeat step ", "", "Step 3", "Step 4", "Step 5"]}'
+    )
+    llm_client = _FakeLLMClient([response])
+    router = AragRouter(llm_client=llm_client)
+
+    assert await router.classify("What causes X?") == RoutingResult(
+        route="multi_hop",
+        sub_queries=["Repeat step", "Repeat step", "Step 3", "Step 4"],
+    )
+
+
+@pytest.mark.asyncio
 async def test_arag_router_classify_falls_back_to_simple_on_llm_error() -> None:
     llm_client = _FakeLLMClient([], error=TimeoutError("router timed out"))
     router = AragRouter(llm_client=llm_client)
