@@ -69,7 +69,7 @@ def test_offline_recovery_rejects_tampered_archive_before_contacting_docker(
                 "archives": archives,
                 "images": {
                     name: "x"
-                    for name in ("postgres", "qdrant", "redis", "backend", "worker")
+                    for name in ("postgres", "qdrant", "redis", "api", "worker-query")
                 },
                 "code_sha256": "x",
             }
@@ -195,7 +195,7 @@ def test_restore_rejects_unsafe_archive_before_contacting_docker(tmp_path: Path)
                 "archives": archives,
                 "images": {
                     name: "x"
-                    for name in ("postgres", "qdrant", "redis", "backend", "worker")
+                    for name in ("postgres", "qdrant", "redis", "api", "worker-query")
                 },
                 "code_sha256": "x",
             }
@@ -236,7 +236,7 @@ def test_restore_rejects_another_project_before_contacting_docker(tmp_path: Path
                 "archives": archives,
                 "images": {
                     name: "x"
-                    for name in ("postgres", "qdrant", "redis", "backend", "worker")
+                    for name in ("postgres", "qdrant", "redis", "api", "worker-query")
                 },
                 "code_sha256": "x",
             }
@@ -270,9 +270,11 @@ def test_runtime_fingerprint_ignores_secrets_but_changes_with_embedding_settings
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     env = ["GEMINI_EMBEDDING_MODEL=model-a", "GEMINI_API_KEY=secret-one"]
-    services = {name: {"Config": {"Env": env.copy()}} for name in ("backend", "worker")}
+    services = {
+        name: {"Config": {"Env": env.copy()}} for name in ("api", "worker-query")
+    }
     fingerprint = module.runtime_fingerprint(services)
-    services["backend"]["Config"]["Env"][-1] = "GEMINI_API_KEY=secret-two"
+    services["api"]["Config"]["Env"][-1] = "GEMINI_API_KEY=secret-two"
     assert module.runtime_fingerprint(services) == fingerprint
     for service in services.values():
         service["Config"]["Env"][0] = "GEMINI_EMBEDDING_MODEL=model-b"
@@ -297,7 +299,9 @@ def test_external_storage_endpoint_is_rejected():
         "REDIS_URL=redis://redis:6379/0",
         "DOCUMENT_STORAGE_PATH=/app/data/documents",
     ]
-    services = {name: {"Config": {"Env": env.copy()}} for name in ("backend", "worker")}
+    services = {
+        name: {"Config": {"Env": env.copy()}} for name in ("api", "worker-query")
+    }
     services["postgres"] = {"Config": {"Env": ["POSTGRES_DB=evidentrag"]}}
     with pytest.raises(ValueError, match="endpoint"):
         module.check_application_endpoints(services)
@@ -486,7 +490,7 @@ def test_disposable_dev_stack_round_trip(tmp_path: Path):
             ],
             check=True,
         )
-        for service in ("backend", "worker"):
+        for service in ("api", "worker-query"):
             subprocess.run(
                 docker
                 + [
@@ -598,8 +602,8 @@ def test_disposable_dev_stack_round_trip(tmp_path: Path):
             "postgres",
             "qdrant",
             "redis",
-            "backend",
-            "worker",
+            "api",
+            "worker-query",
         }
         subprocess.run(
             compose + ["up", "-d", "--wait", "postgres", "qdrant", "redis"], check=True
@@ -630,7 +634,7 @@ def test_disposable_dev_stack_round_trip(tmp_path: Path):
         changed_manifest = captured.copy()
         changed_manifest["images"] = {
             **captured["images"],
-            "backend": "different-image",
+            "api": "different-image",
         }
         (baseline / "manifest.json").write_text(json.dumps(changed_manifest))
         assert subprocess.run(restore, check=False).returncode != 0
@@ -797,7 +801,7 @@ def test_disposable_dev_stack_round_trip(tmp_path: Path):
             == "queued"
         )
     finally:
-        for service in ("backend", "worker"):
+        for service in ("api", "worker-query"):
             subprocess.run(
                 docker + ["rm", f"{project}-{service}-1"],
                 check=False,

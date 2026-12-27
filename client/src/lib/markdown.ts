@@ -1,6 +1,8 @@
 const RICH_MARKDOWN_PATTERN =
-	/(^|\n)\s{0,3}(?:#{1,6}\s|[-*+]\s|\d+\.\s|```|>|\|)|(?:\$\$|\\\(|\\\[|`)/m;
+	/(^|\n)\s{0,3}(?:#{1,6}\s|[-*+]\s|\d+\.\s|```|>|\|)|(?:\$\$|\\\(|\\\[|`)|(?<!\\)\$(?!\s)(?:[A-Za-z][A-Za-z0-9_{}^\\]*|\\[A-Za-z]+[^$\n]*|[^$\n]*[\\^_{}=<>+][^$\n]*)(?<!\s)(?<!\\)\$(?!\d)/m;
 const FULL_WIDTH_HIGHLIGHT_PATTERN = /^\s*(?:```|\$\$|\||[-*+]\s+|\d+[.)]\s+)/;
+
+const TABLE_ROW_PATTERN = /^\s*\|/;
 
 export function hasRichMarkdown(text: string): boolean {
 	if (RICH_MARKDOWN_PATTERN.test(text)) {
@@ -24,6 +26,31 @@ export function hasRichMarkdown(text: string): boolean {
 
 export function requiresFullWidthHighlight(text: string): boolean {
 	return FULL_WIDTH_HIGHLIGHT_PATTERN.test(text);
+}
+
+export function groupMarkdownSegments<
+	T extends { segment_index: number; text: string; evidence_ids: string[] },
+>(segments: readonly T[]): T[] {
+	const grouped: T[] = [];
+	for (const segment of segments) {
+		const previous = grouped.at(-1);
+		if (
+			previous &&
+			TABLE_ROW_PATTERN.test(previous.text) &&
+			TABLE_ROW_PATTERN.test(segment.text)
+		) {
+			grouped[grouped.length - 1] = {
+				...previous,
+				evidence_ids: [
+					...new Set([...previous.evidence_ids, ...segment.evidence_ids]),
+				],
+				text: `${previous.text.trimEnd()}\n${segment.text.trimStart()}`,
+			};
+			continue;
+		}
+		grouped.push(segment);
+	}
+	return grouped;
 }
 
 export function isSegmentHighlighted(

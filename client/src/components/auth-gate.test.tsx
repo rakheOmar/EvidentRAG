@@ -37,6 +37,14 @@ function renderGate(children = <p>Private workspace</p>) {
 	return { ...result, client };
 }
 
+async function renderSignup() {
+	renderGate();
+	fireEvent.click(
+		await screen.findByRole("button", { name: "Create account" }),
+	);
+	await screen.findByRole("heading", { name: "Sign up to EvidentRAG" });
+}
+
 function DraftWorkspace() {
 	const [draft, setDraft] = useState("");
 	return (
@@ -111,11 +119,37 @@ describe("AuthGate", () => {
 		storageWrite.mockRestore();
 	});
 
+	it("clears errors and conceals passwords when switching modes without submitting", async () => {
+		await renderSignup();
+		fireEvent.change(screen.getByLabelText("Username"), {
+			target: { value: "alice" },
+		});
+		const password = screen.getByLabelText("Password");
+		expect(password).toHaveAttribute("autocomplete", "new-password");
+		fireEvent.change(password, { target: { value: "short" } });
+		fireEvent.click(screen.getByRole("button", { name: "Show password" }));
+		expect(password).toHaveAttribute("type", "text");
+		fireEvent.click(screen.getByRole("button", { name: "Hide password" }));
+		expect(password).toHaveAttribute("type", "password");
+		fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+		await screen.findByRole("alert");
+
+		fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+		expect(screen.getByLabelText("Password")).toHaveValue("");
+		expect(screen.getByLabelText("Password")).toHaveAttribute(
+			"autocomplete",
+			"current-password",
+		);
+		expect(login).not.toHaveBeenCalled();
+		expect(register).not.toHaveBeenCalled();
+	});
+
 	it("announces successful registration without sending account details", async () => {
 		const storageWrite = vi.spyOn(Storage.prototype, "setItem");
 		vi.mocked(register).mockResolvedValue({ username: "alice" });
-		renderGate();
-		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		await renderSignup();
 		fireEvent.change(screen.getByLabelText("Username"), {
 			target: { value: "alice" },
 		});
@@ -136,11 +170,13 @@ describe("AuthGate", () => {
 	});
 
 	it("validates registration username and password before calling the API", async () => {
-		renderGate();
-		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
-		expect(screen.getByText(/To create an account:/)).toHaveTextContent(
-			"username must be 3–32 characters using only letters, numbers, periods, underscores, or hyphens; password must be 12–1024 characters",
-		);
+		await renderSignup();
+		expect(
+			screen.getByText(
+				"Username: 3–32 letters, numbers, periods, underscores, or hyphens.",
+			),
+		).toBeVisible();
+		expect(screen.getByText("Password: 12–1024 characters.")).toBeVisible();
 		fireEvent.change(screen.getByLabelText("Username"), {
 			target: { value: "bad name" },
 		});
@@ -164,10 +200,9 @@ describe("AuthGate", () => {
 		expect(register).not.toHaveBeenCalled();
 	});
 
-	it("allows valid registration and login with an existing short password", async () => {
+	it("allows valid registration", async () => {
 		vi.mocked(register).mockResolvedValue({ username: "valid_user-1" });
-		renderGate();
-		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		await renderSignup();
 		fireEvent.change(screen.getByLabelText("Username"), {
 			target: { value: "valid_user-1" },
 		});
@@ -199,8 +234,7 @@ describe("AuthGate", () => {
 
 	it("counts Unicode characters consistently with registration validation", async () => {
 		vi.mocked(register).mockClear();
-		renderGate();
-		await screen.findByRole("heading", { name: "Sign in to EvidentRAG" });
+		await renderSignup();
 		fireEvent.change(screen.getByLabelText("Username"), {
 			target: { value: "alice" },
 		});

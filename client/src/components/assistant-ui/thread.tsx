@@ -96,6 +96,7 @@ import {
 } from "@/components/ui/popover";
 import { putSentenceTraceFeedback } from "@/lib/api";
 import {
+	groupMarkdownSegments,
 	hasRichMarkdown,
 	isSegmentHighlighted,
 	requiresFullWidthHighlight,
@@ -561,7 +562,7 @@ const TextWithCitations: FC = () => {
 			<>
 				{renderAsMarkdown ? (
 					<div className="space-y-3">
-						{renderedSegments.map((seg) => {
+						{groupMarkdownSegments(renderedSegments).map((seg) => {
 							const isHighlighted = isSegmentHighlighted(
 								seg.evidence_ids,
 								hoveredId,

@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 import pytest
 
+from app.application.query_pipeline import erm as erm_module
 from app.application.query_pipeline.erm import (
     apply_feedback_to_erm,
     cosine_similarity,
@@ -165,6 +166,75 @@ async def test_load_erm_adjustments_applies_similarity_threshold_and_weighting()
     )
     assert "sources.owner_id" in compiled
     assert "'owner-a'" in compiled
+
+
+@pytest.mark.asyncio
+async def test_load_erm_adjustments_reuses_cosine_per_embedding_within_invocation(
+    monkeypatch,
+) -> None:
+    boosted_id = uuid.uuid4()
+    other_id = uuid.uuid4()
+    matching_hash = hash_query_embedding([1.0, 0.0])
+    weak_hash = hash_query_embedding([0.0, 1.0])
+    matching_embedding = ErmQueryEmbedding(
+        query_embedding_hash=matching_hash,
+        embedding=[1.0, 0.0],
+    )
+    weak_embedding = ErmQueryEmbedding(
+        query_embedding_hash=weak_hash,
+        embedding=[0.0, 1.0],
+    )
+    rows = [
+        ErmScore(
+            query_embedding_hash=matching_hash,
+            evidence_id=boosted_id,
+            boost_score=1.0,
+            penalty_score=0.0,
+            query_embedding=matching_embedding,
+        ),
+        ErmScore(
+            query_embedding_hash=matching_hash,
+            evidence_id=other_id,
+            boost_score=2.0,
+            penalty_score=0.0,
+            query_embedding=matching_embedding,
+        ),
+        ErmScore(
+            query_embedding_hash=weak_hash,
+            evidence_id=boosted_id,
+            boost_score=10.0,
+            penalty_score=0.0,
+            query_embedding=weak_embedding,
+        ),
+    ]
+    calls: list[tuple[list[float], list[float]]] = []
+    real_cosine_similarity = erm_module.cosine_similarity
+
+    def counting_cosine_similarity(left: list[float], right: list[float]) -> float:
+        calls.append((left, right))
+        return real_cosine_similarity(left, right)
+
+    monkeypatch.setattr(erm_module, "cosine_similarity", counting_cosine_similarity)
+    session = _FakeReadSession(rows)
+
+    first = await load_erm_adjustments(
+        session,
+        query_embedding=[1.0, 0.0],
+        evidence_ids=[boosted_id, other_id],
+        owner_id="owner-a",
+    )
+    assert len(calls) == 2
+    assert first[boosted_id].multiplier == pytest.approx(1.15)
+    assert first[other_id].multiplier == pytest.approx(1.3)
+
+    second = await load_erm_adjustments(
+        session,
+        query_embedding=[1.0, 0.0],
+        evidence_ids=[boosted_id, other_id],
+        owner_id="owner-a",
+    )
+    assert len(calls) == 4
+    assert second == first
 
 
 @pytest.mark.asyncio

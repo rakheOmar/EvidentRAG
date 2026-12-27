@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from starlette.requests import Request
 
+from app.api.routes import threads as threads_routes
 from app.api.routes.threads import (
     _generate_thread_title,
+    _persist_generated_thread_title,
     _replay_terminal_message_event,
 )
 from app.application.query_pipeline.presentation import (
@@ -36,6 +39,7 @@ class _FakeSession:
         self.messages: list[Message] = []
         self.committed = False
         self.scalar_queries: list[str] = []
+        self.executed: list[Any] = []
 
     def add(self, obj: object) -> None:
         if isinstance(obj, Thread) and obj.id is None:
@@ -57,6 +61,9 @@ class _FakeSession:
 
     async def commit(self) -> None:
         self.committed = True
+
+    async def execute(self, statement: Any) -> None:
+        self.executed.append(statement)
 
     async def refresh(self, obj: object) -> None:
         return None
@@ -117,6 +124,40 @@ class _MarkdownTitleLLMClient:
         return "## Figure 2: BERT Embeddings\n\n| Type | Purpose |"
 
 
+class _FailingTitleLLMClient:
+    async def generate(self, messages, model=None) -> str:
+        raise RuntimeError("simulated title provider failure")
+
+
+class _CancelledTitleLLMClient:
+    async def generate(self, messages, model=None) -> str:
+        raise asyncio.CancelledError
+
+
+class _FailingExecuteSession(_FakeSession):
+    async def execute(self, statement: Any) -> None:
+        raise RuntimeError("simulated title persistence failure")
+
+
+class _CancellingExecuteSession(_FakeSession):
+    async def execute(self, statement: Any) -> None:
+        raise asyncio.CancelledError
+
+
+def _title_request(llm_client: object, session: _FakeSession) -> Request:
+    return cast(
+        Request,
+        SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    llm_client=llm_client,
+                    session_factory=_FakeSessionFactory(session),
+                )
+            )
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_generate_thread_title_strips_markdown_from_model_output() -> None:
     request = cast(
@@ -143,6 +184,171 @@ async def test_generate_thread_title_strips_markdown_from_fallback() -> None:
     title = await _generate_thread_title(request, "## Explain BERT\n\nMore detail")
 
     assert title == "Explain BERT"
+
+
+@pytest.mark.asyncio
+async def test_submit_thread_turn_schedules_title_generation_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _FakeSession()
+    scheduled: list[dict[str, object]] = []
+
+    async def _fake_persist(
+        request: Request,
+        *,
+        thread_id: uuid.UUID,
+        owner_id: str,
+        content: str,
+        fallback_title: str,
+    ) -> None:
+        scheduled.append(
+            {
+                "committed": session.committed,
+                "thread_id": thread_id,
+                "owner_id": owner_id,
+                "content": content,
+                "fallback_title": fallback_title,
+            }
+        )
+
+    monkeypatch.setattr(
+        threads_routes, "_persist_generated_thread_title", _fake_persist
+    )
+    request = cast(
+        Request,
+        SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    outbox_dispatch=SimpleNamespace(available=True),
+                    settings=SimpleNamespace(
+                        messaging=SimpleNamespace(query_admission_enabled=False)
+                    ),
+                    session_factory=_FakeSessionFactory(session),
+                )
+            )
+        ),
+    )
+    background_tasks = BackgroundTasks()
+
+    response = await threads_routes._submit_thread_turn(
+        request,
+        owner_id="owner-a",
+        content="## Explain BERT",
+        action="thread.create",
+        background_tasks=background_tasks,
+    )
+
+    assert session.committed is True
+    assert response.thread.title == "Explain BERT"
+    assert scheduled == []
+
+    await background_tasks()
+
+    assert scheduled == [
+        {
+            "committed": True,
+            "thread_id": response.thread.id,
+            "owner_id": "owner-a",
+            "content": "## Explain BERT",
+            "fallback_title": "Explain BERT",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_persist_generated_thread_title_guards_owner_fallback_and_recency() -> (
+    None
+):
+    thread_id = uuid.uuid4()
+    session = _FakeSession()
+    request = _title_request(_MarkdownTitleLLMClient(), session)
+
+    await _persist_generated_thread_title(
+        request,
+        thread_id=thread_id,
+        owner_id="owner-a",
+        content="Explain Figure 2",
+        fallback_title="Explain Figure 2",
+    )
+
+    assert session.committed is True
+    assert len(session.executed) == 1
+    compiled = session.executed[0].compile()
+    sql = re.sub(r"\s+", "", str(compiled))
+    assert "updated_at=threads.updated_at" in sql
+    assert "threads.owner_id=" in sql
+    assert "threads.title=" in sql
+    params = set(compiled.params.values())
+    assert thread_id in params
+    assert "owner-a" in params
+    assert "Explain Figure 2" in params
+    assert "Figure 2: BERT Embeddings" in params
+
+
+@pytest.mark.asyncio
+async def test_persist_generated_thread_title_leaves_fallback_without_write() -> None:
+    for llm_client in (None, _FailingTitleLLMClient()):
+        session = _FakeSession()
+        request = _title_request(llm_client, session)
+
+        await _persist_generated_thread_title(
+            request,
+            thread_id=uuid.uuid4(),
+            owner_id="owner-a",
+            content="## Explain BERT\n\nMore detail",
+            fallback_title="Explain BERT",
+        )
+
+        assert session.executed == []
+        assert session.committed is False
+
+
+@pytest.mark.asyncio
+async def test_persist_generated_thread_title_logs_failure_without_raising(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    session = _FailingExecuteSession()
+    request = _title_request(_MarkdownTitleLLMClient(), session)
+
+    with caplog.at_level("ERROR", logger="app.api.routes.threads"):
+        await _persist_generated_thread_title(
+            request,
+            thread_id=uuid.uuid4(),
+            owner_id="owner-a",
+            content="Explain Figure 2",
+            fallback_title="Explain Figure 2",
+        )
+
+    assert session.committed is False
+    assert "Could not persist title for accepted Query" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_persist_generated_thread_title_propagates_cancellation() -> None:
+    generation_session = _FakeSession()
+    request = _title_request(_CancelledTitleLLMClient(), generation_session)
+    with pytest.raises(asyncio.CancelledError):
+        await _persist_generated_thread_title(
+            request,
+            thread_id=uuid.uuid4(),
+            owner_id="owner-a",
+            content="Explain Figure 2",
+            fallback_title="Explain Figure 2",
+        )
+    assert generation_session.executed == []
+    assert generation_session.committed is False
+
+    persistence_session = _CancellingExecuteSession()
+    request = _title_request(_MarkdownTitleLLMClient(), persistence_session)
+    with pytest.raises(asyncio.CancelledError):
+        await _persist_generated_thread_title(
+            request,
+            thread_id=uuid.uuid4(),
+            owner_id="owner-a",
+            content="Explain Figure 2",
+            fallback_title="Explain Figure 2",
+        )
+    assert persistence_session.committed is False
 
 
 @pytest.mark.asyncio

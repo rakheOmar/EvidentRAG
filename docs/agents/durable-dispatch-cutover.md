@@ -40,7 +40,7 @@ claimed. Do not run destructive commands.
   durable consumers and maintenance duties. Verify deployed worker and schedule
   ownership in the target environment; code configuration alone is not proof
   that deployed duties are running.
-- The deployment Compose file defines `worker` with `WORKER_WORKLOAD=query`
+- The deployment Compose file defines `worker-query` with `WORKER_WORKLOAD=query`
   (Query consumer and scheduled maintenance) and `worker-ingestion` with
   `WORKER_WORKLOAD=ingestion` (ingestion consumer, no scheduled maintenance).
   The API owns outbox dispatch. Prefetch defaults are Query 4 and ingestion 1;

@@ -124,7 +124,7 @@ try {
     # assuming the broker's default guest account survives a local restore.
     $composeConfigJson = Get-ComposeValue @("config", "--format", "json")
     $composeConfig = $composeConfigJson | ConvertFrom-Json
-    $applicationRabbitmqUrl = [string]$composeConfig.services.backend.environment.RABBITMQ_URL
+    $applicationRabbitmqUrl = [string]$composeConfig.services.api.environment.RABBITMQ_URL
     if ([string]::IsNullOrWhiteSpace($applicationRabbitmqUrl)) {
         throw "The development Compose application RabbitMQ URL could not be resolved."
     }

@@ -154,7 +154,7 @@ repository does not establish a production migration/restore rehearsal.
 ```powershell
 # Inspect services and logs
 docker compose --env-file .env.docker -f docker-compose.dev.yml ps -a
-docker compose --env-file .env.docker -f docker-compose.dev.yml logs -f backend worker
+docker compose --env-file .env.docker -f docker-compose.dev.yml logs -f api worker-query worker-ingestion
 
 # Stop services without deleting their data
 docker compose --env-file .env.docker -f docker-compose.dev.yml stop
@@ -173,7 +173,7 @@ Qdrant version against existing data, back it up and follow the
 [Qdrant upgrade guidance](docs/previous-operations-guide.md#upgrading-an-existing-qdrant-volume);
 never upgrade across minor versions blindly.
 
-The deployment Compose definition has two worker services: `worker` runs with
+The deployment Compose definition has two worker services: `worker-query` runs with
 `WORKER_WORKLOAD=query` and owns Query consumers plus scheduled maintenance;
 `worker-ingestion` runs with `WORKER_WORKLOAD=ingestion` and owns ingestion
 consumers, without scheduled maintenance. Their prefetch defaults are 4 and 1

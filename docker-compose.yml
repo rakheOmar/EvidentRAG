@@ -59,7 +59,7 @@ services:
     volumes:
       - openobserve_data:/data
 
-  backend:
+  api:
     build:
       context: .
       dockerfile: Dockerfile
@@ -93,7 +93,7 @@ services:
       rabbitmq:
         condition: service_healthy
 
-  worker:
+  worker-query:
     build:
       context: ./server
       dockerfile: Dockerfile
@@ -152,7 +152,7 @@ services:
       rabbitmq:
         condition: service_healthy
 
-  frontend:
+  web:
     profiles:
       - dev
     build:
@@ -161,9 +161,9 @@ services:
     ports:
       - "3000:3000"
     environment:
-      VITE_PROXY_TARGET: http://backend:8000
+      VITE_PROXY_TARGET: http://api:8000
     depends_on:
-      - backend
+      - api
 
 volumes:
   pgdata:

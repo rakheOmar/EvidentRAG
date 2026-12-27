@@ -240,6 +240,40 @@ async def test_coalesces_fast_chunks_but_publishes_final_snapshot(monkeypatch) -
 
 
 @pytest.mark.asyncio
+async def test_context_coalesces_fast_chunks_but_publishes_final_snapshot(
+    monkeypatch,
+) -> None:
+    ticks = iter([0.0, 0.01, 0.02, 0.03])
+    monkeypatch.setattr(answer_module, "perf_counter", lambda: next(ticks))
+    publisher = _RecordingPublisher()
+    generator = AnswerGenerator(
+        llm_client=_StreamingLLM('[{"text":"A|n|swer","evidence_ids":[]}]'),
+        publish=publisher,
+    )
+
+    payload = await generator.generate_and_persist_context(
+        _AnswerSession(),
+        SimpleNamespace(id=uuid.uuid4()),
+        "q",
+        "context",
+        "CONTEXT PROMPT",
+    )
+
+    assert payload is not None
+    assert payload["full_text"] == "Answer"
+    events = _content_events(publisher)
+    assert len(events) == 2
+    assert _parts(events[0]) == [
+        {"type": "reasoning", "text": "Generating Answer from thread memory..."},
+        {"type": "text", "text": "A"},
+    ]
+    assert _parts(events[-1]) == [
+        {"type": "reasoning", "text": "Generating Answer from thread memory..."},
+        {"type": "text", "text": "Answer"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_raises_generation_error_when_retry_also_fails() -> None:
     session = _AnswerSession()
     publisher = _RecordingPublisher()
@@ -394,6 +428,37 @@ def test_persist_segments_resolves_citation_prefixes_and_ignores_unknown_ids() -
     segments = cast(list[dict[str, object]], payload["segments"])
     assert segments[0]["evidence_ids"] == [eid, eid]
     assert segments[0]["text"] == "Cited."
+
+
+def test_persist_segments_strips_leaked_inline_evidence_uuids() -> None:
+    first = _evidence()
+    second = _evidence()
+    eid1 = str(first.id)
+    eid2 = str(second.id)
+    unknown = str(uuid.uuid4())
+    generator = AnswerGenerator(publish=_RecordingPublisher())
+
+    payload = generator.persist_segments(
+        _AnswerSession(),
+        SimpleNamespace(id=uuid.uuid4()),
+        [
+            {
+                "text": (
+                    f"Masked attention ($i$ can depend on $< i$) stays; [{eid1}, {eid2}].\n"
+                    f"Unknown [{unknown}] stays."
+                ),
+                "evidence_ids": [eid1, eid2],
+            }
+        ],
+        [{"id": eid1}, {"id": eid2}],
+    )
+
+    segments = cast(list[dict[str, object]], payload["segments"])
+    assert segments[0]["text"] == (
+        f"Masked attention ($i$ can depend on $< i$) stays;.\n"
+        f"Unknown [{unknown}] stays."
+    )
+    assert segments[0]["evidence_ids"] == [eid1, eid2]
 
 
 @pytest.mark.asyncio

@@ -45,7 +45,7 @@ def test_deployment_credentials_follow_compose_interpolation(tmp_path: Path):
     services = json.loads(result.stdout)["services"]
     for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
         assert services["postgres"]["environment"][key] == env[key]
-        for service in ("backend", "worker"):
+        for service in ("api", "worker-query"):
             assert services[service]["environment"][key] == env[key]
     assert (
         services["rabbitmq"]["environment"]["RABBITMQ_DEFAULT_USER"]
@@ -55,7 +55,7 @@ def test_deployment_credentials_follow_compose_interpolation(tmp_path: Path):
         services["rabbitmq"]["environment"]["RABBITMQ_DEFAULT_PASS"]
         == env["RABBITMQ_PASSWORD"]
     )
-    for service in ("backend", "worker"):
+    for service in ("api", "worker-query"):
         assert services[service]["environment"]["RABBITMQ_URL"] == env["RABBITMQ_URL"]
 
 
@@ -112,20 +112,22 @@ def test_development_stack_is_isolated_and_shares_document_storage():
     )
     config = json.loads(result.stdout)
     services = config["services"]
-    assert {"postgres", "qdrant", "redis", "backend", "worker", "frontend"} <= set(
+    assert {"postgres", "qdrant", "redis", "api", "worker-query", "web"} <= set(
         services
     )
     assert services["qdrant"]["image"] == "qdrant/qdrant:v1.20.3"
-    assert services["worker"]["command"] == [
-        "uv",
-        "run",
-        "--no-sync",
-        "watchfiles",
-        "--target-type",
-        "command",
-        "python -m app.worker",
-    ]
-    for service in ("backend", "worker"):
+    for service in ("worker-query", "worker-ingestion"):
+        assert services[service]["command"] == [
+            "uv",
+            "run",
+            "--no-sync",
+            "watchfiles",
+            "--target-type",
+            "command",
+            "python -m app.worker",
+            "/app/app",
+        ]
+    for service in ("api", "worker-query"):
         mounts = services[service]["volumes"]
         assert any(
             mount["type"] == "volume"
@@ -133,10 +135,8 @@ def test_development_stack_is_isolated_and_shares_document_storage():
             and mount["target"] == "/app/data/documents"
             for mount in mounts
         )
-    assert services["frontend"]["environment"]["VITE_PROXY_TARGET"] == (
-        "http://backend:8000"
-    )
-    for service in ("backend", "worker"):
+    assert services["web"]["environment"]["VITE_PROXY_TARGET"] == "http://api:8000"
+    for service in ("api", "worker-query"):
         for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
             assert (
                 services[service]["environment"][key]
