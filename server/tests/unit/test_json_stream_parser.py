@@ -190,6 +190,51 @@ def test_get_accumulated_text_joins_consecutive_table_row_segments() -> None:
     )
 
 
+def test_get_accumulated_text_preserves_boundaries_between_complete_tables() -> None:
+    from app.application.query_pipeline.json_stream_parser import JsonStreamParser
+
+    parser = JsonStreamParser()
+    parser.feed(
+        '[{"text":"| A | B |\\n| --- | --- |\\n| 1 | 2 |","evidence_ids":["e1"]},'
+        '{"text":"\\n| C | D | E |\\n| --- | --- | --- |\\n| 3 | 4 | 5 |\\n","evidence_ids":["e2"]}]'
+    )
+
+    assert parser.get_accumulated_text() == (
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"
+        "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |\n"
+    )
+
+
+def test_get_accumulated_text_separates_split_table_after_complete_table() -> None:
+    from app.application.query_pipeline.json_stream_parser import join_segment_texts
+
+    assert join_segment_texts(
+        [
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            "| C | D | E |",
+            "| --- | --- | --- |",
+            "| 3 | 4 | 5 |",
+        ]
+    ) == (
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n\n"
+        "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |"
+    )
+
+
+def test_join_segment_texts_does_not_merge_table_row_after_prose() -> None:
+    from app.application.query_pipeline.json_stream_parser import join_segment_texts
+
+    assert (
+        join_segment_texts(
+            [
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nNote.",
+                "| 3 | 4 |",
+            ]
+        )
+        == "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nNote.\n\n| 3 | 4 |"
+    )
+
+
 def test_get_accumulated_text_preserves_unescaped_latex_backslashes() -> None:
     from app.application.query_pipeline.json_stream_parser import JsonStreamParser
 

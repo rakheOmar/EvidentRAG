@@ -6,22 +6,67 @@ from typing import ClassVar
 
 _LIST_ITEM_PATTERN = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
 _TABLE_ROW_PATTERN = re.compile(r"^\s*\|")
+_TABLE_SEPARATOR_PATTERN = re.compile(
+    r"^\s*\|\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{1,}:?\s*\|\s*$"
+)
+_BLANK_LINE_SPLIT_PATTERN = re.compile(r"\r?\n\s*\r?\n")
 _STRUCTURAL_MARKDOWN_PATTERN = re.compile(
     r"^\s*(?:#{1,6}\s|```|\$\$|\||[-*+]\s+|\d+[.)]\s+)"
 )
 
 
+def _is_complete_table(text: str) -> bool:
+    lines = text.strip().splitlines()
+    return any(
+        _TABLE_ROW_PATTERN.match(lines[i])
+        and _TABLE_SEPARATOR_PATTERN.match(lines[i + 1])
+        for i in range(len(lines) - 1)
+    )
+
+
+def _can_merge_table_segments(
+    joined: str,
+    current_content: str,
+    next_part: str = "",
+) -> bool:
+    joined_lines = joined.rstrip().splitlines()
+    current_lines = current_content.splitlines()
+    if not joined_lines or not current_lines:
+        return False
+    if not (
+        _TABLE_ROW_PATTERN.match(joined_lines[-1])
+        and _TABLE_ROW_PATTERN.match(current_lines[0])
+    ):
+        return False
+    if _is_complete_table(current_content):
+        return False
+    trailing_block = _BLANK_LINE_SPLIT_PATTERN.split(joined.rstrip())[-1]
+    if _is_complete_table(trailing_block):
+        if _TABLE_SEPARATOR_PATTERN.match(current_lines[0]):
+            return False
+        next_lines = next_part.lstrip().splitlines()
+        if next_lines and _TABLE_SEPARATOR_PATTERN.match(next_lines[0]):
+            return False
+    return True
+
+
 def join_segment_texts(parts: list[str]) -> str:
     """Join citation segments without invalidating Markdown block syntax."""
+    non_empty = [part for part in parts if part]
     joined = ""
-    previous_part = ""
-    for part in (part for part in parts if part):
-        joined = _append_segment(joined, previous_part, part)
-        previous_part = part
+    for index, part in enumerate(non_empty):
+        previous_part = non_empty[index - 1] if index > 0 else ""
+        next_part = non_empty[index + 1] if index + 1 < len(non_empty) else ""
+        joined = _append_segment(joined, previous_part, part, next_part)
     return joined
 
 
-def _append_segment(joined: str, previous_part: str, part: str) -> str:
+def _append_segment(
+    joined: str,
+    previous_part: str,
+    part: str,
+    next_part: str = "",
+) -> str:
     if not joined or not part:
         return joined or part
     previous_content = previous_part.rstrip()
@@ -29,10 +74,7 @@ def _append_segment(joined: str, previous_part: str, part: str) -> str:
     if (
         _LIST_ITEM_PATTERN.match(previous_content)
         and _LIST_ITEM_PATTERN.match(current_content)
-    ) or (
-        _TABLE_ROW_PATTERN.match(previous_content)
-        and _TABLE_ROW_PATTERN.match(current_content)
-    ):
+    ) or _can_merge_table_segments(joined, current_content, next_part):
         return f"{joined.rstrip()}\n{current_content}"
     if _STRUCTURAL_MARKDOWN_PATTERN.match(
         previous_content

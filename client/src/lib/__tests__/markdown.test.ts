@@ -116,4 +116,58 @@ describe("groupMarkdownSegments", () => {
 			{ evidence_ids: ["e4"], segment_index: 5, text: "After table." },
 		]);
 	});
+
+	it("preserves boundaries between adjacent complete tables", () => {
+		const firstTable = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+		const secondTable = "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |";
+
+		const result = groupMarkdownSegments([
+			{ evidence_ids: ["e1"], segment_index: 0, text: firstTable },
+			{ evidence_ids: ["e2"], segment_index: 1, text: `\n${secondTable}\n` },
+		]);
+
+		expect(result).toEqual([
+			{ evidence_ids: ["e1"], segment_index: 0, text: firstTable },
+			{ evidence_ids: ["e2"], segment_index: 1, text: `\n${secondTable}\n` },
+		]);
+	});
+
+	it("keeps a split second table separate from a preceding complete table", () => {
+		const result = groupMarkdownSegments([
+			{
+				evidence_ids: ["e1"],
+				segment_index: 0,
+				text: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+			},
+			{ evidence_ids: ["e2"], segment_index: 1, text: "| C | D | E |" },
+			{ evidence_ids: [], segment_index: 2, text: "| --- | --- | --- |" },
+			{ evidence_ids: ["e3"], segment_index: 3, text: "| 3 | 4 | 5 |" },
+		]);
+
+		expect(result).toEqual([
+			{
+				evidence_ids: ["e1"],
+				segment_index: 0,
+				text: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+			},
+			{
+				evidence_ids: ["e2", "e3"],
+				segment_index: 1,
+				text: "| C | D | E |\n| --- | --- | --- |\n| 3 | 4 | 5 |",
+			},
+		]);
+	});
+
+	it("does not merge a table row after a segment ending with prose", () => {
+		const result = groupMarkdownSegments([
+			{
+				evidence_ids: ["e1"],
+				segment_index: 0,
+				text: "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nNote.",
+			},
+			{ evidence_ids: ["e2"], segment_index: 1, text: "| 3 | 4 |" },
+		]);
+
+		expect(result).toHaveLength(2);
+	});
 });
