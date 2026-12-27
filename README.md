@@ -8,6 +8,12 @@ Adaptive Retrieval-Augmented Generation with **sentence-level citation traces** 
 
 Instead of running the same retrieval pass for every question, EvidentRAG routes each query to a tailored strategy, blends dense and lexical search, reranks results, and tracks which evidence helped across conversations.
 
+
+
+https://github.com/user-attachments/assets/7c042597-85a2-41ca-b2e6-3d41dc502840
+
+
+
 ## Highlights
 
 - **Adaptive query routing (ARAG):** Classifies each question into `simple`, `multi_hop`, `comparison`, `aggregation`, or `conversation` (answers from thread memory with zero retrieval).
