@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 260" width="1080" height="260" style="background:#121212">
+<defs>
+  <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1.0" fill="#222222"/>
+  </pattern>
+  <pattern id="hachure" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(-38)">
+    <rect width="8" height="8" fill="#171717"/>
+    <line x1="0" y1="0" x2="0" y2="8" stroke="#2a2a2a" stroke-width="2.0"/>
+  </pattern>
+</defs>
+<rect width="1080" height="260" fill="#121212"/>
+<rect width="1080" height="260" fill="url(#dots)"/>
+<path d="M 170.0 136.0 L 210.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+<path d="M 170.0 136.0 L 210.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="0.82" stroke-linecap="round" transform="translate(0.7,0.5)" opacity="0.26"/>
+<polyline points="200.5,140.8 210.0,136.0 200.5,131.2" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 354.0 136.0 L 394.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+<path d="M 354.0 136.0 L 394.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="0.82" stroke-linecap="round" transform="translate(0.7,0.5)" opacity="0.26"/>
+<polyline points="384.5,140.8 394.0,136.0 384.5,131.2" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 558.0 136.0 L 598.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+<path d="M 558.0 136.0 L 598.0 136.0" fill="none" stroke="#e8e8e8" stroke-width="0.82" stroke-linecap="round" transform="translate(0.7,0.5)" opacity="0.26"/>
+<polyline points="588.5,140.8 598.0,136.0 588.5,131.2" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 746.0 122.0 L 840.0 88.0" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+<path d="M 746.0 122.0 L 840.0 88.0" fill="none" stroke="#e8e8e8" stroke-width="0.82" stroke-linecap="round" transform="translate(0.7,0.5)" opacity="0.26"/>
+<polyline points="832.7,95.7 840.0,88.0 829.4,86.7" fill="none" stroke="#e8e8e8" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M 746.0 150.0 L 836.0 192.0" fill="none" stroke="#a3a3a3" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+<path d="M 746.0 150.0 L 836.0 192.0" fill="none" stroke="#a3a3a3" stroke-width="0.82" stroke-linecap="round" transform="translate(0.7,0.5)" opacity="0.26"/>
+<polyline points="825.4,192.3 836.0,192.0 829.4,183.6" fill="none" stroke="#a3a3a3" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+<polygon points="38.0,110.0 170.0,110.0 170.0,162.0 38.0,162.0" fill="url(#hachure)" stroke="none"/>
+<path d="M 38.0 110.0 L 71.0 109.8 L 104.0 110.3 L 137.0 109.3 L 170.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 170.0 110.0 L 170.7 123.0 L 170.5 136.0 L 169.5 149.0 L 170.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 170.0 162.0 L 137.0 162.7 L 104.0 161.5 L 71.0 161.7 L 38.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 38.0 162.0 L 37.3 149.0 L 38.1 136.0 L 37.9 123.0 L 38.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 38.0 110.0 L 71.0 109.8 L 104.0 111.3 L 137.0 108.9 L 170.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 170.0 110.0 L 171.3 123.0 L 168.8 136.0 L 170.3 149.0 L 170.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 170.0 162.0 L 137.0 162.8 L 104.0 162.5 L 71.0 162.4 L 38.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 38.0 162.0 L 39.2 149.0 L 37.2 136.0 L 37.2 123.0 L 38.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<polygon points="210.0,110.0 354.0,110.0 354.0,162.0 210.0,162.0" fill="url(#hachure)" stroke="none"/>
+<path d="M 210.0 110.0 L 246.0 110.9 L 282.0 110.6 L 318.0 109.7 L 354.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 354.0 110.0 L 354.6 123.0 L 353.4 136.0 L 353.1 149.0 L 354.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 354.0 162.0 L 318.0 162.9 L 282.0 161.6 L 246.0 161.3 L 210.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 210.0 162.0 L 210.3 149.0 L 209.5 136.0 L 210.6 123.0 L 210.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 210.0 110.0 L 246.0 110.6 L 282.0 109.2 L 318.0 110.4 L 354.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 354.0 110.0 L 354.8 123.0 L 355.2 136.0 L 354.4 149.0 L 354.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 354.0 162.0 L 318.0 162.4 L 282.0 162.3 L 246.0 161.6 L 210.0 162.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 210.0 162.0 L 210.9 149.0 L 211.2 136.0 L 211.3 123.0 L 210.0 110.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<polygon points="394.0,108.0 558.0,108.0 558.0,164.0 394.0,164.0" fill="url(#hachure)" stroke="none"/>
+<path d="M 394.0 108.0 L 435.0 108.8 L 476.0 108.1 L 517.0 108.8 L 558.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 558.0 108.0 L 557.4 122.0 L 558.4 136.0 L 558.6 150.0 L 558.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 558.0 164.0 L 517.0 164.9 L 476.0 163.4 L 435.0 164.2 L 394.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 394.0 164.0 L 394.9 150.0 L 394.3 136.0 L 393.6 122.0 L 394.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 394.0 108.0 L 435.0 107.5 L 476.0 108.9 L 517.0 109.0 L 558.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 558.0 108.0 L 559.0 122.0 L 558.8 136.0 L 558.4 150.0 L 558.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 558.0 164.0 L 517.0 164.3 L 476.0 165.2 L 435.0 163.4 L 394.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 394.0 164.0 L 393.4 150.0 L 395.0 136.0 L 394.4 122.0 L 394.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<polygon points="598.0,108.0 746.0,108.0 746.0,164.0 598.0,164.0" fill="url(#hachure)" stroke="none"/>
+<path d="M 598.0 108.0 L 635.0 108.4 L 672.0 108.7 L 709.0 108.0 L 746.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 746.0 108.0 L 746.0 122.0 L 745.5 136.0 L 746.4 150.0 L 746.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 746.0 164.0 L 709.0 164.2 L 672.0 163.8 L 635.0 163.7 L 598.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 598.0 164.0 L 597.1 150.0 L 597.3 136.0 L 597.3 122.0 L 598.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.80" stroke-linecap="round" stroke-linejoin="round" opacity="0.94"/>
+<path d="M 598.0 108.0 L 635.0 108.6 L 672.0 108.5 L 709.0 109.3 L 746.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 746.0 108.0 L 745.3 122.0 L 746.7 136.0 L 745.3 150.0 L 746.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 746.0 164.0 L 709.0 162.7 L 672.0 164.4 L 635.0 165.3 L 598.0 164.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 598.0 164.0 L 597.7 150.0 L 597.4 136.0 L 597.1 122.0 L 598.0 108.0" fill="none" stroke="#e8e8e8" stroke-width="1.17" stroke-linecap="round" stroke-linejoin="round" opacity="0.34"/>
+<path d="M 840.0 61.0 L 840.0 111.0 A 74.0 12.0 0 0 0 988.0 111.0 L 988.0 61.0 Z" fill="url(#hachure)" stroke="#e8e8e8" stroke-width="1.85" stroke-linejoin="round"/>
+<ellipse cx="914.0" cy="61.0" rx="74.0" ry="12.0" fill="#121212" stroke="#e8e8e8" stroke-width="1.85"/>
+<ellipse cx="914.6" cy="61.5" rx="73.2" ry="11.5" fill="none" stroke="#e8e8e8" stroke-width="0.85" opacity="0.35"/>
+<path d="M 836.0 167.0 L 836.0 221.0 A 78.0 12.0 0 0 0 992.0 221.0 L 992.0 167.0 Z" fill="url(#hachure)" stroke="#e8e8e8" stroke-width="1.85" stroke-linejoin="round"/>
+<ellipse cx="914.0" cy="167.0" rx="78.0" ry="12.0" fill="#121212" stroke="#e8e8e8" stroke-width="1.85"/>
+<ellipse cx="914.6" cy="167.5" rx="77.2" ry="11.5" fill="none" stroke="#e8e8e8" stroke-width="0.85" opacity="0.35"/>
+<text x="44.0" y="39.6" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="17" fill="#a3a3a3" text-anchor="start" text-decoration="underline">ingestion flow</text>
+<text x="104.0" y="131.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">PDF upload</text>
+<text x="104.0" y="150.3" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">via api</text>
+<text x="282.0" y="131.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">rabbitmq</text>
+<text x="282.0" y="150.3" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">ingestion queue</text>
+<text x="476.0" y="131.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">worker-ingestion</text>
+<text x="476.0" y="150.3" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">Docling</text>
+<text x="672.0" y="131.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">Gemini</text>
+<text x="672.0" y="150.3" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="14.5" fill="#e8e8e8" text-anchor="middle">embed &amp; caption</text>
+<text x="914.0" y="88.5" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="13.5" fill="#e8e8e8" text-anchor="middle">qdrant</text>
+<text x="914.0" y="105.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="13.5" fill="#e8e8e8" text-anchor="middle">vectors</text>
+<text x="914.0" y="196.5" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="13.5" fill="#e8e8e8" text-anchor="middle">postgres 17</text>
+<text x="914.0" y="213.8" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="13.5" fill="#e8e8e8" text-anchor="middle">docs · assets</text>
+<text x="801.5" y="91.5" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="12.5" fill="#a3a3a3" text-anchor="middle">index</text>
+<text x="796.5" y="197.5" font-family="'Virgil','Segoe Print','Chalkboard SE','Comic Sans MS',cursive,sans-serif" font-size="12.5" fill="#a3a3a3" text-anchor="middle">publish</text>
+</svg>
